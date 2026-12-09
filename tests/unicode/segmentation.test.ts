@@ -235,10 +235,8 @@ describe("unicode segmentation", () => {
 
 		test("Regional Indicators pair", () => {
 			// 🇺🇸 = U+1F1FA U+1F1F8 (two RI)
-			// Note: Implementation breaks between first pair due to riCount tracking
 			const result = findGraphemeBoundaries([0x1f1fa, 0x1f1f8]);
-			// riCount is 0 when checking first RI+RI pair, so break happens
-			expect(result.boundaries).toEqual([1, 2]);
+			expect(result.boundaries).toEqual([2]);
 		});
 	});
 
@@ -298,6 +296,25 @@ describe("unicode segmentation", () => {
 			const result = splitGraphemes("한글");
 			expect(result).toEqual(["한", "글"]);
 		});
+	});
+
+	describe("emoji grapheme clusters", () => {
+		const cases: [string, string[]][] = [
+			["👍🏽", ["👍🏽"]],
+			["a👍🏽", ["a", "👍🏽"]],
+			["👩🏽‍💻", ["👩🏽‍💻"]],
+			["🇺🇸🇩🇪", ["🇺🇸", "🇩🇪"]],
+			["a🇺🇸🇩🇪", ["a", "🇺🇸", "🇩🇪"]],
+			["👨‍👩‍👧‍👦Hello", ["👨‍👩‍👧‍👦", "H", "e", "l", "l", "o"]],
+			["🏳️‍🌈", ["🏳️‍🌈"]],
+			["👨\u200d\u200d👩", ["👨\u200d\u200d", "👩"]],
+		];
+		for (const [input, expected] of cases) {
+			test(`splits and counts ${input}`, () => {
+				expect(splitGraphemes(input)).toEqual(expected);
+				expect(countGraphemes(input)).toBe(expected.length);
+			});
+		}
 	});
 
 	describe("splitWords", () => {
@@ -419,35 +436,26 @@ describe("unicode segmentation", () => {
 			expect(result.boundaries).toEqual([2]); // One cluster
 		});
 
-		test("GB11: Emoji ZWJ sequence (state not yet set)", () => {
-			// Extended_Pictographic + ZWJ + Extended_Pictographic
-			// Note: inExtendedPictographicSequence is only set AFTER first emoji is processed
-			// so the ZWJ at position 1 doesn't benefit from the state yet
+		test("GB11: initial emoji ZWJ sequence stays together", () => {
 			const result = findGraphemeBoundaries([0x1f600, 0x200d, 0x1f600]); // 😀 + ZWJ + 😀
-			expect(result.boundaries).toEqual([2, 3]); // ZWJ joins with second emoji
+			expect(result.boundaries).toEqual([3]);
 		});
 
-		test("GB11: Emoji ZWJ sequence with state tracking", () => {
-			// To cover GB11 (lines 737-738), we need inExtendedPictographicSequence = true
-			// when we encounter ZWJ + Extended_Pictographic
-			// Sequence: emoji + ZWJ + emoji (sets state) + ZWJ + emoji (GB11 applies here)
-			const result = findGraphemeBoundaries([0x1f600, 0x200d, 0x1f600, 0x200d, 0x1f600]);
-			// Boundaries: position 2 (after first emoji+ZWJ), position 5 (end)
-			// The second ZWJ+emoji pair stays together due to GB11
-			expect(result.boundaries).toEqual([2, 5]); // Lines 737-738 covered
+		test("GB11: chained emoji ZWJ sequence stays together", () => {
+			const result = findGraphemeBoundaries([
+				0x1f600, 0x200d, 0x1f600, 0x200d, 0x1f600,
+			]);
+			expect(result.boundaries).toEqual([5]);
 		});
 
-		test("emoji pictographic state tracking", () => {
-			// Test that inExtendedPictographicSequence is set correctly
+		test("breaks between emoji and ASCII", () => {
 			const result = findGraphemeBoundaries([0x1f600, 0x0041]); // 😀 + A
-			expect(result.boundaries).toEqual([1, 2]); // Two clusters (line 753 covered)
+			expect(result.boundaries).toEqual([1, 2]);
 		});
 
-		test("Regional Indicator pairs with riCount tracking", () => {
-			// Four RIs should form 2 pairs
+		test("four consecutive Regional Indicators form two pairs", () => {
 			const result = findGraphemeBoundaries([0x1f1fa, 0x1f1f8, 0x1f1e6, 0x1f1e7]);
-			// riCount tracking: first pair breaks at 1 (riCount=0), second pair doesn't break
-			expect(result.boundaries.length).toBeGreaterThan(0);
+			expect(result.boundaries).toEqual([2, 4]);
 		});
 	});
 

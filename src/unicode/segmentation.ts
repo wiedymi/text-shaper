@@ -120,6 +120,9 @@ export function getGraphemeBreakProperty(cp: number): GraphemeBreakProperty {
 		return GraphemeBreakProperty.LVT;
 	}
 
+	// Classify emoji modifiers as Extend before the broader pictographic range.
+	if (cp >= 0x1f3fb && cp <= 0x1f3ff) return GraphemeBreakProperty.Extend;
+
 	// Extended Pictographic (Emoji)
 	if (cp >= 0x1f300 && cp <= 0x1f9ff)
 		return GraphemeBreakProperty.Extended_Pictographic;
@@ -410,7 +413,6 @@ export function getGraphemeBreakProperty(cp: number): GraphemeBreakProperty {
 	if (cp === 0xfb1e) return GraphemeBreakProperty.Extend;
 	if (cp >= 0xfe00 && cp <= 0xfe0f) return GraphemeBreakProperty.Extend;
 	if (cp >= 0xfe20 && cp <= 0xfe2f) return GraphemeBreakProperty.Extend;
-	if (cp >= 0x1f3fb && cp <= 0x1f3ff) return GraphemeBreakProperty.Extend; // Emoji modifiers
 	if (cp >= 0xe0100 && cp <= 0xe01ef) return GraphemeBreakProperty.Extend; // Variation selectors
 
 	return GraphemeBreakProperty.Other;
@@ -656,9 +658,11 @@ export function findGraphemeBoundaries(
 	// GB1: Break at the start of text
 	// (implicitly handled)
 
-	// Track state for RI pairs
-	let riCount = 0;
-	let inExtendedPictographicSequence = false;
+	// The loop starts at the second codepoint, so seed the state from the first.
+	let riCount = properties[0] === GraphemeBreakProperty.Regional_Indicator ? 1 : 0;
+	let afterPictographic =
+		properties[0] === GraphemeBreakProperty.Extended_Pictographic;
+	let afterPictographicZwj = false;
 
 	for (let i = 1; i < len; i++) {
 		const prev = properties[i - 1];
@@ -729,10 +733,9 @@ export function findGraphemeBoundaries(
 		else if (prev === GraphemeBreakProperty.Prepend) {
 			shouldBreak = false;
 		}
-		// GB11: Do not break within emoji modifier sequences or emoji ZWJ sequences
+		// GB11: Extended_Pictographic Extend* ZWJ × Extended_Pictographic
 		else if (
-			inExtendedPictographicSequence &&
-			prev === GraphemeBreakProperty.ZWJ &&
+			afterPictographicZwj &&
 			curr === GraphemeBreakProperty.Extended_Pictographic
 		) {
 			shouldBreak = false;
@@ -748,14 +751,11 @@ export function findGraphemeBoundaries(
 			}
 		}
 
-		// Track extended pictographic state
-		if (curr === GraphemeBreakProperty.Extended_Pictographic) {
-			inExtendedPictographicSequence = true;
-		} else if (
-			curr !== GraphemeBreakProperty.Extend &&
-			curr !== GraphemeBreakProperty.ZWJ
-		) {
-			inExtendedPictographicSequence = false;
+		// Only a ZWJ immediately after Extended_Pictographic Extend* can join another emoji.
+		afterPictographicZwj =
+			curr === GraphemeBreakProperty.ZWJ && afterPictographic;
+		if (curr !== GraphemeBreakProperty.Extend) {
+			afterPictographic = curr === GraphemeBreakProperty.Extended_Pictographic;
 		}
 
 		// Track RI count
