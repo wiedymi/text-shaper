@@ -479,6 +479,8 @@ function shapeBuffer(
 			!!font.glyphId(0x25cc),
 			!!font.glyphId(0x17c1),
 		);
+	// The pooled initializer owns its loop, so keep the full check for reused buffers.
+	let mayHaveSelectors = reuse;
 	if (reuse) {
 		glyphBuffer.initFromCodepointsWithFont(
 			input.codepoints,
@@ -492,6 +494,7 @@ function shapeBuffer(
 		const positions = new Array<GlyphPosition>(length);
 		for (let i = 0; i < length; i++) {
 			const cp = input.codepoints[i]!;
+			if (cp >= 0xfe00) mayHaveSelectors = true;
 			infos[i] = {
 				glyphId: font.glyphId(cp),
 				cluster: input.clusters[i]!,
@@ -538,7 +541,8 @@ function shapeBuffer(
 		}
 	}
 	// Resolve <base, variation selector> pairs via cmap format 14
-	const hasVariationSelectors = applyVariationSelectors(font, glyphBuffer);
+	const hasVariationSelectors =
+		mayHaveSelectors && applyVariationSelectors(font, glyphBuffer);
 
 	// Pre-shaping: Apply complex script analysis
 	preShape(glyphBuffer, script, buffer.clusterLevel);
@@ -559,14 +563,7 @@ function shapeBuffer(
 	}
 
 	// Initialize positions (using Face for variable font metrics)
-	initializePositions(face, glyphBuffer);
-	for (let i = 0; i < glyphBuffer.length; i++) {
-		const info = glyphBuffer.infos[i]!;
-		if (!info.glyphId && info.codepoint === 0x3000 && font.glyphId(0x20)) {
-			info.glyphId = font.glyphId(0x20);
-			glyphBuffer.positions[i]!.xAdvance = font.unitsPerEm;
-		}
-	}
+	const hasIgnorables = initializePositions(face, glyphBuffer);
 
 	// Apply GPOS or fallback positioning
 	const hasGpos = font.gpos !== null && plan.gposLookups.length > 0;
@@ -585,7 +582,10 @@ function shapeBuffer(
 		);
 	}
 
-	if (!(buffer.flags & BufferFlags.PreserveDefaultIgnorables)) {
+	if (
+		hasIgnorables &&
+		!(buffer.flags & BufferFlags.PreserveDefaultIgnorables)
+	) {
 		for (let i = 0; i < glyphBuffer.length; i++) {
 			const info = glyphBuffer.infos[i]!;
 			if (info.codepoint < 0x200b || info.codepoint > 0x200d) continue;
@@ -1152,10 +1152,13 @@ function applyChainingContextSubstLookup(
 	const indexMap = candidates(lookup);
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
-		if (!info || buffer.isDeleted(i)) continue;
-		if (skip?.[i]) continue;
-		// Fast digest check before expensive Coverage lookup
-		if (!maySubstitute(info, digest, featureMask)) continue;
+		if (
+			!info ||
+			!maySubstitute(info, digest, featureMask) ||
+			skip?.[i] ||
+			buffer.isDeleted(i)
+		)
+			continue;
 
 		const subtables =
 			indexMap && !(skip && shouldSkipGlyph(font, info.glyphId, lookup.flag))
@@ -1543,6 +1546,7 @@ function matchChainingFormat3(
 	for (let i = 0; i < inputCoverages.length; i++) {
 		const coverage = inputCoverages[i]!;
 		while (
+			lookupFlag &&
 			inputPos < infos.length &&
 			shouldSkipGlyph(font, infos[inputPos]?.glyphId, lookupFlag)
 		) {
@@ -1559,6 +1563,7 @@ function matchChainingFormat3(
 	for (let b = 0; b < backtrackCoverages.length; b++) {
 		const coverage = backtrackCoverages[b]!;
 		while (
+			lookupFlag &&
 			backtrackPos >= 0 &&
 			shouldSkipGlyph(font, infos[backtrackPos]?.glyphId, lookupFlag)
 		) {
@@ -1575,6 +1580,7 @@ function matchChainingFormat3(
 	for (let l = 0; l < lookaheadCoverages.length; l++) {
 		const coverage = lookaheadCoverages[l]!;
 		while (
+			lookupFlag &&
 			lookaheadPos < infos.length &&
 			shouldSkipGlyph(font, infos[lookaheadPos]?.glyphId, lookupFlag)
 		) {
@@ -1623,31 +1629,39 @@ function applyNestedLookups(
 
 // GPOS application
 
-function initializePositions(face: Face, buffer: GlyphBuffer): void {
+// Check for zero-width characters after substitution. Their final handling
+// must wait until after pair and mark positioning.
+function initializePositions(face: Face, buffer: GlyphBuffer): boolean {
 	const infos = buffer.infos;
 	const positions = buffer.positions;
 	const len = infos.length;
-	const hmtx = face.font.hmtx;
-	const hMetrics = hmtx.hMetrics;
-	const hMetricsLen = hMetrics.length;
-	const lastAdvance = hMetrics[hMetricsLen - 1]?.advanceWidth ?? 0;
-	const isVariable = face.normalizedCoords.length > 0;
-
-	// Fast path for non-variable fonts - inline array access
-	if (!isVariable) {
-		for (let i = 0; i < len; i++) {
-			const gid = infos[i]!.glyphId;
-			positions[i]!.xAdvance =
-				gid < hMetricsLen ? (hMetrics[gid]?.advanceWidth ?? 0) : lastAdvance;
-		}
-		return;
+	const font = face.font;
+	if (!len) {
+		// Preserve required-table validation even if substitutions removed every glyph.
+		void font.hmtx;
+		return false;
 	}
-
-	// Variable font path - use Face for delta calculation
+	const variable = face.normalizedCoords.length > 0;
+	let hasIgnorables = false;
 	for (let i = 0; i < len; i++) {
 		const info = infos[i]!;
-		positions[i]!.xAdvance = face.advanceWidth(info.glyphId);
+		const cp = info.codepoint;
+		let width = variable
+			? face.advanceWidth(info.glyphId)
+			: (font.advanceWidth(info.glyphId) ?? 0);
+		if (cp >= 0x200b) {
+			if (cp <= 0x200d) hasIgnorables = true;
+			else if (cp === 0x3000 && !info.glyphId) {
+				const space = font.glyphId(0x20);
+				if (space) {
+					info.glyphId = space;
+					width = font.unitsPerEm;
+				}
+			}
+		}
+		positions[i]!.xAdvance = width;
 	}
+	return hasIgnorables;
 }
 
 // Store class + 1 so zero is always a miss. Large glyph IDs fall back to

@@ -14,9 +14,15 @@ function hasAnyMarks(infos: GlyphInfo[]): boolean {
 		const info = infos[i];
 		if (!info) continue;
 		const cp = info.codepoint;
-		// Fast check: most scripts have no combining marks
-		// Only check getCombiningClass for potential mark ranges
-		if (cp >= 0x0300 && cp < 0x0370) return true; // Latin combining
+		// Skip the longer list for common Latin, Greek, Cyrillic and CJK text.
+		if (cp < 0x0591) {
+			if (cp >= 0x0300 && cp < 0x0370) return true; // Latin combining
+			continue;
+		}
+		if (cp >= 0x309b) {
+			if (cp >= 0xfe20 && cp < 0xfe30) return true; // Combining Half Marks
+			continue;
+		}
 		if (cp >= 0x0591 && cp < 0x05c8) return true; // Hebrew
 		if (cp >= 0x0610 && cp < 0x0900) return true; // Arabic and extended
 		if (cp >= 0x093c && cp < 0x0970) return true; // Devanagari marks
@@ -37,7 +43,6 @@ function hasAnyMarks(infos: GlyphInfo[]): boolean {
 		if (cp >= 0x1dc0 && cp < 0x1e00) return true; // Combining Supplement
 		if (cp >= 0x302a && cp < 0x3030) return true; // Hangul combining
 		if (cp >= 0x3099 && cp < 0x309b) return true; // Kana voicing
-		if (cp >= 0xfe20 && cp < 0xfe30) return true; // Combining Half Marks
 	}
 	return false;
 }

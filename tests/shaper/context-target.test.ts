@@ -142,3 +142,28 @@ test("ligature matching follows the font's component count and preserves long bu
 		expect(buffer.infos[start].glyphId).toBe(42);
 	}
 });
+
+test("chaining rules skip marks only when requested in all three sequences", () => {
+	const font = {
+		gdef: { glyphClassDef: { get: (id: number) => (id === 9 ? 3 : 1) } },
+	} as unknown as Font;
+	const coverage = (id: number) => Coverage.format1(Uint16Array.of(id));
+	const rule = {
+		format: 3 as const,
+		backtrackCoverages: [coverage(1)],
+		inputCoverages: [coverage(2), coverage(3)],
+		lookaheadCoverages: [coverage(4)],
+		lookupRecords: [],
+	};
+	for (const gap of [1, 2, 3]) {
+		const ids = [1, 2, 3, 4];
+		ids.splice(gap, 0, 9);
+		const buffer = new GlyphBuffer();
+		buffer.initFromCodepoints(ids, [0, 1, 2, 3, 4], (cp) => cp);
+		const start = ids.indexOf(2);
+		const match = (flags: number) =>
+			__testing.matchChainingFormat3(font, buffer, start, rule, flags);
+		expect(match(0)).toBe(false);
+		expect(match(LookupFlag.IgnoreMarks)).toBe(true);
+	}
+});
