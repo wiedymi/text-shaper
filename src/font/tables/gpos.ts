@@ -383,6 +383,8 @@ function parseValueRecord(
 	valueFormat: uint16,
 	subtableReader?: Reader,
 ): ValueRecord {
+	if (!valueFormat) return {};
+	if (valueFormat === ValueFormat.XAdvance) return { xAdvance: reader.int16() };
 	const record: ValueRecord = {};
 
 	if (valueFormat & ValueFormat.XPlacement) record.xPlacement = reader.int16();
@@ -416,6 +418,13 @@ function parseValueRecord(
 	return record;
 }
 
+// Each of the eight defined ValueFormat bits adds one 16-bit field.
+function valueRecordSize(format: number): number {
+	let size = 0;
+	for (let fields = format & 0xff; fields; fields &= fields - 1) size += 2;
+	return size;
+}
+
 function parseSinglePos(
 	reader: Reader,
 	subtableOffsets: number[],
@@ -424,25 +433,26 @@ function parseSinglePos(
 
 	for (let i = 0; i < subtableOffsets.length; i++) {
 		const offset = subtableOffsets[i]!;
-		const subtableReader = reader.sliceFrom(offset);
 		const r = reader.sliceFrom(offset);
 		const format = r.uint16();
 
 		if (format === 1) {
 			const coverageOffset = r.offset16();
 			const valueFormat = r.uint16();
-			const value = parseValueRecord(r, valueFormat, subtableReader);
-			const coverage = parseCoverageAt(subtableReader, coverageOffset);
+			r.ensureRemaining(valueRecordSize(valueFormat));
+			const value = parseValueRecord(r, valueFormat);
+			const coverage = parseCoverageAt(r, coverageOffset);
 			subtables.push({ format: 1, coverage, valueFormat, value });
 		} else if (format === 2) {
 			const coverageOffset = r.offset16();
 			const valueFormat = r.uint16();
 			const valueCount = r.uint16();
-			const values: ValueRecord[] = [];
+			r.ensureRemaining(valueCount * valueRecordSize(valueFormat));
+			const values: ValueRecord[] = new Array(valueCount);
 			for (let j = 0; j < valueCount; j++) {
-				values.push(parseValueRecord(r, valueFormat, subtableReader));
+				values[j] = parseValueRecord(r, valueFormat);
 			}
-			const coverage = parseCoverageAt(subtableReader, coverageOffset);
+			const coverage = parseCoverageAt(r, coverageOffset);
 			subtables.push({ format: 2, coverage, valueFormat, values });
 		}
 	}
@@ -458,57 +468,55 @@ function parsePairPos(
 
 	for (let i = 0; i < subtableOffsets.length; i++) {
 		const offset = subtableOffsets[i]!;
-		const subtableReader = reader.sliceFrom(offset);
 		const r = reader.sliceFrom(offset);
 		const format = r.uint16();
 
 		if (format === 1) {
-			subtables.push(parsePairPosFormat1(r, subtableReader));
+			subtables.push(parsePairPosFormat1(r));
 		} else if (format === 2) {
-			subtables.push(parsePairPosFormat2(r, subtableReader));
+			subtables.push(parsePairPosFormat2(r));
 		}
 	}
 
 	return subtables;
 }
 
-function parsePairPosFormat1(
-	reader: Reader,
-	subtableReader: Reader,
-): PairPosFormat1 {
+function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 	const coverageOffset = reader.offset16();
 	const valueFormat1 = reader.uint16();
 	const valueFormat2 = reader.uint16();
 	const pairSetCount = reader.uint16();
+	reader.ensureRemaining(2 * pairSetCount);
 	const pairSetOffsets = reader.uint16Array(pairSetCount);
 
-	const coverage = parseCoverageAt(subtableReader, coverageOffset);
-	const pairSets: PairSet[] = [];
+	const coverage = parseCoverageAt(reader, coverageOffset);
+	const stride =
+		2 + valueRecordSize(valueFormat1) + valueRecordSize(valueFormat2);
+	const pairSets: PairSet[] = new Array(pairSetCount);
 
 	for (let i = 0; i < pairSetOffsets.length; i++) {
 		const pairSetOffset = pairSetOffsets[i]!;
-		const pairSetReader = subtableReader.sliceFrom(pairSetOffset);
-		const r = subtableReader.sliceFrom(pairSetOffset);
+		// Device offsets are relative to the pair set, regardless of the cursor.
+		const r = reader.sliceFrom(pairSetOffset);
+		r.ensureRemaining(2);
 		const pairValueCount = r.uint16();
-		const pairValueRecords: PairValueRecord[] = [];
+		r.ensureRemaining(pairValueCount * stride);
+		const pairValueRecords: PairValueRecord[] = new Array(pairValueCount);
 
 		for (let j = 0; j < pairValueCount; j++) {
 			const secondGlyph = r.uint16();
-			const value1 = parseValueRecord(r, valueFormat1, pairSetReader);
-			const value2 = parseValueRecord(r, valueFormat2, pairSetReader);
-			pairValueRecords.push({ secondGlyph, value1, value2 });
+			const value1 = parseValueRecord(r, valueFormat1);
+			const value2 = parseValueRecord(r, valueFormat2);
+			pairValueRecords[j] = { secondGlyph, value1, value2 };
 		}
 
-		pairSets.push({ pairValueRecords });
+		pairSets[i] = { pairValueRecords };
 	}
 
 	return { format: 1, coverage, valueFormat1, valueFormat2, pairSets };
 }
 
-function parsePairPosFormat2(
-	reader: Reader,
-	subtableReader: Reader,
-): PairPosFormat2 {
+function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 	const coverageOffset = reader.offset16();
 	const valueFormat1 = reader.uint16();
 	const valueFormat2 = reader.uint16();
@@ -516,20 +524,22 @@ function parsePairPosFormat2(
 	const classDef2Offset = reader.offset16();
 	const class1Count = reader.uint16();
 	const class2Count = reader.uint16();
+	const stride = valueRecordSize(valueFormat1) + valueRecordSize(valueFormat2);
+	reader.ensureRemaining(class1Count * class2Count * stride);
 
-	const coverage = parseCoverageAt(subtableReader, coverageOffset);
-	const classDef1 = parseClassDefAt(subtableReader, classDef1Offset);
-	const classDef2 = parseClassDefAt(subtableReader, classDef2Offset);
+	const coverage = parseCoverageAt(reader, coverageOffset);
+	const classDef1 = parseClassDefAt(reader, classDef1Offset);
+	const classDef2 = parseClassDefAt(reader, classDef2Offset);
 
-	const class1Records: Class1Record[] = [];
+	const class1Records: Class1Record[] = new Array(class1Count);
 	for (let i = 0; i < class1Count; i++) {
-		const class2Records: Class2Record[] = [];
+		const class2Records: Class2Record[] = new Array(class2Count);
 		for (let j = 0; j < class2Count; j++) {
-			const value1 = parseValueRecord(reader, valueFormat1, subtableReader);
-			const value2 = parseValueRecord(reader, valueFormat2, subtableReader);
-			class2Records.push({ value1, value2 });
+			const value1 = parseValueRecord(reader, valueFormat1);
+			const value2 = parseValueRecord(reader, valueFormat2);
+			class2Records[j] = { value1, value2 };
 		}
-		class1Records.push({ class2Records });
+		class1Records[i] = { class2Records };
 	}
 
 	return {
