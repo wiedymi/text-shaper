@@ -95,96 +95,45 @@ export function isKhmer(cp: number): boolean {
  * Setup Khmer masks for feature application
  */
 export function setupKhmerMasks(infos: GlyphInfo[]): void {
-	let i = 0;
-
-	while (i < infos.length) {
+	// Only characters after the start of a syllable get feature masks.
+	// An ordinary consonant begins a new one. COENG consumes the following
+	// consonant before it can start a syllable of its own.
+	let inSyllable = false;
+	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
-		if (!info) {
-			i++;
+		if (!info) continue;
+		const cp = info.codepoint;
+		const category = getKhmerCategory(cp);
+		if (!inSyllable || category === KhmerCategory.Other) {
+			inSyllable = category !== KhmerCategory.Other;
 			continue;
 		}
-		const cat = getKhmerCategory(info.codepoint);
-
-		if (cat === KhmerCategory.Other) {
-			i++;
-			continue;
-		}
-
-		// Process syllable
-		let j = i + 1;
-		while (j < infos.length) {
-			const nextInfo = infos[j];
-			if (!nextInfo) {
-				j++;
-				continue;
-			}
-			const nextCat = getKhmerCategory(nextInfo.codepoint);
-
-			if (nextCat === KhmerCategory.Other) break;
-			if (nextCat === KhmerCategory.Consonant) {
-				// Check if followed by coeng
-				const prevInfo = infos[j - 1];
+		switch (category) {
+			case KhmerCategory.Coeng: {
+				const next = infos[i + 1];
 				if (
-					prevInfo &&
-					getKhmerCategory(prevInfo.codepoint) !== KhmerCategory.Coeng
+					next &&
+					getKhmerCategory(next.codepoint) === KhmerCategory.Consonant
 				) {
-					break;
+					info.mask |= KhmerFeatureMask.blwf;
+					next.mask |= KhmerFeatureMask.blwf;
+					i++;
 				}
+				break;
 			}
-
-			// Coeng + consonant = subscript consonant
-			if (nextCat === KhmerCategory.Coeng && j + 1 < infos.length) {
-				const afterCoeng = infos[j + 1];
-				if (
-					afterCoeng &&
-					getKhmerCategory(afterCoeng.codepoint) === KhmerCategory.Consonant
-				) {
-					// Mark for below-base forms
-					nextInfo.mask |= KhmerFeatureMask.blwf;
-					afterCoeng.mask |= KhmerFeatureMask.blwf;
-					j += 2;
-					continue;
-				}
-			}
-
-			// Dependent vowels
-			if (nextCat === KhmerCategory.DependentVowel) {
-				// Pre-base vowels: ◌េ ◌ែ ◌ៃ
-				if (nextInfo.codepoint >= 0x17c1 && nextInfo.codepoint <= 0x17c3) {
-					nextInfo.mask |= KhmerFeatureMask.pref;
-				}
-				// Above-base vowels
-				else if (nextInfo.codepoint >= 0x17b7 && nextInfo.codepoint <= 0x17ba) {
-					nextInfo.mask |= KhmerFeatureMask.abvf;
-				}
-				// Below-base vowels
-				else if (
-					nextInfo.codepoint === 0x17bb ||
-					nextInfo.codepoint === 0x17bc ||
-					nextInfo.codepoint === 0x17bd
-				) {
-					nextInfo.mask |= KhmerFeatureMask.blwf;
-				}
-				// Post-base vowels
-				else {
-					nextInfo.mask |= KhmerFeatureMask.pstf;
-				}
-			}
-
-			// Register shifters (above)
-			if (nextCat === KhmerCategory.Register) {
-				nextInfo.mask |= KhmerFeatureMask.abvs;
-			}
-
-			// Robat (above)
-			if (nextCat === KhmerCategory.Robat) {
-				nextInfo.mask |= KhmerFeatureMask.abvs;
-			}
-
-			j++;
+			case KhmerCategory.DependentVowel:
+				if (cp >= 0x17c1 && cp <= 0x17c3) info.mask |= KhmerFeatureMask.pref;
+				else if (cp >= 0x17b7 && cp <= 0x17ba)
+					info.mask |= KhmerFeatureMask.abvf;
+				else if (cp >= 0x17bb && cp <= 0x17bd)
+					info.mask |= KhmerFeatureMask.blwf;
+				else info.mask |= KhmerFeatureMask.pstf;
+				break;
+			case KhmerCategory.Register:
+			case KhmerCategory.Robat:
+				info.mask |= KhmerFeatureMask.abvs;
+				break;
 		}
-
-		i = j;
 	}
 }
 
@@ -264,12 +213,8 @@ export function preprocessKhmer(
 }
 
 function isKhmerBase(cp: number): boolean {
-	if (cp === 0x25cc) return true;
-	const category = getKhmerCategory(cp);
-	return (
-		category === KhmerCategory.Consonant ||
-		category === KhmerCategory.IndependentVowel
-	);
+	// Consonants and independent vowels form one contiguous range.
+	return (cp >= 0x1780 && cp <= 0x17b3) || cp === 0x25cc;
 }
 
 /** Keep COENG pairs together while moving RO and pre-base vowels. */
@@ -300,7 +245,7 @@ export function reorderKhmer(
 			}
 			if (next.codepoint === 0x179a) {
 				// The pref lookup expects COENG RO before the base.
-				infos.copyWithin(start + 2, start, i);
+				for (let j = i - 1; j >= start; j--) infos[j + 2] = infos[j]!;
 				infos[start] = coeng;
 				infos[start + 1] = next;
 				if (clusterLevel !== ClusterLevel.Characters) {
@@ -313,7 +258,7 @@ export function reorderKhmer(
 		if (infos[i]?.codepoint === 0x17c9 || infos[i]?.codepoint === 0x17ca) i++;
 		const vowel = infos[i];
 		if (vowel && vowel.codepoint >= 0x17c1 && vowel.codepoint <= 0x17c3) {
-			infos.copyWithin(start + 1, start, i);
+			for (let j = i - 1; j >= start; j--) infos[j + 1] = infos[j]!;
 			infos[start] = vowel;
 			if (clusterLevel !== ClusterLevel.Characters) {
 				const cluster = vowel.cluster;
