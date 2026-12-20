@@ -12,7 +12,7 @@ import {
 } from "../layout/structures/layout-common.ts";
 import type { Tag, uint16 } from "../types.ts";
 import { tag, tagToString } from "../types.ts";
-import { getArabicFeatures } from "./complex/arabic.ts";
+import { ArabicFeatureMask, getArabicFeatures } from "./complex/arabic.ts";
 import { getEthiopicFeatures, usesEthiopic } from "./complex/ethiopic.ts";
 import { getGeorgianFeatures, usesGeorgian } from "./complex/georgian.ts";
 import { IndicFeatureMask } from "./complex/indic.ts";
@@ -349,10 +349,10 @@ function createShapePlanInternal(
 
 // Low four bits assigned by setupArabicMasks.
 const joiningForms = new Map([
-	[tag("isol"), 1],
-	[tag("fina"), 2],
-	[tag("medi"), 4],
-	[tag("init"), 8],
+	[tag("isol"), ArabicFeatureMask.Isol],
+	[tag("fina"), ArabicFeatureMask.Fina],
+	[tag("medi"), ArabicFeatureMask.Medi],
+	[tag("init"), ArabicFeatureMask.Init],
 ]);
 
 const indicForms = new Map([
