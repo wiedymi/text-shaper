@@ -1161,6 +1161,10 @@ function applyAlternateSubstLookup(
 	}
 }
 
+// A ligature that functions as a mark can attach independently. Like a
+// following mark, it uses the last anchor in mark-to-ligature positioning.
+const independentLigature = -1;
+
 function applyLigatureSubstLookup(
 	font: Font,
 	buffer: GlyphBuffer,
@@ -1200,6 +1204,17 @@ function applyLigatureSubstLookup(
 					end++;
 				}
 
+				if (
+					getGlyphClass(font.gdef, ligature.ligatureGlyph) ===
+						GlyphClass.Mark &&
+					(getGlyphClass(font.gdef, info.glyphId) !== GlyphClass.Mark ||
+						ligature.componentGlyphIds.some(
+							(id) => getGlyphClass(font.gdef, id) !== GlyphClass.Mark,
+						))
+				) {
+					buffer.ligatureComponents ??= new Map();
+					buffer.ligatureComponents.set(info, independentLigature);
+				}
 				info.glyphId = ligature.ligatureGlyph;
 				added?.add(info.glyphId);
 				// Merge the entire last cluster, including marks after a consumed glyph.
@@ -2619,6 +2634,19 @@ function applyMarkMarkPosLookup(
 		if (mark2Index < 0) continue;
 		const mark2Info = infos[mark2Index];
 		if (!mark2Info) continue;
+		// Marks skipped inside a ligature belong to a specific component.
+		// A following mark must not attach to one of those earlier components.
+		const components = buffer.ligatureComponents;
+		if (components) {
+			const first = components.get(mark1Info);
+			const second = components.get(mark2Info);
+			if (
+				first !== second &&
+				first !== independentLigature &&
+				second !== independentLigature
+			)
+				continue;
+		}
 
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;

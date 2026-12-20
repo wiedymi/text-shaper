@@ -30,7 +30,7 @@ export class GlyphBuffer {
 	/** Glyph position array */
 	positions: GlyphPosition[] = [];
 
-	/** Component that preceded a mark skipped by a ligature lookup. */
+	/** Zero-based component for a skipped mark, or -1 for a ligature acting as a mark. */
 	ligatureComponents?: Map<GlyphInfo, number>;
 
 	/** Deleted glyph markers for deferred removal */

@@ -98,3 +98,39 @@ test.skipIf(!(await Bun.file(path).exists()))(
 		]);
 	},
 );
+
+const khmer = "reference/rustybuzz/benches/fonts/NotoSansKhmer-Regular.ttf";
+test.skipIf(!(await Bun.file(khmer).exists()))(
+	"a filtered mark cannot stack on another ligature component",
+	async () => {
+		const font = await Font.fromFile(khmer);
+		const input = new UnicodeBuffer().addCodepoints([
+			0x1786, 0x17ca, 0x17d2, 0x1793, 0x17b6, 0x17c6,
+		]);
+		const out = shape(font, input, { script: "khmr" });
+		expect(out.infos.map((g) => g.glyphId)).toEqual([248, 144, 209, 137]);
+		expect(out.positions.map((p) => [p.xOffset, p.yOffset])).toEqual([
+			[0, 0],
+			[-324, -29],
+			[-296, -26],
+			[47, -29],
+		]);
+	},
+);
+
+test.skipIf(!(await Bun.file(khmer).exists()))(
+	"a Khmer subscript ligature can itself attach as a mark",
+	async () => {
+		const font = await Font.fromFile(khmer);
+		const input = new UnicodeBuffer().addCodepoints([
+			0x1784, 0x17d2, 0x17a0, 0x17b6, 0x17d2, 0x1789,
+		]);
+		const out = shape(font, input, { script: "khmr" });
+		expect(out.infos.map((g) => g.glyphId)).toEqual([244, 229, 194]);
+		expect(out.positions.map((p) => [p.xOffset, p.yOffset])).toEqual([
+			[0, 0],
+			[-288, -26],
+			[-291, -296],
+		]);
+	},
+);
