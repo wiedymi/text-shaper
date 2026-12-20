@@ -89,6 +89,7 @@ import {
 	isIndic,
 	reorderIndic,
 	setupIndicMasks,
+	startsBrokenIndicSyllable,
 } from "./complex/indic.ts";
 import {
 	isKhmer,
@@ -98,7 +99,7 @@ import {
 } from "./complex/khmer.ts";
 import {
 	isMyanmar,
-	preprocessMyanmar,
+	myanmarBaseIndex,
 	reorderMyanmar,
 	setupMyanmarMasks,
 } from "./complex/myanmar.ts";
@@ -409,24 +410,92 @@ function fallbackKerningEnabled(features: ShapeFeature[]): boolean {
 	return true;
 }
 
-// A run can start inside a syllable, even without BeginningOfText.
-// An ordinary combining mark needs a base only at the start of the text.
-function needsDottedCircle(buffer: UnicodeBuffer, script: string): boolean {
-	const first = buffer.codepoints[0];
-	if (
-		first === undefined ||
-		first < 0x300 ||
-		first > 0x10ffff ||
-		buffer.flags & BufferFlags.DoNotInsertDottedCircle
-	)
-		return false;
+function isIndicScript(script: string): boolean {
+	return (
+		script === "deva" ||
+		script === "beng" ||
+		script === "guru" ||
+		script === "gujr" ||
+		script === "orya" ||
+		script === "taml" ||
+		script === "telu" ||
+		script === "knda" ||
+		script === "mlym"
+	);
+}
+
+// Repair broken syllables before glyph mapping. Keep normal input untouched
+// and allocate only on the first insertion. Khmer handles split vowels itself.
+function insertDottedCircles(
+	font: Font,
+	buffer: UnicodeBuffer,
+	script: string,
+	input: Pick<UnicodeBuffer, "codepoints" | "clusters">,
+) {
+	if (buffer.flags & BufferFlags.DoNotInsertDottedCircle) return input;
+	const { codepoints, clusters } = input;
+	const myanmar = script === "mymr";
+	const indic = isIndicScript(script);
 	const beginning =
 		buffer.flags & BufferFlags.BeginningOfText && !buffer.preContext.length;
-	if (!beginning && !isIndic(first) && !isMyanmar(first)) return false;
-	return (
-		markCached(first) &&
-		(!!beginning || getScriptTag(getScript(first)) === script)
-	);
+	if (!myanmar && !indic) {
+		const first = codepoints[0];
+		if (
+			!beginning ||
+			first === undefined ||
+			first !== buffer.codepoints[0] ||
+			first < 0x300 ||
+			first > 0x10ffff ||
+			!markCached(first) ||
+			!font.glyphId(0x25cc)
+		)
+			return input;
+		return {
+			codepoints: [0x25cc, ...codepoints],
+			clusters: [clusters[0]!, ...clusters],
+		};
+	}
+	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
+	// Include the position after a final kinzi prefix.
+	const end = codepoints.length + Number(myanmar);
+	for (let i = 0; i < end; i++) {
+		const cp = codepoints[i]!;
+		const previous = codepoints[i - 1] ?? 0;
+		const baseIndex = myanmar ? myanmarBaseIndex(codepoints, i) : -1;
+		const boundary =
+			previous <= 0x20 || previous === 0x2028 || previous === 0x2029;
+		const orphan =
+			(boundary || (indic && startsBrokenIndicSyllable(previous, cp))) &&
+			cp >= 0x300 &&
+			cp <= 0x10ffff &&
+			markCached(cp) &&
+			((i === 0 && beginning) ||
+				(myanmar && isMyanmar(cp)) ||
+				(indic && isIndic(cp) && getScriptTag(getScript(cp)) === script));
+		if (baseIndex >= 0 || orphan) {
+			if (!result) {
+				if (!font.glyphId(0x25cc)) return input;
+				result = {
+					codepoints: codepoints.slice(0, i),
+					clusters: clusters.slice(0, i),
+				};
+			}
+			let cluster = baseIndex >= 0 ? baseIndex : i;
+			if (
+				cluster === i &&
+				i > 0 &&
+				buffer.clusterLevel === ClusterLevel.MonotoneGraphemes
+			)
+				cluster--;
+			result.codepoints.push(0x25cc);
+			result.clusters.push(clusters[cluster]!);
+		}
+		if (result && i < codepoints.length) {
+			result.codepoints.push(cp);
+			result.clusters.push(clusters[i]!);
+		}
+	}
+	return result ?? input;
 }
 
 function shapeBuffer(
@@ -498,25 +567,7 @@ function shapeBuffer(
 			!!font.glyphId(0x25cc),
 			!!font.glyphId(0x17c1),
 		);
-	else if (
-		script === "mymr" &&
-		!(buffer.flags & BufferFlags.DoNotInsertDottedCircle) &&
-		buffer.codepoints.includes(0x1039) &&
-		font.glyphId(0x25cc)
-	)
-		input = preprocessMyanmar(buffer);
-	// Khmer handles orphan marks before splitting vowels. Avoid inserting a
-	// second base when preprocessing has already supplied one.
-	if (
-		input.codepoints[0] === buffer.codepoints[0] &&
-		needsDottedCircle(buffer, script) &&
-		font.glyphId(0x25cc)
-	) {
-		input = {
-			codepoints: [0x25cc, ...input.codepoints],
-			clusters: [input.clusters[0]!, ...input.clusters],
-		};
-	}
+	input = insertDottedCircles(font, buffer, script, input);
 	// The pooled initializer owns its loop, so keep the full check for reused buffers.
 	let mayHaveSelectors = reuse;
 	if (reuse) {
@@ -572,6 +623,9 @@ function shapeBuffer(
 				(cp === 0xe32 || cp === 0xeb2) && infos[i - 1]!.codepoint === cp + 0x1b;
 			if (
 				saraAmTail ||
+				(cp === 0x25cc &&
+					input !== buffer &&
+					input.clusters[i] === input.clusters[i - 1]) ||
 				cp === 0x200d ||
 				(cp >= 0x300 && cp <= 0x10ffff && markCached(cp))
 			)
@@ -677,17 +731,7 @@ function preShape(
 	}
 
 	// Indic scripts (syllable-based)
-	if (
-		script === "deva" ||
-		script === "beng" ||
-		script === "guru" ||
-		script === "gujr" ||
-		script === "orya" ||
-		script === "taml" ||
-		script === "telu" ||
-		script === "knda" ||
-		script === "mlym"
-	) {
+	if (isIndicScript(script)) {
 		const syllables = findSyllables(buffer.infos);
 		setupIndicMasks(buffer.infos, syllables);
 		reorderIndic(

@@ -188,6 +188,33 @@ export function setupKhmerMasks(infos: GlyphInfo[]): void {
 	}
 }
 
+function isKhmerPlaceholder(cp: number): boolean {
+	return (
+		cp === 0x25cc ||
+		cp === 0x2d ||
+		cp === 0xa0 ||
+		(cp >= 0x2010 && cp <= 0x2014) ||
+		(cp >= 0x25fb && cp <= 0x25fe) ||
+		(cp >= 0x30 && cp <= 0x39) ||
+		(cp >= 0x17e0 && cp <= 0x17e9)
+	);
+}
+
+// COENG must take a consonant. A second pre-base vowel starts a
+// new syllable, including the pre-base half of a split vowel.
+function needsKhmerBase(previous: number, cp: number, split: boolean): boolean {
+	if (previous === 0x17d2) return true;
+	if (previous < 0x1780 || previous > 0x17d3)
+		return !isKhmerPlaceholder(previous);
+	if (
+		previous >= 0x17b6 &&
+		previous <= 0x17c5 &&
+		(split || (cp >= 0x17c1 && cp <= 0x17c3))
+	)
+		return true;
+	return false;
+}
+
 /** Khmer split vowels use the original glyph for the second part. */
 export function preprocessKhmer(
 	buffer: UnicodeBuffer,
@@ -208,8 +235,7 @@ export function preprocessKhmer(
 			insertCircle &&
 			cp >= 0x17b6 &&
 			(cp <= 0x17d3 || cp === 0x17dd) &&
-			previous !== 0x25cc &&
-			(previous < 0x1780 || previous > 0x17d2);
+			needsKhmerBase(previous, cp, split);
 		if (split || orphan) {
 			result ??= {
 				codepoints: codepoints.slice(0, i),

@@ -1,4 +1,3 @@
-import type { UnicodeBuffer } from "../../buffer/unicode-buffer.ts";
 import { ClusterLevel, type GlyphInfo } from "../../types.ts";
 
 /**
@@ -265,39 +264,27 @@ function isMyanmarBase(cp: number): boolean {
 	);
 }
 
-/** Supply missing bases in a stack. A kinzi prefix needs a following base,
- * while a virama after an asat outside kinzi starts a new broken syllable. */
-export function preprocessMyanmar(buffer: UnicodeBuffer) {
-	const { codepoints, clusters } = buffer;
-	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
-	for (let i = 0; i < codepoints.length; i++) {
-		const cp = codepoints[i]!;
-		if (cp === 0x1039 && codepoints[i - 1] === 0x103a) {
-			const kinzi = isKinziStart(codepoints[i - 2] ?? 0);
-			if (!kinzi || !isMyanmarBase(codepoints[i + 1] ?? 0)) {
-				result ??= {
-					codepoints: codepoints.slice(0, i),
-					clusters: clusters.slice(0, i),
-				};
-				const cluster =
-					buffer.clusterLevel === ClusterLevel.MonotoneGraphemes
-						? clusters[i - 1]!
-						: clusters[i]!;
-				if (kinzi) {
-					result.codepoints.push(cp, 0x25cc);
-					result.clusters.push(clusters[i]!, clusters[i - 2]!);
-					continue;
-				}
-				result.codepoints.push(0x25cc);
-				result.clusters.push(cluster);
-			}
-		}
-		if (result) {
-			result.codepoints.push(cp);
-			result.clusters.push(clusters[i]!);
-		}
+/** Return the source index for a missing base, or -1 for a valid continuation. */
+export function myanmarBaseIndex(codepoints: number[], i: number): number {
+	const previous = codepoints[i - 1] ?? 0;
+	const cp = codepoints[i] ?? 0;
+	if (previous === 0x1039) {
+		// A kinzi without its base belongs to the cluster of the prefix.
+		if (codepoints[i - 2] === 0x103a && isKinziStart(codepoints[i - 3] ?? 0))
+			return isMyanmarBase(cp) ? -1 : i - 3;
+		// Only a base can continue a stack after a virama.
+		return cp >= 0x102b && cp <= 0x103e ? i : -1;
 	}
-	return result ?? buffer;
+	// Medials must precede the main vowel.
+	if (cp >= 0x103b && cp <= 0x103e && previous >= 0x102d && previous <= 0x1038)
+		return i;
+	if (
+		cp === 0x1039 &&
+		previous === 0x103a &&
+		!isKinziStart(codepoints[i - 2] ?? 0)
+	)
+		return i;
+	return -1;
 }
 
 /**
@@ -344,6 +331,7 @@ export function reorderMyanmar(
 		// following the stack must move in front of the entire stack.
 		while (
 			infos[j]?.codepoint === 0x1039 &&
+			infos[j + 1]?.codepoint !== 0x25cc &&
 			isMyanmarBase(infos[j + 1]?.codepoint ?? 0)
 		) {
 			j += 2;

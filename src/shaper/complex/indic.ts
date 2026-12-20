@@ -269,6 +269,17 @@ function classifyIndic(cp: number): IndicCategory {
 	return IndicCategory.X;
 }
 
+/** A final halant or syllable modifier closes the vowel sequence. */
+export function startsBrokenIndicSyllable(
+	previous: number,
+	cp: number,
+): boolean {
+	const prev = getIndicCategory(previous);
+	if (prev !== IndicCategory.H && prev !== IndicCategory.SM) return false;
+	const next = getIndicCategory(cp);
+	return next === IndicCategory.M || next === IndicCategory.H;
+}
+
 /**
  * Syllable structure for Indic scripts
  */

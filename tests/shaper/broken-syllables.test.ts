@@ -67,6 +67,12 @@ for (const [script, name, text, ids] of [
 		[386, 381, 372, 386, 271],
 	],
 	["mymr", "Myanmar", [0x1000, 0x1039, 0x1018, 0x1031], [372, 4, 271]],
+	["deva", "Devanagari", [0x915, 0x94d, 0x93f], [25, 81, 67, 134]],
+	["deva", "Devanagari", [0x915, 0x902, 0x93e], [25, 6, 134, 66]],
+	["mymr", "Myanmar", [0x1000, 0x1039, 0x1031], [4, 380, 372, 386]],
+	["mymr", "Myanmar", [0x1000, 0x1031, 0x103c], [372, 4, 47, 386]],
+	["khmr", "Khmer", [0x1780, 0x17c1, 0x17c1], [131, 49, 131, 384]],
+	["khmr", "Khmer", [0x1780, 0x17d2, 0x17d2], [49, 159, 384, 159]],
 ] as const) {
 	const path = `reference/rustybuzz/benches/fonts/NotoSans${name}-Regular.ttf`;
 	test.skipIf(!(await Bun.file(path).exists()))(
@@ -127,4 +133,35 @@ test("Myanmar pre-base movement keeps monotone character clusters ordered", () =
 	expect(
 		shape(font, input, { script: "mymr" }).infos.map((g) => g.cluster),
 	).toEqual([15, 15, 17]);
+});
+
+test("a mark after a space needs its own base, a mark after a hyphen does not", () => {
+	for (const [script, mark] of [
+		["deva", 0x93e],
+		["mymr", 0x102c],
+		["khmr", 0x17c6],
+	] as const) {
+		const input = new UnicodeBuffer().addCodepoints(
+			[0x20, mark, 0x2d, mark],
+			7,
+		);
+		expect(
+			shape(font, input, { script }).infos.map((g) => [g.codepoint, g.cluster]),
+		).toEqual([
+			[0x20, 7],
+			[0x25cc, 7],
+			[mark, 7],
+			[0x2d, 9],
+			[mark, 9],
+		]);
+	}
+});
+
+test("a leading accent does not truncate the rest of the run", () => {
+	const input = new UnicodeBuffer()
+		.addCodepoints([0x301, 0x41, 0x42])
+		.setFlags(BufferFlags.BeginningOfText);
+	expect(
+		shape(font, input, { script: "latn" }).infos.map((g) => g.codepoint),
+	).toEqual([0x25cc, 0x301, 0x41, 0x42]);
 });
