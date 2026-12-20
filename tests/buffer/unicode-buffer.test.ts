@@ -346,6 +346,9 @@ test("fresh and appended strings count pairs and lone surrogates by code point",
 	const input = "A\u{1f44b}\ud83dB\udc00";
 	const expected = [65, 0x1f44b, 0xd83d, 66, 0xdc00];
 	const buffer = new UnicodeBuffer().addStr(input, 10);
+	buffer.setPreContext(input).setPostContext(input);
+	expect(buffer.preContext).toEqual(expected);
+	expect(buffer.postContext).toEqual(expected);
 	expect(buffer.codepoints).toEqual(expected);
 	expect(buffer.clusters).toEqual([10, 11, 12, 13, 14]);
 	buffer.addStr(input, 30);

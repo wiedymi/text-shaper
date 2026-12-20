@@ -35,11 +35,18 @@ export class UnicodeBuffer {
 		const codepoints = start ? this.codepoints : new Array<number>(len);
 		const clusters = start ? this.clusters : new Array<number>(len);
 		let out = start;
-		for (let i = 0; i < len; ) {
-			const cp = text.codePointAt(i)!;
+		for (let i = 0; i < len; i++) {
+			let cp = text.charCodeAt(i);
+			if (cp >= 0xd800 && cp <= 0xdbff) {
+				// An unpaired high surrogate stays a single code point.
+				const low = text.charCodeAt(i + 1);
+				if (low >= 0xdc00 && low <= 0xdfff) {
+					cp = 0x10000 + (cp - 0xd800) * 0x400 + (low - 0xdc00);
+					i++;
+				}
+			}
 			codepoints[out] = cp;
 			clusters[out++] = startCluster++;
-			i += cp > 0xffff ? 2 : 1;
 		}
 		if (!start) {
 			if (out < len) {
@@ -103,43 +110,13 @@ export class UnicodeBuffer {
 
 	/** Set pre-context string */
 	setPreContext(text: string): this {
-		this.preContext = [];
-		const len = text.length;
-		for (let i = 0; i < len; i++) {
-			const code = text.charCodeAt(i);
-			if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
-				const low = text.charCodeAt(i + 1);
-				if (low >= 0xdc00 && low <= 0xdfff) {
-					this.preContext.push(
-						((code - 0xd800) << 10) + (low - 0xdc00) + 0x10000,
-					);
-					i++;
-					continue;
-				}
-			}
-			this.preContext.push(code);
-		}
+		this.preContext = contextCodepoints(text);
 		return this;
 	}
 
 	/** Set post-context string */
 	setPostContext(text: string): this {
-		this.postContext = [];
-		const len = text.length;
-		for (let i = 0; i < len; i++) {
-			const code = text.charCodeAt(i);
-			if (code >= 0xd800 && code <= 0xdbff && i + 1 < len) {
-				const low = text.charCodeAt(i + 1);
-				if (low >= 0xdc00 && low <= 0xdfff) {
-					this.postContext.push(
-						((code - 0xd800) << 10) + (low - 0xdc00) + 0x10000,
-					);
-					i++;
-					continue;
-				}
-			}
-			this.postContext.push(code);
-		}
+		this.postContext = contextCodepoints(text);
 		return this;
 	}
 
@@ -186,4 +163,17 @@ export class UnicodeBuffer {
 			codepoint,
 		}));
 	}
+}
+
+// Context uses the same code point boundaries, without cluster indices.
+function contextCodepoints(text: string): number[] {
+	const result = new Array<number>(text.length);
+	let count = 0;
+	for (let i = 0; i < text.length; ) {
+		const cp = text.codePointAt(i)!;
+		result[count++] = cp;
+		i += cp > 0xffff ? 2 : 1;
+	}
+	if (count < text.length) result.length = count;
+	return result;
 }
