@@ -282,3 +282,26 @@ const { infos, positions } = glyphBuffer;
 applyFallbackKerning(font, infos, positions);
 applyFallbackMarkPositioning(font, infos, positions);
 ```
+
+## Unicode segmentation
+
+Use `splitGraphemes(text)` and `countGraphemes(text)` for user-perceived characters.
+They follow the [Unicode 17 default grapheme rules](https://www.unicode.org/reports/tr29/tr29-47.html).
+Some boundaries change for Myanmar, Balinese and emoji sequences. Recompute saved
+grapheme offsets when updating existing documents.
+
+`splitWords` keeps the original behavior. Use `splitUnicodeWords` to opt in to
+Unicode 17 word boundaries. Both omit whitespace-only segments. Neither function
+uses a dictionary for languages that require one.
+
+```ts
+import { splitGraphemes, splitUnicodeWords } from "text-shaper";
+
+splitGraphemes("a\u0301🇹🇭"); // ["á", "🇹🇭"]
+splitUnicodeWords("A:B 3.14"); // ["A:B", "3.14"]
+```
+
+For lower-level access, `getUnicodeWordBreakProperty(codepoint)` returns a word
+class. `findUnicodeWordBoundaries(codepoints)` includes whitespace and returns
+code point offsets, including zero and the end for nonempty input.
+`findGraphemeBoundaries(codepoints)` returns the end offset of each cluster.
