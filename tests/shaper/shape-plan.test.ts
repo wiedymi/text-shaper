@@ -288,10 +288,18 @@ describe("shape plan", () => {
 			const plan1 = getOrCreateShapePlan(font, "latn", null, "ltr");
 			const plan2 = getOrCreateShapePlan(font, "latn", "", "ltr");
 
-			// null creates fast path: "latn||ltr||"
-			// "" creates slow path: "latn||ltr||"
-			// So they should actually be the same due to how the key is generated
+			// Both forms select the default language system.
 			expect(plan1).toBe(plan2);
+		});
+
+		test("default script plans keep direction, language and variations separate", () => {
+			const plain = getOrCreateShapePlan(font, "deva", null, "ltr");
+			const rtl = getOrCreateShapePlan(font, "deva", null, "rtl");
+			expect(rtl).not.toBe(plain);
+			expect(getOrCreateShapePlan(font, "deva", "", "rtl", [], [])).toBe(rtl);
+			expect(getOrCreateShapePlan(font, "deva", "HIN ", "ltr")).not.toBe(plain);
+			expect(getOrCreateShapePlan(font, "deva", null, "ltr", [], [0])).not.toBe(plain);
+			expect(getOrCreateShapePlan(font, "deva", null, "ltr", [feature("liga", false)])).not.toBe(plain);
 		});
 
 		test("handles cache key with empty user features array", () => {

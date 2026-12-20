@@ -139,11 +139,13 @@ function getCacheKey(
 	userFeatures: ShapeFeature[],
 	axisCoords: number[] | null,
 ): string {
-	// Fast path for common case: no user features, no axis coords
-	if (userFeatures.length === 0 && axisCoords === null) {
-		return language === null
-			? `${script}||${direction}||`
-			: `${script}|${language}|${direction}||`;
+	// A bare four-character tag is unique to a default LTR plan. RTL adds
+	// one character. Composite keys need at least four separators and a
+	// three-character direction, even when the script string is empty.
+	if (userFeatures.length === 0 && !axisCoords?.length) {
+		if (!language && script.length === 4)
+			return direction === "ltr" ? script : `${script}|`;
+		return `${script}|${language ?? ""}|${direction}||`;
 	}
 
 	// The last setting wins for repeated tags. Sorting would erase that order.
