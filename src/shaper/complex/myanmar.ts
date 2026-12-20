@@ -155,13 +155,7 @@ export function setupMyanmarMasks(infos: GlyphInfo[]): void {
 		}
 
 		// Find syllable extent
-		let _base = -1;
 		let hasAsat = false;
-
-		if (cat === MyanmarCategory.Consonant) {
-			_base = i;
-		}
-
 		let j = i + 1;
 		while (j < infos.length) {
 			const nextInfo = infos[j];
@@ -196,20 +190,12 @@ export function setupMyanmarMasks(infos: GlyphInfo[]): void {
 			// Medials
 			if (nextCat === MyanmarCategory.Medial) {
 				const cp = nextInfo.codepoint;
-				// ျ (ya) - pre-base
-				if (cp === 0x103b) {
+				// Medial ya and ra use pre-base forms.
+				if (cp === 0x103b || cp === 0x103c) {
 					nextInfo.mask |= MyanmarFeatureMask.pref;
 				}
-				// ြ (ra) - pre-base
-				else if (cp === 0x103c) {
-					nextInfo.mask |= MyanmarFeatureMask.pref;
-				}
-				// ွ (wa) - below-base
-				else if (cp === 0x103d) {
-					nextInfo.mask |= MyanmarFeatureMask.blwf;
-				}
-				// ှ (ha) - below-base
-				else if (cp === 0x103e) {
+				// Medial wa and ha use below-base forms.
+				else if (cp === 0x103d || cp === 0x103e) {
 					nextInfo.mask |= MyanmarFeatureMask.blwf;
 				}
 			}
@@ -270,6 +256,7 @@ export function setupMyanmarMasks(infos: GlyphInfo[]): void {
  * ေ and ြ should visually appear before the base consonant
  */
 export function reorderMyanmar(infos: GlyphInfo[]): void {
+	const preBase: GlyphInfo[] = [];
 	let i = 0;
 
 	while (i < infos.length) {
@@ -308,60 +295,53 @@ export function reorderMyanmar(infos: GlyphInfo[]): void {
 			infos[i] = consonant;
 			j += 3;
 		}
-		// Found base consonant
-		const base = i;
-		const preBase: GlyphInfo[] = [];
-
-		// Collect pre-base elements that follow base
-		while (j < infos.length) {
-			const jInfo = infos[j];
-			if (!jInfo) {
-				j++;
-				continue;
+		// Compact only this syllable. Splicing each vowel out of the run would
+		// repeatedly move every subsequent syllable in the paragraph.
+		let write = j;
+		for (; j < infos.length; j++) {
+			const glyph = infos[j];
+			if (glyph) {
+				const cp = glyph.codepoint;
+				if (cp === 0x1031 || cp === 0x103c) {
+					preBase.push(glyph);
+					continue;
+				}
+				const category = getMyanmarCategory(cp);
+				if (
+					category === MyanmarCategory.Consonant ||
+					category === MyanmarCategory.Other
+				)
+					break;
+				// Above-base anusvara precedes a below-base vowel.
+				if (cp === 0x1036 && write > i + 1) {
+					const previous = infos[write - 1];
+					if (
+						previous &&
+						(previous.codepoint === 0x102f || previous.codepoint === 0x1030)
+					) {
+						infos[write - 1] = glyph;
+						infos[write++] = previous;
+						continue;
+					}
+				}
 			}
-			const jCat = getMyanmarCategory(jInfo.codepoint);
-
-			// Above-base anusvara precedes below-base vowels.
-			if (
-				jInfo.codepoint === 0x1036 &&
-				j > base + 1 &&
-				(infos[j - 1]!.codepoint === 0x102f ||
-					infos[j - 1]!.codepoint === 0x1030)
-			) {
-				infos[j] = infos[j - 1]!;
-				infos[j - 1] = jInfo;
-			}
-			// Pre-base vowel (ေ)
-			if (jInfo.codepoint === 0x1031) {
-				preBase.unshift(jInfo);
-				infos.splice(j, 1);
-				continue;
-			}
-
-			// Pre-base medial (ြ ra)
-			if (jInfo.codepoint === 0x103c) {
-				preBase.push(jInfo);
-				infos.splice(j, 1);
-				continue;
-			}
-
-			// Stop at next syllable
-			if (
-				jCat === MyanmarCategory.Consonant ||
-				jCat === MyanmarCategory.Other
-			) {
-				break;
-			}
-
-			j++;
+			if (write !== j) infos[write] = glyph!;
+			write++;
 		}
 
-		// Insert pre-base elements before base
-		if (preBase.length > 0) {
-			infos.splice(base, 0, ...preBase);
+		if (preBase.length) {
+			infos.copyWithin(i + preBase.length, i, write);
+			// Vowels go first in reverse order. Medial ra keeps input order.
+			let left = i,
+				right = i + preBase.length - 1;
+			for (let k = preBase.length - 1; k >= 0; k--) {
+				const glyph = preBase[k]!;
+				if (glyph.codepoint === 0x1031) infos[left++] = glyph;
+				else infos[right--] = glyph;
+			}
 			i += preBase.length;
+			preBase.length = 0;
 		}
-
 		i++;
 	}
 }

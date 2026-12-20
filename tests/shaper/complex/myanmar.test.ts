@@ -449,6 +449,20 @@ describe("myanmar shaper", () => {
 			return { glyphId: 0, cluster, mask: 0, codepoint };
 		}
 
+		test("keeps repeated vowels, medials and marks in their own syllable", () => {
+			const input = [0x1000, 0x103c, 0x102f, 0x1031, 0x1036, 0x103c, 0x1031,
+				0x1001, 0x1031, 0x20, 0x1002];
+			const infos = input.map((cp, index) => makeInfo(cp, index));
+			reorderMyanmar(infos);
+			expect(infos.map(info => info.cluster)).toEqual([6, 3, 1, 5, 0, 4, 2, 8, 7, 9, 10]);
+		});
+
+		test("a missing glyph before anusvara does not break reordering", () => {
+			const infos = [makeInfo(0x1000), makeInfo(0x1031), undefined, makeInfo(0x1036)];
+			reorderMyanmar(infos as GlyphInfo[]);
+			expect(infos.map(info => info?.codepoint)).toEqual([0x1031, 0x1000, undefined, 0x1036]);
+		});
+
 		test("handles empty array", () => {
 			const infos: GlyphInfo[] = [];
 			expect(() => reorderMyanmar(infos)).not.toThrow();
