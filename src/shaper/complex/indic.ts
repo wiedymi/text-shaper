@@ -586,78 +586,86 @@ export function setupIndicMasks(
 ): void {
 	for (let i = 0; i < syllables.length; i++) {
 		const syllable = syllables[i]!;
-		// Mark syllable boundaries in mask
-		for (let j = syllable.start; j < syllable.end; j++) {
-			const info = infos[j];
-			if (info) {
-				// Store syllable index in upper bits
-				info.mask = (i & 0xffff) << 16;
+		setSyllableMasks(infos, syllable, i);
+	}
+}
 
-				const cat = getIndicCategory(info.codepoint);
+function setSyllableMasks(
+	infos: GlyphInfo[],
+	syllable: Syllable,
+	index: number,
+): void {
+	// Mark syllable boundaries in mask
+	for (let j = syllable.start; j < syllable.end; j++) {
+		const info = infos[j];
+		if (info) {
+			// Store syllable index in upper bits
+			info.mask = (index & 0xffff) << 16;
 
-				// Nukta - always apply nukt feature
-				if (cat === IndicCategory.N) {
-					info.mask |= IndicFeatureMask.nukt;
+			const cat = getIndicCategory(info.codepoint);
+
+			// Nukta - always apply nukt feature
+			if (cat === IndicCategory.N) {
+				info.mask |= IndicFeatureMask.nukt;
+			}
+
+			// Halant handling
+			if (cat === IndicCategory.H) {
+				// Check position relative to base
+				if (j < syllable.baseConsonant) {
+					// Pre-base halant - half forms
+					info.mask |= IndicFeatureMask.half;
+				} else if (j > syllable.baseConsonant) {
+					// Post-base halant - below/post forms
+					info.mask |= IndicFeatureMask.blwf | IndicFeatureMask.pstf;
 				}
+			}
 
-				// Halant handling
-				if (cat === IndicCategory.H) {
-					// Check position relative to base
-					if (j < syllable.baseConsonant) {
-						// Pre-base halant - half forms
-						info.mask |= IndicFeatureMask.half;
-					} else if (j > syllable.baseConsonant) {
-						// Post-base halant - below/post forms
-						info.mask |= IndicFeatureMask.blwf | IndicFeatureMask.pstf;
-					}
+			// Consonant handling
+			if (cat === IndicCategory.C || cat === IndicCategory.Ra) {
+				if (
+					j < syllable.baseConsonant ||
+					(infos[j + 1]?.codepoint === 0x94d &&
+						infos[j + 2]?.codepoint === 0x200d)
+				) {
+					// Pre-base consonant
+					info.mask |= IndicFeatureMask.half | IndicFeatureMask.cjct;
+				} else if (j > syllable.baseConsonant) {
+					// Post-base consonant
+					info.mask |=
+						IndicFeatureMask.blwf |
+						IndicFeatureMask.pstf |
+						IndicFeatureMask.vatu;
 				}
+			}
 
-				// Consonant handling
-				if (cat === IndicCategory.C || cat === IndicCategory.Ra) {
-					if (
-						j < syllable.baseConsonant ||
-						(infos[j + 1]?.codepoint === 0x94d &&
-							infos[j + 2]?.codepoint === 0x200d)
-					) {
-						// Pre-base consonant
-						info.mask |= IndicFeatureMask.half | IndicFeatureMask.cjct;
-					} else if (j > syllable.baseConsonant) {
-						// Post-base consonant
-						info.mask |=
-							IndicFeatureMask.blwf |
-							IndicFeatureMask.pstf |
-							IndicFeatureMask.vatu;
-					}
-				}
+			// Reph handling
+			if (syllable.hasReph && j < syllable.start + 2) {
+				info.mask |= IndicFeatureMask.rphf;
+			}
 
-				// Reph handling
-				if (syllable.hasReph && j < syllable.start + 2) {
-					info.mask |= IndicFeatureMask.rphf;
+			// Matra handling
+			if (cat === IndicCategory.M) {
+				const matraPos = getMatraPosition(info.codepoint);
+				switch (matraPos) {
+					case MatraPosition.PreBase:
+						info.mask |= IndicFeatureMask.pref | IndicFeatureMask.pres;
+						break;
+					case MatraPosition.AboveBase:
+						info.mask |= IndicFeatureMask.abvf | IndicFeatureMask.abvs;
+						break;
+					case MatraPosition.BelowBase:
+						info.mask |= IndicFeatureMask.blwf | IndicFeatureMask.blws;
+						break;
+					case MatraPosition.PostBase:
+						info.mask |= IndicFeatureMask.pstf | IndicFeatureMask.psts;
+						break;
 				}
+			}
 
-				// Matra handling
-				if (cat === IndicCategory.M) {
-					const matraPos = getMatraPosition(info.codepoint);
-					switch (matraPos) {
-						case MatraPosition.PreBase:
-							info.mask |= IndicFeatureMask.pref | IndicFeatureMask.pres;
-							break;
-						case MatraPosition.AboveBase:
-							info.mask |= IndicFeatureMask.abvf | IndicFeatureMask.abvs;
-							break;
-						case MatraPosition.BelowBase:
-							info.mask |= IndicFeatureMask.blwf | IndicFeatureMask.blws;
-							break;
-						case MatraPosition.PostBase:
-							info.mask |= IndicFeatureMask.pstf | IndicFeatureMask.psts;
-							break;
-					}
-				}
-
-				// Syllable modifiers (anusvara, visarga)
-				if (cat === IndicCategory.SM) {
-					info.mask |= IndicFeatureMask.abvs | IndicFeatureMask.psts;
-				}
+			// Syllable modifiers (anusvara, visarga)
+			if (cat === IndicCategory.SM) {
+				info.mask |= IndicFeatureMask.abvs | IndicFeatureMask.psts;
 			}
 		}
 	}
@@ -677,29 +685,39 @@ export function reorderIndic(
 	const preBase: GlyphInfo[] = [];
 	for (let i = 0; i < syllables.length; i++) {
 		const syllable = syllables[i]!;
-		if (
-			mergeClusters &&
-			(syllable.hasReph ||
-				infos[syllable.baseConsonant + 1]?.codepoint === 0x93f)
-		) {
-			const cluster = infos[syllable.start]!.cluster;
-			for (let j = syllable.start + 1; j < syllable.end; j++)
-				infos[j]!.cluster = cluster;
-		}
-		reorderSyllable(infos, syllable, preBase);
+		reorderSyllable(infos, syllable, preBase, mergeClusters);
 	}
 }
 
-/**
- * Reorder a single syllable
- */
+/** Finish each syllable before parsing the next. Reordering never moves
+ * a glyph across the syllable boundary, so no array of spans is needed. */
+export function shapeIndic(infos: GlyphInfo[], mergeClusters: boolean): void {
+	const preBase: GlyphInfo[] = [];
+	let start = 0,
+		index = 0;
+	while (start < infos.length) {
+		const syllable = parseSyllable(infos, start);
+		setSyllableMasks(infos, syllable, index++);
+		if (syllable.end > start + 1)
+			reorderSyllable(infos, syllable, preBase, mergeClusters);
+		start = syllable.end;
+	}
+}
+
 function reorderSyllable(
 	infos: GlyphInfo[],
 	syllable: Syllable,
 	preBase: GlyphInfo[],
+	mergeClusters: boolean,
 ): void {
 	const { start, end, baseConsonant, hasReph } = syllable;
-
+	if (
+		mergeClusters &&
+		(hasReph || infos[baseConsonant + 1]?.codepoint === 0x93f)
+	) {
+		const cluster = infos[start]!.cluster;
+		for (let j = start + 1; j < end; j++) infos[j]!.cluster = cluster;
+	}
 	// Partition only this syllable. Splicing each matra shifts the rest of
 	// the paragraph and invalidates the indices of the remaining matras.
 	let write = baseConsonant + 1;

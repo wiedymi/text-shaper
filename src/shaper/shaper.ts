@@ -85,10 +85,8 @@ import {
 } from "./complex/hangul.ts";
 import { setupHebrewMasks } from "./complex/hebrew.ts";
 import {
-	findSyllables,
 	isIndic,
-	reorderIndic,
-	setupIndicMasks,
+	shapeIndic,
 	startsBrokenIndicSyllable,
 } from "./complex/indic.ts";
 import {
@@ -430,12 +428,13 @@ function insertDottedCircles(
 	font: Font,
 	buffer: UnicodeBuffer,
 	script: string,
+	indic: boolean,
 	input: Pick<UnicodeBuffer, "codepoints" | "clusters">,
 ) {
 	if (buffer.flags & BufferFlags.DoNotInsertDottedCircle) return input;
 	const { codepoints, clusters } = input;
 	const myanmar = script === "mymr";
-	const indic = isIndicScript(script);
+
 	const beginning =
 		buffer.flags & BufferFlags.BeginningOfText && !buffer.preContext.length;
 	if (!myanmar && !indic) {
@@ -567,7 +566,9 @@ function shapeBuffer(
 			!!font.glyphId(0x25cc),
 			!!font.glyphId(0x17c1),
 		);
-	input = insertDottedCircles(font, buffer, script, input);
+	const indic = isIndicScript(script);
+	if (indic || script === "mymr" || buffer.flags & BufferFlags.BeginningOfText)
+		input = insertDottedCircles(font, buffer, script, indic, input);
 	// The pooled initializer owns its loop, so keep the full check for reused buffers.
 	let mayHaveSelectors = reuse;
 	if (reuse) {
@@ -637,7 +638,7 @@ function shapeBuffer(
 		mayHaveSelectors && applyVariationSelectors(font, glyphBuffer);
 
 	// Pre-shaping: Apply complex script analysis
-	preShape(glyphBuffer, script, buffer.clusterLevel);
+	preShape(glyphBuffer, script, buffer.clusterLevel, indic);
 
 	// Apply GSUB
 	applyGsub(font, glyphBuffer, plan);
@@ -701,6 +702,7 @@ function preShape(
 	buffer: GlyphBuffer,
 	script: string,
 	clusterLevel: ClusterLevel,
+	indic: boolean,
 ): void {
 	// Arabic joining analysis
 	if (
@@ -731,14 +733,8 @@ function preShape(
 	}
 
 	// Indic scripts (syllable-based)
-	if (isIndicScript(script)) {
-		const syllables = findSyllables(buffer.infos);
-		setupIndicMasks(buffer.infos, syllables);
-		reorderIndic(
-			buffer.infos,
-			clusterLevel !== ClusterLevel.Characters,
-			syllables,
-		);
+	if (indic) {
+		shapeIndic(buffer.infos, clusterLevel !== ClusterLevel.Characters);
 		return;
 	}
 
