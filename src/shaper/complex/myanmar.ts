@@ -1,4 +1,5 @@
-import type { GlyphInfo } from "../../types.ts";
+import type { UnicodeBuffer } from "../../buffer/unicode-buffer.ts";
+import { ClusterLevel, type GlyphInfo } from "../../types.ts";
 
 /**
  * Myanmar shaper
@@ -251,23 +252,68 @@ export function setupMyanmarMasks(infos: GlyphInfo[]): void {
 	}
 }
 
+function isKinziStart(cp: number): boolean {
+	return cp === 0x1004 || cp === 0x101b || cp === 0x105a;
+}
+
+function isMyanmarBase(cp: number): boolean {
+	if (cp === 0x25cc) return true;
+	const category = getMyanmarCategory(cp);
+	return (
+		category === MyanmarCategory.Consonant ||
+		category === MyanmarCategory.IndependentVowel
+	);
+}
+
+/** Supply missing bases in a stack. A kinzi prefix needs a following base,
+ * while a virama after an asat outside kinzi starts a new broken syllable. */
+export function preprocessMyanmar(buffer: UnicodeBuffer) {
+	const { codepoints, clusters } = buffer;
+	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
+	for (let i = 0; i < codepoints.length; i++) {
+		const cp = codepoints[i]!;
+		if (cp === 0x1039 && codepoints[i - 1] === 0x103a) {
+			const kinzi = isKinziStart(codepoints[i - 2] ?? 0);
+			if (!kinzi || !isMyanmarBase(codepoints[i + 1] ?? 0)) {
+				result ??= {
+					codepoints: codepoints.slice(0, i),
+					clusters: clusters.slice(0, i),
+				};
+				const cluster =
+					buffer.clusterLevel === ClusterLevel.MonotoneGraphemes
+						? clusters[i - 1]!
+						: clusters[i]!;
+				if (kinzi) {
+					result.codepoints.push(cp, 0x25cc);
+					result.clusters.push(clusters[i]!, clusters[i - 2]!);
+					continue;
+				}
+				result.codepoints.push(0x25cc);
+				result.clusters.push(cluster);
+			}
+		}
+		if (result) {
+			result.codepoints.push(cp);
+			result.clusters.push(clusters[i]!);
+		}
+	}
+	return result ?? buffer;
+}
+
 /**
  * Reorder Myanmar pre-base vowels and medials
  * ေ and ြ should visually appear before the base consonant
  */
-export function reorderMyanmar(infos: GlyphInfo[]): void {
+export function reorderMyanmar(
+	infos: GlyphInfo[],
+	clusterLevel = ClusterLevel.MonotoneGraphemes,
+): void {
 	const preBase: GlyphInfo[] = [];
 	let i = 0;
 
 	while (i < infos.length) {
 		const info = infos[i];
-		if (!info) {
-			i++;
-			continue;
-		}
-		const cat = getMyanmarCategory(info.codepoint);
-
-		if (cat !== MyanmarCategory.Consonant && info.codepoint !== 0x25cc) {
+		if (!info || !isMyanmarBase(info.codepoint)) {
 			i++;
 			continue;
 		}
@@ -275,19 +321,18 @@ export function reorderMyanmar(infos: GlyphInfo[]): void {
 		let j = i + 1;
 		// Kinzi (nga + asat + virama) follows the base in visual order.
 		if (
-			(info.codepoint === 0x1004 ||
-				info.codepoint === 0x101b ||
-				info.codepoint === 0x105a) &&
+			isKinziStart(info.codepoint) &&
 			infos[i + 1]?.codepoint === 0x103a &&
 			infos[i + 2]?.codepoint === 0x1039 &&
-			infos[i + 3] &&
-			getMyanmarCategory(infos[i + 3]!.codepoint) === MyanmarCategory.Consonant
+			isMyanmarBase(infos[i + 3]?.codepoint ?? 0)
 		) {
 			const consonant = infos[i + 3]!;
 			const cluster = consonant.cluster;
 			for (
 				let k = i + 3;
-				k < infos.length && infos[k]!.cluster === cluster;
+				clusterLevel !== ClusterLevel.Characters &&
+				k < infos.length &&
+				infos[k]!.cluster === cluster;
 				k++
 			)
 				infos[k]!.cluster = info.cluster;
@@ -295,6 +340,16 @@ export function reorderMyanmar(infos: GlyphInfo[]): void {
 			infos[i] = consonant;
 			j += 3;
 		}
+		// A subjoined consonant belongs to the same base. A pre-base vowel
+		// following the stack must move in front of the entire stack.
+		while (
+			infos[j]?.codepoint === 0x1039 &&
+			isMyanmarBase(infos[j + 1]?.codepoint ?? 0)
+		) {
+			j += 2;
+		}
+		const stacked = j > i + 1;
+		let lastMoved = i;
 		// Compact only this syllable. Splicing each vowel out of the run would
 		// repeatedly move every subsequent syllable in the paragraph.
 		let write = j;
@@ -303,12 +358,14 @@ export function reorderMyanmar(infos: GlyphInfo[]): void {
 			if (glyph) {
 				const cp = glyph.codepoint;
 				if (cp === 0x1031 || cp === 0x103c) {
+					lastMoved = j;
 					preBase.push(glyph);
 					continue;
 				}
 				const category = getMyanmarCategory(cp);
 				if (
 					category === MyanmarCategory.Consonant ||
+					category === MyanmarCategory.IndependentVowel ||
 					category === MyanmarCategory.Other
 				)
 					break;
@@ -339,9 +396,20 @@ export function reorderMyanmar(infos: GlyphInfo[]): void {
 				if (glyph.codepoint === 0x1031) infos[left++] = glyph;
 				else infos[right--] = glyph;
 			}
-			i += preBase.length;
+			// Merge only the crossed span. Preserve later character clusters.
+			if (
+				clusterLevel === ClusterLevel.MonotoneCharacters ||
+				(stacked && clusterLevel === ClusterLevel.MonotoneGraphemes)
+			) {
+				const end =
+					clusterLevel === ClusterLevel.MonotoneCharacters ? lastMoved + 1 : j;
+				for (let k = i; k < end; k++) {
+					const glyph = infos[k];
+					if (glyph) glyph.cluster = info.cluster;
+				}
+			}
 			preBase.length = 0;
 		}
-		i++;
+		i = j;
 	}
 }

@@ -58,10 +58,19 @@ for (const [script, name, text, ids] of [
 	["deva", "Devanagari", [0x93f], [67, 134]],
 	["mymr", "Myanmar", [0x103d, 0x103e, 0x1031], [372, 386, 362]],
 	["khmr", "Khmer", [0x17d2, 0x179a], [220, 384]],
+	["deva", "Devanagari", [0x94d, 0x200d, 0x91f, 0x93f], [67, 134, 81, 3, 35]],
+	["mymr", "Myanmar", [0x1004, 0x103a, 0x1039], [386, 189]],
+	[
+		"mymr",
+		"Myanmar",
+		[0x103a, 0x1039, 0x1018, 0x1031],
+		[386, 381, 372, 386, 271],
+	],
+	["mymr", "Myanmar", [0x1000, 0x1039, 0x1018, 0x1031], [372, 4, 271]],
 ] as const) {
 	const path = `reference/rustybuzz/benches/fonts/NotoSans${name}-Regular.ttf`;
 	test.skipIf(!(await Bun.file(path).exists()))(
-		`${name} reorders a broken syllable around its dotted circle`,
+		`${name} reorders syllable ${text.map((cp) => cp.toString(16)).join(" ")}`,
 		async () => {
 			const f = await Font.fromFile(path);
 			const input = new UnicodeBuffer().addCodepoints([...text], 23);
@@ -91,4 +100,31 @@ test("never insert a missing dotted-circle glyph", async () => {
 			mark,
 		]);
 	}
+});
+
+test("do not move Myanmar stack clusters in character mode", () => {
+	const input = new UnicodeBuffer()
+		.addCodepoints([0x1000, 0x1039, 0x1018, 0x1031], 12)
+		.setClusterLevel(ClusterLevel.Characters);
+	expect(
+		shape(font, input, { script: "mymr" }).infos.map((g) => g.cluster),
+	).toEqual([15, 12, 13, 14]);
+});
+
+test("a suppressed circle stays absent after an incomplete kinzi prefix", () => {
+	const input = new UnicodeBuffer()
+		.addCodepoints([0x1004, 0x103a, 0x1039])
+		.setFlags(BufferFlags.DoNotInsertDottedCircle);
+	expect(
+		shape(font, input, { script: "mymr" }).infos.map((g) => g.codepoint),
+	).toEqual(input.codepoints);
+});
+
+test("Myanmar pre-base movement keeps monotone character clusters ordered", () => {
+	const input = new UnicodeBuffer()
+		.addCodepoints([0x1000, 0x1031, 0x1001], 15)
+		.setClusterLevel(ClusterLevel.MonotoneCharacters);
+	expect(
+		shape(font, input, { script: "mymr" }).infos.map((g) => g.cluster),
+	).toEqual([15, 15, 17]);
 });

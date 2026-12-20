@@ -339,7 +339,17 @@ function parseSyllable(infos: GlyphInfo[], start: number): Syllable {
 		const cp = info.codepoint ?? 0;
 		const cat = getIndicCategory(cp);
 
-		if (cat === IndicCategory.C || cat === IndicCategory.Ra) {
+		// A dotted circle can start an explicit joined cluster. Without
+		// the joiner, the consonant following its halant starts a new syllable.
+		const joinedPlaceholder =
+			cat === IndicCategory.Dotted_Circle &&
+			getIndicCategory(infos[pos + 1]?.codepoint ?? 0) === IndicCategory.H &&
+			infos[pos + 2]?.codepoint === 0x200d;
+		if (
+			cat === IndicCategory.C ||
+			cat === IndicCategory.Ra ||
+			joinedPlaceholder
+		) {
 			lastConsonant = pos;
 			pos++;
 			// Check for nukta

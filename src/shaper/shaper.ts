@@ -98,6 +98,7 @@ import {
 } from "./complex/khmer.ts";
 import {
 	isMyanmar,
+	preprocessMyanmar,
 	reorderMyanmar,
 	setupMyanmarMasks,
 } from "./complex/myanmar.ts";
@@ -497,6 +498,13 @@ function shapeBuffer(
 			!!font.glyphId(0x25cc),
 			!!font.glyphId(0x17c1),
 		);
+	else if (
+		script === "mymr" &&
+		!(buffer.flags & BufferFlags.DoNotInsertDottedCircle) &&
+		buffer.codepoints.includes(0x1039) &&
+		font.glyphId(0x25cc)
+	)
+		input = preprocessMyanmar(buffer);
 	// Khmer handles orphan marks before splitting vowels. Avoid inserting a
 	// second base when preprocessing has already supplied one.
 	if (
@@ -707,7 +715,7 @@ function preShape(
 	// Myanmar (medials, pre-base vowels, stacking)
 	if (script === "mymr") {
 		setupMyanmarMasks(buffer.infos);
-		reorderMyanmar(buffer.infos);
+		reorderMyanmar(buffer.infos, clusterLevel);
 		return;
 	}
 
