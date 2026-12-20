@@ -7,6 +7,8 @@ import ShapingPlayground from '../components/ShapingPlayground.vue'
 import VariableFontPlayground from '../components/VariableFontPlayground.vue'
 import GlyphInspector from '../components/GlyphInspector.vue'
 import RasterPreview from '../components/RasterPreview.vue'
+import BenchmarkComparison from '../components/BenchmarkComparison.vue'
+import BenchmarkTimings from '../components/BenchmarkTimings.vue'
 import BenchmarkHero from '../components/BenchmarkHero.vue'
 
 export default {
@@ -18,6 +20,8 @@ export default {
     app.component('VariableFontPlayground', VariableFontPlayground)
     app.component('GlyphInspector', GlyphInspector)
     app.component('RasterPreview', RasterPreview)
+    app.component('BenchmarkComparison', BenchmarkComparison)
+    app.component('BenchmarkTimings', BenchmarkTimings)
     app.component('BenchmarkHero', BenchmarkHero)
   }
 } satisfies Theme
