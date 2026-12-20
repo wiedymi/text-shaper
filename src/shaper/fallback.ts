@@ -1,7 +1,7 @@
 import type { Font } from "../font/font.ts";
 import { getGlyphClass } from "../font/tables/gdef.ts";
 import { getKernValue } from "../font/tables/kern.ts";
-import type { GlyphId, GlyphInfo, GlyphPosition } from "../types.ts";
+import type { GlyphInfo, GlyphPosition } from "../types.ts";
 import { GlyphClass } from "../types.ts";
 import { getCombiningClass } from "../unicode/normalize.ts";
 
@@ -59,106 +59,52 @@ export function applyFallbackMarkPositioning(
 	// Fast path: skip entirely if no marks detected
 	if (!hasAnyMarks(infos)) return;
 
-	// Cache glyph classes to avoid repeated GDEF lookups
-	const glyphClassCache = new Map<GlyphId, number>();
-	const getClass = (glyphId: GlyphId): number => {
-		let cls = glyphClassCache.get(glyphId);
-		if (cls === undefined) {
-			cls = font.gdef ? getGlyphClass(font.gdef, glyphId) : 0;
-			glyphClassCache.set(glyphId, cls);
-		}
-		return cls;
-	};
-
+	// Keep the nearest base as we advance. Searching backwards per mark
+	// makes a single long run of combining characters quadratic.
+	let baseIndex = -1;
+	const gdef = font.gdef;
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i]!;
-		const pos = positions[i]!;
-
-		const glyphClass = getClass(info.glyphId);
+		const cls = getGlyphClass(gdef, info.glyphId);
 		const ccc = getCombiningClass(info.codepoint);
+		const previous = baseIndex;
+		if (cls === GlyphClass.Base || (cls === 0 && ccc === 0)) baseIndex = i;
+		if (previous < 0 || (cls !== GlyphClass.Mark && ccc === 0)) continue;
 
-		// Skip if not a mark
-		if (glyphClass !== GlyphClass.Mark && ccc === 0) continue;
-
-		// Find the base glyph
-		let baseIndex = -1;
-		for (let j = i - 1; j >= 0; j--) {
-			const prevInfo = infos[j]!;
-			const prevClass = getClass(prevInfo.glyphId);
-			const prevCcc = getCombiningClass(prevInfo.codepoint);
-
-			if (prevClass === GlyphClass.Base || (prevClass === 0 && prevCcc === 0)) {
-				baseIndex = j;
-				break;
-			}
-		}
-
-		if (baseIndex < 0) continue;
-
-		const baseInfo = infos[baseIndex]!;
-		const basePos = positions[baseIndex]!;
-
-		// Get base glyph metrics
-		const baseAdvance = font.advanceWidth(baseInfo.glyphId);
-
-		// Position mark relative to base based on combining class
-		// This is a simplified heuristic - real mark positioning uses anchors
-		positionMarkFallback(font, info, pos, baseInfo, basePos, baseAdvance, ccc);
-
-		// Mark has zero advance (already accounted for in base)
+		const pos = positions[i]!;
+		const base = positions[previous]!;
+		const width = font.advanceWidth(infos[previous]!.glyphId);
+		const markWidth = font.advanceWidth(info.glyphId);
+		// Full-cell marks in a fixed-pitch font already contain the vertical
+		// placement in their outlines. Overlay their cell on the base cell.
+		const fullCell =
+			width > 0 && width === markWidth && font.post?.isFixedPitch;
+		pos.xOffset = base.xOffset + (width - markWidth) / 2 - width;
+		pos.yOffset =
+			base.yOffset + (fullCell ? 0 : fallbackHeight(ccc) * font.unitsPerEm);
 		pos.xAdvance = 0;
 		pos.yAdvance = 0;
 	}
 }
 
-function positionMarkFallback(
-	font: Font,
-	markInfo: GlyphInfo,
-	markPos: GlyphPosition,
-	_baseInfo: GlyphInfo,
-	basePos: GlyphPosition,
-	baseAdvance: number,
-	ccc: number,
-): void {
-	const markAdvance = font.advanceWidth(markInfo.glyphId);
-	const unitsPerEm = font.unitsPerEm;
-
-	// Default: center mark over base
-	let xOffset = (baseAdvance - markAdvance) / 2;
-	let yOffset = 0;
-
-	// Position based on combining class
-	if (ccc >= 200 && ccc <= 240) {
-		// Above marks (ccc 230 is common for above)
-		yOffset = unitsPerEm * 0.7; // 70% of em height
-		xOffset = (baseAdvance - markAdvance) / 2;
-	} else if (ccc >= 202 && ccc <= 220) {
-		// Below marks (ccc 220 is common for below)
-		yOffset = -unitsPerEm * 0.15;
-		xOffset = (baseAdvance - markAdvance) / 2;
-	} else if (ccc === 1) {
-		// Overlay marks
-		xOffset = (baseAdvance - markAdvance) / 2;
-		yOffset = unitsPerEm * 0.3;
-	} else if (ccc >= 7 && ccc <= 9) {
-		// Nukta, virama (below consonant)
-		yOffset = -unitsPerEm * 0.1;
-		xOffset = (baseAdvance - markAdvance) / 2;
-	} else if (ccc >= 10 && ccc <= 35) {
-		// Hebrew/Arabic vowels - specific positioning
-		if (ccc <= 22) {
-			// Hebrew below vowels
-			yOffset = -unitsPerEm * 0.2;
-		} else {
-			// Arabic marks
-			yOffset = ccc < 30 ? -unitsPerEm * 0.15 : unitsPerEm * 0.6;
-		}
-		xOffset = (baseAdvance - markAdvance) / 2;
-	}
-
-	// Apply offset relative to base position
-	markPos.xOffset = basePos.xOffset + xOffset - baseAdvance;
-	markPos.yOffset = basePos.yOffset + yOffset;
+// Approximate vertical placement in em units when the font has no anchors.
+function fallbackHeight(ccc: number): number {
+	if (ccc === 1) return 0.3;
+	if (ccc >= 7 && ccc <= 9) return -0.1;
+	if (ccc >= 10 && ccc <= 22) return -0.2;
+	if (ccc >= 23 && ccc <= 35) return ccc < 30 ? -0.15 : 0.6;
+	if (
+		ccc === 200 ||
+		ccc === 202 ||
+		ccc === 218 ||
+		ccc === 220 ||
+		ccc === 222 ||
+		ccc === 233 ||
+		ccc === 240
+	)
+		return -0.15;
+	if (ccc >= 200 && ccc <= 240) return 0.7;
+	return 0;
 }
 
 /**
