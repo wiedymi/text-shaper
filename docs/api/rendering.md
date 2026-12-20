@@ -47,7 +47,7 @@ function getGlyphPath(font: Font, glyphId: GlyphId): GlyphPath | null
 
 **Example:**
 ```typescript
-import { Font, getGlyphPath } from "typeshaper";
+import { Font, getGlyphPath } from "text-shaper";
 
 const font = await Font.fromFile("font.ttf");
 const glyphId = font.glyphIdForChar("A");
@@ -169,7 +169,7 @@ function pathToSVGWithMatrix(
 
 **Example:**
 ```typescript
-import { getGlyphPath, pathToSVGWithMatrix, rotate2D, scale2D, multiply2D } from "typeshaper";
+import { getGlyphPath, pathToSVGWithMatrix, rotate2D, scale2D, multiply2D } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
 if (path) {
@@ -237,7 +237,7 @@ function shapedTextToSVG(
 
 **Example:**
 ```typescript
-import { Font, UnicodeBuffer, shape, glyphBufferToShapedGlyphs, shapedTextToSVG } from "typeshaper";
+import { Font, UnicodeBuffer, shape, glyphBufferToShapedGlyphs, shapedTextToSVG } from "text-shaper";
 
 const font = await Font.fromFile("font.ttf");
 const buffer = new UnicodeBuffer();
@@ -340,7 +340,7 @@ function pathToCanvasWithMatrix(
 
 **Example:**
 ```typescript
-import { getGlyphPath, pathToCanvasWithMatrix, rotate2D, scale2D, multiply2D } from "typeshaper";
+import { translate2D, getGlyphPath, pathToCanvasWithMatrix, rotate2D, scale2D, multiply2D } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
 if (path && ctx) {
@@ -500,7 +500,7 @@ import {
   glyphBufferToShapedGlyphs,
   renderShapedText,
   shapedTextToSVG
-} from "typeshaper";
+} from "text-shaper";
 
 async function renderText() {
   // Load font
@@ -508,7 +508,7 @@ async function renderText() {
 
   // Create buffer and add text
   const buffer = new UnicodeBuffer();
-  buffer.addStr("Hello, TypeShaper!");
+  buffer.addStr("Hello, TextShaper!");
 
   // Shape the text
   const shaped = shape(font, buffer);
@@ -552,7 +552,7 @@ import {
   shape,
   glyphBufferToShapedGlyphs,
   renderShapedText
-} from "typeshaper";
+} from "text-shaper";
 
 async function renderVariableText() {
   const font = await Font.fromFile("variable.ttf");
@@ -726,7 +726,7 @@ import {
   rotate2D,
   multiply2D,
   rasterizePath
-} from "typeshaper";
+} from "text-shaper";
 
 // Rotate and scale a glyph
 const path = getGlyphPath(font, glyphId);
@@ -749,6 +749,7 @@ if (path) {
 
 ```typescript
 import {
+	pathToCanvas,
   getGlyphPath,
   pathToCanvasWithMatrix,
   pathToCanvasWithMatrix3D,
@@ -758,7 +759,7 @@ import {
   translate2D,
   multiply2D,
   type Matrix3x3
-} from "typeshaper";
+} from "text-shaper";
 
 const canvas = document.createElement("canvas");
 canvas.width = 400;
@@ -812,7 +813,7 @@ import {
   scale2D,
   multiply2D,
   type Matrix3x3
-} from "typeshaper";
+} from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
 if (path) {
@@ -858,7 +859,7 @@ import {
   scale2D,
   multiply2D,
   type Matrix3x3
-} from "typeshaper";
+} from "text-shaper";
 
 const font = await Font.fromFile("font.ttf");
 const buffer = new UnicodeBuffer();

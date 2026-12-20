@@ -10,7 +10,7 @@ export interface BenchResult {
 export function measure(
 	name: string,
 	fn: () => void,
-	options: { warmup?: number; iterations?: number; batchSize?: number } = {},
+	options: { warmup?: number; iterations?: number; batchSize?: number; beforeBatch?: () => void } = {},
 ): BenchResult {
 	const { warmup = 100, iterations = 3, batchSize = 1000 } = options
 
@@ -23,6 +23,7 @@ export function measure(
 	// Each iteration measures a batch of operations
 	const times: number[] = []
 	for (let i = 0; i < iterations; i++) {
+		options.beforeBatch?.()
 		const start = performance.now()
 		for (let j = 0; j < batchSize; j++) {
 			fn()
@@ -74,61 +75,12 @@ function formatNumber(n: number, decimals = 2): string {
 	return n.toFixed(decimals)
 }
 
-function padRight(str: string, len: number): string {
-	return str + " ".repeat(Math.max(0, len - str.length))
-}
-
-function padLeft(str: string, len: number): string {
-	return " ".repeat(Math.max(0, len - str.length)) + str
-}
-
-export function printComparison(title: string, results: BenchResult[], baseline?: string): void {
+// These exploratory cases do not check output equivalence. Report raw costs only.
+export function printComparison(title: string, results: BenchResult[], _baseline?: string): void {
 	console.log(`\n${title}`)
-
-	const baselineResult = baseline
-		? results.find((r) => r.name === baseline)
-		: results[0]
-
-	const rows = results.map((r) => {
-		let comparison = "baseline"
-		if (baselineResult && r.name !== baselineResult.name) {
-			const ratio = r.opsPerSec / baselineResult.opsPerSec
-			if (ratio > 1) {
-				comparison = `${ratio.toFixed(2)}x faster`
-			} else {
-				comparison = `${(1 / ratio).toFixed(2)}x slower`
-			}
-		}
-		return {
-			name: r.name,
-			opsPerSec: formatNumber(r.opsPerSec),
-			avgMs: r.avgMs.toFixed(3),
-			comparison,
-		}
-	})
-
-	const cols = {
-		name: Math.max(8, ...rows.map((r) => r.name.length)),
-		opsPerSec: Math.max(8, ...rows.map((r) => r.opsPerSec.length)),
-		avgMs: Math.max(8, ...rows.map((r) => r.avgMs.length)),
-		comparison: Math.max(12, ...rows.map((r) => r.comparison.length)),
+	for (const result of results) {
+		console.log(`  ${result.name.padEnd(30)} ${formatNumber(result.opsPerSec)} ops/s   ${(result.avgMs * 1000).toFixed(3)} µs/op`)
 	}
-
-	const line = `├${"─".repeat(cols.name + 2)}┼${"─".repeat(cols.opsPerSec + 2)}┼${"─".repeat(cols.avgMs + 2)}┼${"─".repeat(cols.comparison + 2)}┤`
-	const top = `┌${"─".repeat(cols.name + 2)}┬${"─".repeat(cols.opsPerSec + 2)}┬${"─".repeat(cols.avgMs + 2)}┬${"─".repeat(cols.comparison + 2)}┐`
-	const bottom = `└${"─".repeat(cols.name + 2)}┴${"─".repeat(cols.opsPerSec + 2)}┴${"─".repeat(cols.avgMs + 2)}┴${"─".repeat(cols.comparison + 2)}┘`
-
-	console.log(top)
-	console.log(
-		`│ ${padRight("Library", cols.name)} │ ${padLeft("ops/sec", cols.opsPerSec)} │ ${padLeft("avg (ms)", cols.avgMs)} │ ${padRight("vs baseline", cols.comparison)} │`,
-	)
-	console.log(line)
-	for (const row of rows) {
-		console.log(
-			`│ ${padRight(row.name, cols.name)} │ ${padLeft(row.opsPerSec, cols.opsPerSec)} │ ${padLeft(row.avgMs, cols.avgMs)} │ ${padRight(row.comparison, cols.comparison)} │`,
-		)
-	}
-	console.log(bottom)
 }
 
 export async function loadTextFile(path: string): Promise<string> {

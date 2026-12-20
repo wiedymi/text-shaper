@@ -45,7 +45,7 @@ buffer.addCodepoint(0x0041); // 'A'
 Set text direction.
 
 ```typescript
-import { Direction } from "typeshaper";
+import { Direction } from "text-shaper";
 
 buffer.setDirection(Direction.RTL); // Right-to-left
 buffer.setDirection(Direction.LTR); // Left-to-right (default)
@@ -53,7 +53,7 @@ buffer.setDirection(Direction.LTR); // Left-to-right (default)
 
 **`setScript(script: string): this`**
 
-Set script (ISO 15924 tag, e.g., 'Latn', 'Arab').
+Use an OpenType script tag such as `latn` or `arab`.
 
 ```typescript
 buffer.setScript("arab");
@@ -61,10 +61,10 @@ buffer.setScript("arab");
 
 **`setLanguage(language: string | null): this`**
 
-Set language (BCP 47 tag, e.g., 'en', 'ar').
+Set language (OpenType language system tag, e.g., 'ENG ', 'ARA ').
 
 ```typescript
-buffer.setLanguage("en");
+buffer.setLanguage("ENG ");
 ```
 
 **`setClusterLevel(level: ClusterLevel): this`**
@@ -72,7 +72,7 @@ buffer.setLanguage("en");
 Set cluster level for glyph-character mapping.
 
 ```typescript
-import { ClusterLevel } from "typeshaper";
+import { ClusterLevel } from "text-shaper";
 
 buffer.setClusterLevel(ClusterLevel.MonotoneGraphemes);
 ```
@@ -82,7 +82,7 @@ buffer.setClusterLevel(ClusterLevel.MonotoneGraphemes);
 Set buffer flags.
 
 ```typescript
-import { BufferFlags } from "typeshaper";
+import { BufferFlags } from "text-shaper";
 
 buffer.setFlags(BufferFlags.BeginningOfText | BufferFlags.EndOfText);
 ```
@@ -241,7 +241,7 @@ Reverse range [start, end).
 Get total advance width and height.
 
 ```typescript
-const advance = buffer.getTotalAdvance();
+const advance = glyphBuffer.getTotalAdvance();
 console.log(`Width: ${advance.x}, Height: ${advance.y}`);
 ```
 
@@ -250,7 +250,7 @@ console.log(`Width: ${advance.x}, Height: ${advance.y}`);
 Serialize to HarfBuzz-compatible format.
 
 ```typescript
-const str = buffer.serialize();
+const str = glyphBuffer.serialize();
 // "[65=0+640|66=1+600|67=2+580]"
 ```
 
@@ -267,7 +267,7 @@ Get clusters as array.
 The buffer is iterable:
 
 ```typescript
-for (const { info, position } of buffer) {
+for (const { info, position } of glyphBuffer) {
   console.log(info.glyphId, position.xAdvance);
 }
 ```

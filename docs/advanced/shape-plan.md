@@ -25,7 +25,7 @@ A shape plan answers: "Given this script, language, text direction, and set of f
 Shape plans are created during the `shape()` call:
 
 ```typescript
-import { shape } from "text-shaper";
+import { shape, tag } from "text-shaper";
 
 const result = shape(font, buffer, {
   script: "arab",
@@ -130,23 +130,11 @@ const result1 = shape(font, buffer1, { script: "latn" });
 const result2 = shape(font, buffer2, { script: "latn" });
 ```
 
-Cache key format:
-
-```
-"latn|null|ltr|liga:1,kern:1|"
- ^^^^  ^^   ^^^  ^^^^^^^^^^^  ^^
- │     │    │    │            └─ axis coords (if variable font)
- │     │    │    └─ features (sorted)
- │     │    └─ direction
- │     └─ language (null = default)
- └─ script
-```
-
 ### Cache Size and Eviction
 
 - Cache is per-font (using `WeakMap`)
 - Maximum 64 plans per font
-- LRU eviction: oldest plan removed when cache is full
+- When full, the cache removes the first plan inserted (FIFO). A cache hit does not move the plan.
 - Cache is garbage collected when font is no longer referenced
 
 ## Feature Variations (Variable Fonts)
@@ -170,10 +158,10 @@ Example: A font might use different kerning lookups at bold weights.
 
 ## Manual Plan Creation
 
-You can create plans manually without caching:
+`createShapePlan` uses the same cache as `shape`.
 
 ```typescript
-import { createShapePlan } from "text-shaper/shaper/shape-plan";
+import { createShapePlan, tag } from "text-shaper";
 
 const plan = createShapePlan(
   font,
@@ -208,7 +196,7 @@ for (const { index, lookup } of plan.gsubLookups) {
 
 ## Feature Order
 
-Features are applied in the order they appear in the font's feature list, not in the order specified by the user. User features only enable or disable features, they don't reorder them.
+TextShaper collects the lookup indices for enabled features, removes duplicates, and applies them in lookup list order.
 
 ```typescript
 // Features will be applied in font's order, not this order
@@ -224,7 +212,9 @@ shape(font, buffer, {
 To see the order, inspect the shape plan:
 
 ```typescript
-const plan = createShapePlan(font, "latn", null, "ltr", features);
+import { createShapePlan, feature } from "text-shaper";
+
+const plan = createShapePlan(font, "latn", null, "ltr", [feature("liga")]);
 for (const { index, lookup } of plan.gsubLookups) {
   // Lookups are in application order
   console.log(`Lookup ${index}`);
@@ -264,8 +254,6 @@ shape(font, buffer, { script: "khmr", language: "KHM" });
 3. **Use Face for variable fonts**: Axis coordinates are part of cache key
 4. **Avoid per-glyph feature changes**: Not supported, use separate shape calls
 
-Good:
-
 ```typescript
 // Single plan, cached
 for (const paragraph of paragraphs) {
@@ -273,43 +261,21 @@ for (const paragraph of paragraphs) {
 }
 ```
 
-Bad:
-
-```typescript
-// New plan for each paragraph
-for (const paragraph of paragraphs) {
-  shape(font, paragraph, {
-    script: "latn",
-    features: [feature("ss01", Math.random() > 0.5)]
-  });
-}
-```
+Alternating one feature between on and off creates at most two plans when the other parameters stay the same.
 
 ## Debugging Shape Plans
 
-Enable verbose logging to see which lookups are applied:
+Inspect the active lookup indices and find which features in the font reference them. Multiple features can share a lookup, so this list alone cannot tell you which feature enabled it.
 
 ```typescript
+import { createShapePlan, tagToString } from "text-shaper";
+
 const plan = createShapePlan(font, "arab", null, "rtl");
-
-console.log("GSUB lookups:");
+const records = font.gsub?.featureList.features ?? [];
 for (const { index, lookup } of plan.gsubLookups) {
-  const features = getLookupsFeatures(font.gsub, index);
-  console.log(`  ${index}: ${lookup.type} (features: ${features.join(", ")})`);
-}
-```
-
-Compare against expected features:
-
-```typescript
-const expectedFeatures = ["ccmp", "locl", "isol", "fina", "medi", "init", "rlig", "liga"];
-const actualFeatures = new Set(
-  plan.gsubLookups.flatMap(({ index }) => getLookupsFeatures(font.gsub, index))
-);
-
-for (const feat of expectedFeatures) {
-  if (!actualFeatures.has(feat)) {
-    console.warn(`Missing feature: ${feat}`);
-  }
+  const tags = records
+    .filter(record => record.feature.lookupListIndices.includes(index))
+    .map(record => tagToString(record.featureTag));
+  console.log(index, lookup.type, tags);
 }
 ```

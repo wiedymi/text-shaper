@@ -10,22 +10,11 @@ TypeScript-first text shaping engine with OpenType layout, TrueType hinting, and
 
 ## Performance
 
-text-shaper outperforms harfbuzzjs (WebAssembly) and opentype.js across all benchmarks:
-
-| Category | vs harfbuzzjs | vs opentype.js |
-|----------|---------------|----------------|
-| Path Extraction | 16x faster | 10x faster |
-| Text to SVG | 1.2-1.5x faster | 4-6x faster |
-| Latin Shaping | 1.5x faster | 22x faster |
-| Arabic Shaping | 1.2x faster | 86x faster |
-| Hebrew Shaping | 1.6x faster | 33x faster |
-| Hindi Shaping | 3.6x faster | 11x faster |
-| Myanmar Shaping | 10.5x faster | 17x faster |
-| CJK Shaping | 1.3-1.5x faster | 11-13x faster |
+See the [benchmark report](https://text-shaper.pages.dev/benchmarks) for timings, test inputs, and glyph comparisons. Results depend on the font, script, runtime, and cache state.
 
 ## Features
 
-- **OpenType Layout**: Full GSUB (substitution) and GPOS (positioning) support
+- **OpenType Layout**: GSUB (substitution) and GPOS (positioning) support
 - **Complex Scripts**: Arabic, Indic, USE (Universal Shaping Engine) shapers
 - **Variable Fonts**: fvar, gvar, avar, HVAR, VVAR, MVAR tables
 - **AAT Support**: morx, kerx, trak tables for Apple fonts
@@ -65,8 +54,8 @@ const glyphBuffer = shape(font, buffer);
 
 // Access shaped glyphs
 for (let i = 0; i < glyphBuffer.length; i++) {
-  const info = glyphBuffer.info[i];
-  const pos = glyphBuffer.pos[i];
+  const info = glyphBuffer.infos[i];
+  const pos = glyphBuffer.positions[i];
   console.log(`Glyph ${info.glyphId}: advance=${pos.xAdvance}`);
 }
 ```
@@ -123,7 +112,7 @@ const glyphBuffer = shape(font, buffer, {
 // Or use convenience helpers
 import { smallCaps, standardLigatures, kerning, combineFeatures } from "text-shaper";
 
-const glyphBuffer = shape(font, buffer, {
+const withHelpers = shape(font, buffer, {
   features: combineFeatures(smallCaps(), standardLigatures(), kerning()),
 });
 ```
@@ -131,14 +120,11 @@ const glyphBuffer = shape(font, buffer, {
 ### Variable Fonts
 
 ```typescript
-import { Font, shape, UnicodeBuffer, tag } from "text-shaper";
+import { Face, shape, UnicodeBuffer } from "text-shaper";
 
-const glyphBuffer = shape(font, buffer, {
-  variations: [
-    { tag: tag("wght"), value: 700 },  // Bold
-    { tag: tag("wdth"), value: 75 },   // Condensed
-  ],
-});
+// Use a variable font that has weight and width axes.
+const face = new Face(font, { wght: 700, wdth: 75 });
+const glyphBuffer = shape(face, new UnicodeBuffer().addStr("Bold"));
 ```
 
 ### Rendering to SVG
@@ -190,7 +176,8 @@ if (path) {
   const sdf = renderSdf(path, {
     width: 64,
     height: 64,
-    scale: 1,
+    scale: 48 / font.unitsPerEm,
+    offsetX: 8, offsetY: 52, flipY: true,
     spread: 8,
   });
 }
@@ -209,7 +196,7 @@ Two composition styles for glyph manipulation and rendering:
 #### Builder Pattern (Method Chaining)
 
 ```typescript
-import { Font, glyph, char, glyphVar, combine, PixelMode } from "text-shaper";
+import { Face, glyph, char, glyphVar, combine } from "text-shaper";
 
 // From glyph ID
 const rgba = glyph(font, glyphId)
@@ -223,17 +210,19 @@ const rgba = glyph(font, glyphId)
 const svg = char(font, "A")
   ?.scale(3)
   .italic(12)
-  .toSVG({ width: 100, height: 100 });
+  .toSVG();
 
 // Variable fonts
-const bitmap = glyphVar(font, glyphId, [700, 100])  // wght=700, wdth=100
+const bold = new Face(font, { wght: 700, wdth: 100 });
+const bitmap = glyphVar(font, glyphId, bold.normalizedCoords)
   ?.embolden(50)
-  .rasterize({ pixelMode: PixelMode.Gray, scale: 2 })
+  .scale(48 / font.unitsPerEm)
+  .rasterizeAuto()
   .toBitmap();
 
 // Combine multiple glyphs
-const h = glyph(font, hGlyphId)?.translate(0, 0);
-const i = glyph(font, iGlyphId)?.translate(100, 0);
+const h = glyph(font, font.glyphIdForChar("H"))?.translate(0, 0);
+const i = glyph(font, font.glyphIdForChar("i"))?.translate(100, 0);
 if (h && i) {
   const combined = combine(h, i).scale(2).rasterizeAuto().toRGBA();
 }
@@ -302,22 +291,14 @@ if (h && i) {
 #### Pipe Pattern (Functional)
 
 ```typescript
-import {
-  pipe, glyph,
-  $scale, $rotate, $embolden,
-  $rasterize, $blur, $toRGBA
-} from "text-shaper";
+import { pipe, getGlyphPath, $scale, $rotate, $emboldenPath,
+  $rasterizeAuto, $blur, $toRGBA } from "text-shaper";
 
-// Compose operations functionally
-const rgba = pipe(
-  glyph(font, glyphId),
-  $scale(2),
-  $rotate(Math.PI / 12),
-  $embolden(30),
-  $rasterize({ pixelMode: PixelMode.Gray }),
-  $blur(3),
-  $toRGBA()
-);
+const path = getGlyphPath(font, glyphId);
+if (path) {
+  const rgba = pipe(path, $scale(48 / font.unitsPerEm), $rotate(Math.PI / 12),
+    $emboldenPath(1), $rasterizeAuto({ padding: 4 }), $blur(3), $toRGBA);
+}
 ```
 
 ### Line Breaking & Justification
@@ -326,11 +307,11 @@ const rgba = pipe(
 import { breakIntoLines, justify, JustifyMode } from "text-shaper";
 
 // Break text into lines
-const lines = breakIntoLines(glyphBuffer, font, maxWidth);
+const lines = breakIntoLines(glyphBuffer, maxWidth, font.glyphId(0x20));
 
 // Justify a line
-const justified = justify(line, targetWidth, {
-  mode: JustifyMode.Distribute,
+const justified = justify(font, glyphBuffer, {
+  targetWidth: maxWidth, mode: JustifyMode.Auto,
 });
 ```
 
@@ -376,56 +357,29 @@ renderShapedText(ctx, font, shapedGlyphs, {
 ### BiDi & RTL Text
 
 ```typescript
-import {
-  Font, shape, UnicodeBuffer,
-  processBidi, reorderGlyphs, detectDirection
-} from "text-shaper";
+import { detectDirection, Direction, getEmbeddings, getVisualOrder } from "text-shaper";
 
-// Automatic RTL detection and reordering
-const buffer = new UnicodeBuffer();
-buffer.addStr("Hello שלום World");  // Mixed LTR/RTL
-
-const glyphBuffer = shape(font, buffer);
-// Glyphs are automatically reordered for visual display
-
-// Manual BiDi processing
-const bidiResult = processBidi("مرحبا Hello");
-console.log(bidiResult.direction);  // "rtl"
-console.log(bidiResult.levels);     // Embedding levels per character
-
-// Detect text direction
-const dir = detectDirection("שלום");  // "rtl"
+const text = "Hello שלום World";
+const bidi = getEmbeddings(text);
+console.log(bidi.levels, getVisualOrder(text, bidi));
+console.log(detectDirection("שלום") === Direction.RTL);
 ```
 
 ### Color Fonts
 
 ```typescript
-import {
-  Font,
-  hasColorGlyph, getColorPaint, getColorLayers,  // COLR
-  hasSvgGlyph, getSvgDocument,                     // SVG
-  hasColorBitmap, getBitmapGlyph,                  // CBDT/sbix
-} from "text-shaper";
+import { getColorPaint, getColorLayers, getSvgDocument, getBitmapGlyph } from "text-shaper";
 
-// Check for color glyph support
-const glyphId = font.glyphId("😀".codePointAt(0)!);
-
-// COLR/CPAL (vector color)
-if (hasColorGlyph(font, glyphId)) {
-  const paint = getColorPaint(font, glyphId);
-  // Render paint tree...
+const glyphId = font.glyphId(0x1f600);
+if (font.colr) {
+  const layers = getColorLayers(font.colr, glyphId);
+  const paint = getColorPaint(font.colr, glyphId);
 }
-
-// SVG color glyphs
-if (hasSvgGlyph(font, glyphId)) {
-  const svgDoc = getSvgDocument(font, glyphId);
-  // Use SVG document directly
+if (font.svg) {
+  const svg = getSvgDocument(font.svg, glyphId);
 }
-
-// Bitmap color glyphs (sbix, CBDT)
-if (hasColorBitmap(font, glyphId)) {
-  const bitmap = getBitmapGlyph(font, glyphId, 128);  // ppem=128
-  // bitmap.data contains PNG/JPEG data
+if (font.cblc && font.cbdt) {
+  const bitmap = getBitmapGlyph(font.cblc, font.cbdt, glyphId, 128);
 }
 ```
 
@@ -452,7 +406,7 @@ const textAtlas = buildStringAtlas(font, "Hello World!", {
 
 // Convert to RGBA for WebGL texture
 const rgba = atlasToRGBA(atlas);
-gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, atlas.width, atlas.height,
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, atlas.bitmap.width, atlas.bitmap.rows,
               0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
 
 // Get UV coordinates for rendering
@@ -476,9 +430,7 @@ const font = Font.load(fontData);
 // Or from File input
 const file = input.files[0];
 const buffer = await file.arrayBuffer();
-const font = Font.load(buffer);
-
-// Works with any ArrayBuffer source
+const uploadedFont = await Font.loadAsync(buffer);
 ```
 
 ## API Reference
@@ -542,7 +494,7 @@ swash()                  // swsh
 
 | Function | Description |
 |----------|-------------|
-| `processBidi(text)` | Process bidirectional text (UAX #9) |
+| `processBidi(infos)` | Process bidirectional text (UAX #9) |
 | `getScript(codepoint)` | Get Unicode script for codepoint |
 | `getScriptRuns(text)` | Split text into script runs |
 | `countGraphemes(text)` | Count grapheme clusters |

@@ -47,7 +47,8 @@ type FontSizeMode = "em" | "height";
 interface Bitmap {
   buffer: Uint8Array;   // Pixel data
   width: number;        // Width in pixels
-  height: number;       // Height in pixels
+  rows: number;         // Height in pixels
+  numGrays: number;     // Gray levels (256 for 8-bit grayscale)
   pitch: number;        // Bytes per row
   pixelMode: PixelMode; // Pixel format
 }
@@ -60,7 +61,6 @@ interface RasterizedGlyph {
   bitmap: Bitmap;     // Rasterized pixels
   bearingX: number;   // Horizontal bearing (left side)
   bearingY: number;   // Vertical bearing (top side)
-  advance: number;    // Horizontal advance width
 }
 ```
 
@@ -68,8 +68,9 @@ interface RasterizedGlyph {
 
 ```typescript
 interface GlyphMetrics {
-  x: number;        // X position in atlas
-  y: number;        // Y position in atlas
+  glyphId: number;  // Font glyph index
+  atlasX: number;   // X position in atlas
+  atlasY: number;   // Y position in atlas
   width: number;    // Glyph bitmap width
   height: number;   // Glyph bitmap height
   bearingX: number; // Horizontal bearing
@@ -429,9 +430,9 @@ function lcdToRGBA(
 ### LCD Filter Presets
 
 ```typescript
-const LCD_FILTER_LIGHT: number[]   // [0, 85, 86, 85, 0]
-const LCD_FILTER_DEFAULT: number[] // [8, 77, 86, 77, 8]
-const LCD_FILTER_LEGACY: number[]  // [0, 64, 128, 64, 0]
+declare const LCD_FILTER_LIGHT: number[]   // [0, 85, 86, 85, 0]
+declare const LCD_FILTER_DEFAULT: number[] // [8, 77, 86, 77, 8]
+declare const LCD_FILTER_LEGACY: number[]  // [0, 64, 128, 64, 0]
 ```
 
 ## Path Validation
@@ -818,7 +819,7 @@ Creates a normalized Gaussian kernel using the function `exp(-x²/(2σ²))` wher
 ### Types
 
 ```typescript
-interface ColorStop {
+interface GradientColorStop {
   offset: number;  // 0.0 to 1.0
   color: [number, number, number, number];  // RGBA 0-255
 }
@@ -829,7 +830,7 @@ interface LinearGradient {
   y0: number;      // Start Y coordinate
   x1: number;      // End X coordinate
   y1: number;      // End Y coordinate
-  stops: ColorStop[];
+  stops: GradientColorStop[];
 }
 
 interface RadialGradient {
@@ -837,7 +838,7 @@ interface RadialGradient {
   cx: number;      // Center X coordinate
   cy: number;      // Center Y coordinate
   radius: number;  // Gradient radius
-  stops: ColorStop[];
+  stops: GradientColorStop[];
 }
 
 type Gradient = LinearGradient | RadialGradient;
@@ -921,20 +922,15 @@ Scales the glyph horizontally. Use `factor < 1` for narrower (condensed) glyphs,
 
 Transform: `x' = x * factor`, `y' = y`
 
-### transformPath
+### Affine transforms
 
-Apply general 2D affine transformation to a path.
+Apply a 2D affine matrix with the public path builder.
 
 ```typescript
-function transformPath(
-  path: GlyphPath,
-  matrix: [number, number, number, number, number, number]
-): GlyphPath
+import { path as buildPath } from "text-shaper";
+
+const transformed = buildPath(path).matrix([1, 0, 0.2, 1, 0, 0]).toPath();
 ```
-
-Applies a 2D transformation matrix `[a, b, c, d, e, f]` to the path.
-
-Transform: `x' = a*x + c*y + e`, `y' = b*x + d*y + f`
 
 ## Exact Bounding Box
 
@@ -958,66 +954,6 @@ function getExactBounds(path: GlyphPath): BBox | null
 ```
 
 Unlike simple bounds that only consider control points, this finds the actual extrema of bezier curves by solving for where the derivative equals zero.
-
-### getQuadraticExtrema
-
-Find t values where a quadratic bezier has extrema.
-
-```typescript
-function getQuadraticExtrema(
-  p0: number,
-  p1: number,
-  p2: number
-): number[]
-```
-
-Returns array of t values in [0,1] where the quadratic bezier curve has minimum or maximum values.
-
-### getCubicExtrema
-
-Find t values where a cubic bezier has extrema.
-
-```typescript
-function getCubicExtrema(
-  p0: number,
-  p1: number,
-  p2: number,
-  p3: number
-): number[]
-```
-
-Returns array of t values in [0,1] where the cubic bezier curve has minimum or maximum values.
-
-### evaluateQuadratic
-
-Evaluate quadratic bezier at parameter t.
-
-```typescript
-function evaluateQuadratic(
-  p0: number,
-  p1: number,
-  p2: number,
-  t: number
-): number
-```
-
-Evaluates `B(t) = (1-t)²p0 + 2(1-t)t*p1 + t²p2` for a single dimension.
-
-### evaluateCubic
-
-Evaluate cubic bezier at parameter t.
-
-```typescript
-function evaluateCubic(
-  p0: number,
-  p1: number,
-  p2: number,
-  p3: number,
-  t: number
-): number
-```
-
-Evaluates `B(t) = (1-t)³p0 + 3(1-t)²t*p1 + 3(1-t)t²p2 + t³p3` for a single dimension.
 
 ## Cascade Blur
 

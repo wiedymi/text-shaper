@@ -16,11 +16,11 @@ hero:
 
 features:
   - title: OpenType Layout
-    details: Full GSUB/GPOS support with ligatures, kerning, mark positioning, and contextual alternates.
+    details: GSUB/GPOS support with ligatures, kerning, mark positioning, and contextual alternates.
   - title: Variable Fonts
-    details: Complete variable font support with axis normalization, HVAR/VVAR metrics, and glyph deltas.
+    details: Variable font support with axis normalization, HVAR/VVAR metrics, and glyph deltas.
   - title: Complex Scripts
-    details: Arabic, Hebrew, Indic, Thai, Khmer, Myanmar, Hangul, and 40+ scripts via Universal Shaping Engine.
+    details: Arabic, Hebrew, Indic, Thai, Khmer, Myanmar, Hangul, and other scripts via the Universal Shaping Engine.
   - title: Rasterization
     details: Selectable FreeType-style or libass-style glyph rasterization, plus TrueType hinting, LCD subpixel rendering, and texture atlas generation.
   - title: TypeScript-first

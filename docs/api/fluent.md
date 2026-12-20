@@ -25,14 +25,11 @@ const rgba = glyph(font, glyphId)
 ```typescript
 import { pipe, $scale, $rotate, $rasterize, $blur, $toRGBA, getGlyphPath } from "text-shaper";
 
-const rgba = pipe(
-  getGlyphPath(font, glyphId),
-  $scale(2, 2),
-  $rotate(Math.PI / 4),
-  $rasterize({ width: 100, height: 100 }),
-  $blur(5),
-  $toRGBA
-);
+const path = getGlyphPath(font, glyphId);
+if (path) {
+  const rgba = pipe(path, $scale(2, 2), $rotate(Math.PI / 4),
+    $rasterize({ width: 100, height: 100, scale: 0.02 }), $blur(5), $toRGBA);
+}
 ```
 
 ## Entry Points
@@ -77,8 +74,10 @@ function glyphVar(font: Font, glyphId: GlyphId, axisCoords: number[]): PathBuild
 
 **Example:**
 ```typescript
-// Create with weight=700, width=100
-const builder = glyphVar(font, glyphId, [700, 100]);
+import { Face, glyphVar } from "text-shaper";
+
+const face = new Face(font, { wght: 700, wdth: 100 });
+const builder = glyphVar(font, glyphId, face.normalizedCoords);
 ```
 
 ### path()
@@ -541,11 +540,13 @@ interface AsymmetricStrokeOptions {
 
 **Example:**
 ```typescript
-const { outer, inner } = glyph(font, glyphId)
+import { glyph } from "text-shaper";
+
+const strokes = glyph(font, glyphId)
   ?.strokeAsymmetric({ xBorder: 10, yBorder: 5 });
 
 // Use outer for border effect
-const border = outer?.rasterizeAuto().toRGBA();
+const border = strokes?.outer.rasterizeAuto().toRGBA();
 ```
 
 #### strokeAsymmetricCombined()
@@ -681,9 +682,13 @@ This is the zero-copy counterpart of `fromRasterizedGlyph()`. The builder takes 
 
 **Example:**
 ```typescript
-const glyph = rasterizeGlyph(font, glyphId, options);
-const builder = BitmapBuilder.fromRasterizedGlyph(glyph);
-const rgba = builder.blur(3).toRGBA();
+import { BitmapBuilder, rasterizeGlyph } from "text-shaper";
+
+const result = rasterizeGlyph(font, glyphId, 48);
+if (result) {
+  const builder = BitmapBuilder.adoptRasterizedGlyph(result);
+  const rgba = builder.blur(3).toRGBA();
+}
 ```
 
 #### BitmapBuilder.create()
@@ -1237,7 +1242,7 @@ import { buildAtlas, buildAsciiAtlas, buildStringAtlas, atlasToRGBA, getGlyphUV 
 const atlas = buildAsciiAtlas(font, { fontSize: 32, padding: 2 });
 
 // Build atlas for specific glyphs
-const customAtlas = buildAtlas(font, [glyphId1, glyphId2], { fontSize: 32 });
+const customAtlas = buildAtlas(font, [font.glyphIdForChar("A"), font.glyphIdForChar("B")], { fontSize: 32 });
 
 // Build atlas for specific text
 const textAtlas = buildStringAtlas(font, "Hello World", { fontSize: 32 });
@@ -1286,14 +1291,14 @@ const textResult = rasterizeText(font, "Hello", 24, { sizeMode: "em" });
 Render shaped text to canvas or SVG.
 
 ```typescript
-import { shape, renderShapedText, shapedTextToSVG, glyphBufferToShapedGlyphs } from "text-shaper";
+import { UnicodeBuffer, shape, renderShapedText, shapedTextToSVG, glyphBufferToShapedGlyphs } from "text-shaper";
 
 // Shape text
-const buffer = new UnicodeBuffer(text);
-shape(font, buffer);
+const buffer = new UnicodeBuffer().addStr(text);
+const shaped = shape(font, buffer);
 
 // Convert to shaped glyphs
-const shapedGlyphs = glyphBufferToShapedGlyphs(buffer);
+const shapedGlyphs = glyphBufferToShapedGlyphs(shaped);
 
 // Render to canvas
 renderShapedText(ctx, font, shapedGlyphs, {
@@ -1330,9 +1335,11 @@ Create directional borders and shadow effects.
 
 ```typescript
 // Horizontal drop shadow
-const { outer } = glyph(font, glyphId)
+import { glyph } from "text-shaper";
+
+const strokes = glyph(font, glyphId)
   ?.strokeAsymmetric({ xBorder: 5, yBorder: 0 });
-const shadow = outer?.translate(2, 2).rasterizeAuto().blur(3);
+const shadow = strokes?.outer.translate(2, 2).rasterizeAuto().blur(3);
 
 // Vertical stretch effect
 const stretched = glyph(font, glyphId)

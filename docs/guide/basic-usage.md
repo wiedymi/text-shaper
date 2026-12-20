@@ -36,11 +36,7 @@ buffer.setDirection(Direction.LTR);
 // Right-to-left (Arabic, Hebrew)
 buffer.setDirection(Direction.RTL);
 
-// Top-to-bottom
-buffer.setDirection(Direction.TTB);
-
-// Bottom-to-top
-buffer.setDirection(Direction.BTT);
+// Vertical glyph placement must be handled by the caller.
 ```
 
 ### Script and Language
@@ -48,17 +44,17 @@ buffer.setDirection(Direction.BTT);
 Specify the script and language for correct shaping:
 
 ```typescript
-// Set script (ISO 15924 code)
-buffer.setScript("Arab");  // Arabic
-buffer.setScript("Latn");  // Latin
-buffer.setScript("Deva");  // Devanagari
-buffer.setScript("Hans");  // Simplified Chinese
+// Set an OpenType script tag
+buffer.setScript("arab");  // Arabic
+buffer.setScript("latn");  // Latin
+buffer.setScript("deva");  // Devanagari
+buffer.setScript("hani");  // Han characters
 
-// Set language (BCP 47 code)
-buffer.setLanguage("ar");   // Arabic
-buffer.setLanguage("en");   // English
-buffer.setLanguage("hi");   // Hindi
-buffer.setLanguage("zh");   // Chinese
+// Set an OpenType language system tag
+buffer.setLanguage("ARA ");   // Arabic
+buffer.setLanguage("ENG ");   // English
+buffer.setLanguage("HIN ");   // Hindi
+buffer.setLanguage("ZHS ");   // Chinese
 ```
 
 ### Cluster Level
@@ -102,8 +98,8 @@ const font = await Font.fromFile("font.ttf");
 const buffer = new UnicodeBuffer()
 	.addStr("Hello, World!")
 	.setDirection(Direction.LTR)
-	.setScript("Latn")
-	.setLanguage("en");
+	.setScript("latn")
+	.setLanguage("ENG ");
 
 const result = shape(font, buffer);
 ```
@@ -114,8 +110,8 @@ const result = shape(font, buffer);
 const buffer = new UnicodeBuffer()
 	.addStr("مرحبا بك")
 	.setDirection(Direction.RTL)
-	.setScript("Arab")
-	.setLanguage("ar");
+	.setScript("arab")
+	.setLanguage("ARA ");
 
 const result = shape(font, buffer);
 ```
@@ -126,8 +122,8 @@ const result = shape(font, buffer);
 const buffer = new UnicodeBuffer()
 	.addStr("नमस्ते")
 	.setDirection(Direction.LTR)
-	.setScript("Deva")
-	.setLanguage("hi");
+	.setScript("deva")
+	.setLanguage("HIN ");
 
 const result = shape(font, buffer);
 ```
@@ -203,16 +199,18 @@ const result2 = shape(font, buffer);
 Access font metadata:
 
 ```typescript
+import { Font, Tags } from "text-shaper";
+
 const font = await Font.fromFile("font.ttf");
 
 console.log(`Units per em: ${font.unitsPerEm}`);
-console.log(`Ascent: ${font.ascent}`);
-console.log(`Descent: ${font.descent}`);
+console.log(`Ascent: ${font.ascender}`);
+console.log(`Descent: ${font.descender}`);
 console.log(`Line gap: ${font.lineGap}`);
 
 // Check available tables
-console.log(`Has GSUB: ${font.hasTable("GSUB")}`);
-console.log(`Has GPOS: ${font.hasTable("GPOS")}`);
+console.log(`Has GSUB: ${font.hasTable(Tags.GSUB)}`);
+console.log(`Has GPOS: ${font.hasTable(Tags.GPOS)}`);
 ```
 
 ## Error Handling

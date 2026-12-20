@@ -28,6 +28,7 @@ TextShaper provides helper functions for common OpenType features:
 
 ```typescript
 import {
+	shape,
 	standardLigatures,
 	discretionaryLigatures,
 	historicalLigatures,
@@ -48,10 +49,10 @@ const result = shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
 	smallCaps,
 	capsToSmallCaps,
-	petiteCaps,
-	allSmallCaps
+	petiteCaps
 } from "text-shaper";
 
 const result = shape(font, buffer, {
@@ -59,7 +60,6 @@ const result = shape(font, buffer, {
 		smallCaps(),          // smcp: lowercase to small caps
 		capsToSmallCaps(),    // c2sc: uppercase to small caps
 		petiteCaps(),         // pcap: petite caps
-		allSmallCaps(),       // smcp + c2sc
 	]
 });
 ```
@@ -68,6 +68,7 @@ const result = shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
 	oldstyleFigures,
 	liningFigures,
 	proportionalFigures,
@@ -88,6 +89,7 @@ const result = shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
 	stylisticAlternates,
 	stylisticSet,
 	characterVariant,
@@ -109,6 +111,7 @@ const result = shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
 	superscript,
 	subscript,
 	scientificInferiors
@@ -126,7 +129,7 @@ const result = shape(font, buffer, {
 ### Fractions
 
 ```typescript
-import { fractions, ordinals, slashedZero } from "text-shaper";
+import { shape, fractions, ordinals, slashedZero } from "text-shaper";
 
 const result = shape(font, buffer, {
 	features: [
@@ -140,7 +143,7 @@ const result = shape(font, buffer, {
 ### Kerning
 
 ```typescript
-import { kerning } from "text-shaper";
+import { shape, kerning } from "text-shaper";
 
 const result = shape(font, buffer, {
 	features: [
@@ -152,7 +155,7 @@ const result = shape(font, buffer, {
 ### Case-Sensitive Forms
 
 ```typescript
-import { caseSensitiveForms, capitalSpacing } from "text-shaper";
+import { shape, caseSensitiveForms, capitalSpacing } from "text-shaper";
 
 const result = shape(font, buffer, {
 	features: [
@@ -168,6 +171,7 @@ const result = shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
 	jis78Forms,
 	jis83Forms,
 	jis90Forms,
@@ -187,7 +191,7 @@ const result = shape(font, buffer, {
 ### Chinese Forms
 
 ```typescript
-import { simplifiedForms, traditionalForms } from "text-shaper";
+import { shape, simplifiedForms, traditionalForms } from "text-shaper";
 
 const result = shape(font, buffer, {
 	features: [
@@ -201,6 +205,7 @@ const result = shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
 	halfWidthForms,
 	fullWidthForms,
 	proportionalWidthForms,
@@ -221,10 +226,10 @@ const result = shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
 	verticalForms,
 	verticalAlternatesRotation,
-	verticalKanaAlternates,
-	verticalLayoutFeatures
+	verticalKanaAlternates
 } from "text-shaper";
 
 const result = shape(font, buffer, {
@@ -232,7 +237,6 @@ const result = shape(font, buffer, {
 		verticalForms(),                  // vert
 		verticalAlternatesRotation(),     // vrt2
 		verticalKanaAlternates(),         // vkna
-		verticalLayoutFeatures(),         // all vertical features
 	]
 });
 ```
@@ -240,7 +244,7 @@ const result = shape(font, buffer, {
 ### Ruby
 
 ```typescript
-import { ruby } from "text-shaper";
+import { shape, ruby } from "text-shaper";
 
 const result = shape(font, buffer, {
 	features: [
@@ -254,7 +258,7 @@ const result = shape(font, buffer, {
 Use the `feature()` function for any OpenType feature tag:
 
 ```typescript
-import { feature } from "text-shaper";
+import { shape, feature } from "text-shaper";
 
 const result = shape(font, buffer, {
 	features: [
@@ -271,6 +275,7 @@ Combine multiple features using the `combineFeatures()` helper or by passing an 
 
 ```typescript
 import {
+	shape,
 	standardLigatures,
 	kerning,
 	oldstyleFigures,
@@ -306,6 +311,12 @@ Create reusable feature sets for consistent typography:
 
 ```typescript
 import {
+	capitalSpacing,
+	caseSensitiveForms,
+	liningFigures,
+	shape,
+	slashedZero,
+	tabularFigures,
 	standardLigatures,
 	kerning,
 	contextualAlternates
@@ -332,10 +343,10 @@ const numberFeatures = [
 	slashedZero(),
 ];
 
-// Apply to different text
-const bodyResult = shape(font, bodyBuffer, { features: defaultFeatures });
-const headingResult = shape(font, headingBuffer, { features: headingFeatures });
-const numberResult = shape(font, numberBuffer, { features: numberFeatures });
+// Compare feature sets on the same text
+const bodyResult = shape(font, buffer, { features: defaultFeatures });
+const headingResult = shape(font, buffer, { features: headingFeatures });
+const numberResult = shape(font, buffer, { features: numberFeatures });
 ```
 
 ## Feature Values
@@ -343,7 +354,7 @@ const numberResult = shape(font, numberBuffer, { features: numberFeatures });
 Some features accept numeric values:
 
 ```typescript
-import { stylisticSet, characterVariant } from "text-shaper";
+import { shape, stylisticSet, characterVariant } from "text-shaper";
 
 const result = shape(font, buffer, {
 	features: [
@@ -359,11 +370,13 @@ const result = shape(font, buffer, {
 Check which features a font supports:
 
 ```typescript
+import { Font, Tags } from "text-shaper";
+
 const font = await Font.fromFile("font.ttf");
 
 // Check if font has GSUB or GPOS tables
-const hasGSUB = font.hasTable("GSUB");
-const hasGPOS = font.hasTable("GPOS");
+const hasGSUB = font.hasTable(Tags.GSUB);
+const hasGPOS = font.hasTable(Tags.GPOS);
 
 console.log(`Font supports substitution: ${hasGSUB}`);
 console.log(`Font supports positioning: ${hasGPOS}`);
@@ -387,8 +400,8 @@ const font = await Font.fromFile("font.ttf");
 
 const buffer = new UnicodeBuffer()
 	.addStr("The Office: 1234")
-	.setScript("Latn")
-	.setLanguage("en");
+	.setScript("latn")
+	.setLanguage("ENG ");
 
 const result = shape(font, buffer, {
 	features: [

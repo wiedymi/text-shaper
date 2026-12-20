@@ -37,9 +37,9 @@ y' = y
 
 **Example:**
 ```typescript
-import { obliquePath } from "./src/raster/synth.ts";
+import { obliquePath } from "text-shaper";
 
-const italicPath = obliquePath(originalPath, 0.2); // ~12° slant
+const italicPath = obliquePath(path, 0.2); // ~12° slant
 ```
 
 ### `emboldenPath(path: GlyphPath, strength: number): GlyphPath`
@@ -58,9 +58,9 @@ Makes outlines bolder by offsetting contours outward.
 
 **Example:**
 ```typescript
-import { emboldenPath } from "./src/raster/synth.ts";
+import { emboldenPath } from "text-shaper";
 
-const boldPath = emboldenPath(originalPath, 30); // Offset by 30 font units
+const boldPath = emboldenPath(path, 30); // Offset by 30 font units
 ```
 
 **Note:** This is a simplified emboldening algorithm. For production-quality results, consider using proper stroke-based emboldening or fonts with native bold variants.
@@ -81,61 +81,22 @@ y' = y
 
 **Example:**
 ```typescript
-import { condensePath } from "./src/raster/synth.ts";
+import { condensePath } from "text-shaper";
 
-const condensedPath = condensePath(originalPath, 0.75); // 75% width
-const expandedPath = condensePath(originalPath, 1.3);   // 130% width
+const condensedPath = condensePath(path, 0.75); // 75% width
+const expandedPath = condensePath(path, 1.3);   // 130% width
 ```
 
-### `transformPath(path: GlyphPath, matrix: [a, b, c, d, e, f]): GlyphPath`
+### Affine transforms
 
-Applies a general 2D affine transformation to a path.
+Use `path(outline).matrix([a, b, c, d, e, f]).toPath()` to apply a 2D transform. The new coordinates are `x′ = ax + cy + e` and `y′ = bx + dy + f`.
 
-**Parameters:**
-- `path` - The glyph path to transform
-- `matrix` - 2D transformation matrix `[a, b, c, d, e, f]`
-
-**Transform:**
-```
-x' = a*x + c*y + e
-y' = b*x + d*y + f
-```
-
-**Common transformations:**
-
-**Identity (no change):**
 ```typescript
-transformPath(path, [1, 0, 0, 1, 0, 0]);
-```
+import { path as buildPath } from "text-shaper";
 
-**Translation:**
-```typescript
-// Translate by (tx, ty)
-transformPath(path, [1, 0, 0, 1, tx, ty]);
-```
-
-**Scaling:**
-```typescript
-// Scale by (sx, sy)
-transformPath(path, [sx, 0, 0, sy, 0, 0]);
-```
-
-**Rotation:**
-```typescript
-// Rotate by angle θ (counter-clockwise)
-const cos = Math.cos(angle);
-const sin = Math.sin(angle);
-transformPath(path, [cos, sin, -sin, cos, 0, 0]);
-```
-
-**Horizontal mirror:**
-```typescript
-transformPath(path, [-1, 0, 0, 1, width, 0]);
-```
-
-**Vertical flip:**
-```typescript
-transformPath(path, [1, 0, 0, -1, 0, height]);
+const translated = buildPath(path).translate(50, 100).toPath();
+const rotated = buildPath(path).rotate(Math.PI / 4).toPath();
+const scaled = buildPath(path).matrix([1.2, 0, 0, 0.8, 0, 0]).toPath();
 ```
 
 ## Composition
@@ -143,22 +104,13 @@ transformPath(path, [1, 0, 0, -1, 0, height]);
 Effects can be composed by chaining function calls:
 
 ```typescript
-import { obliquePath, emboldenPath, condensePath } from "./src/raster/synth.ts";
+import { obliquePath, emboldenPath, condensePath } from "text-shaper";
 
 // Bold Italic
 const boldItalic = emboldenPath(obliquePath(path, 0.2), 25);
 
 // Condensed Italic
 const condensedItalic = condensePath(obliquePath(path, 0.2), 0.75);
-
-// Custom: Scale, rotate, then translate
-const transformed = transformPath(
-	transformPath(
-		transformPath(path, [2, 0, 0, 2, 0, 0]),     // Scale 2x
-		[Math.cos(0.5), Math.sin(0.5), -Math.sin(0.5), Math.cos(0.5), 0, 0]
-	),
-	[1, 0, 0, 1, 50, 100]  // Translate
-);
 ```
 
 ## Practical Use Cases
@@ -168,7 +120,10 @@ const transformed = transformPath(
 When a font only has a Regular variant, you can create synthetic variants:
 
 ```typescript
+import { getGlyphPath, obliquePath, emboldenPath, condensePath } from "text-shaper";
+
 const regular = getGlyphPath(font, glyphId);
+if (!regular) throw new Error("Glyph has no outline");
 const italic = obliquePath(regular, 0.2);
 const bold = emboldenPath(regular, 30);
 const boldItalic = emboldenPath(obliquePath(regular, 0.2), 25);
@@ -181,53 +136,24 @@ const condensedItalic = condensePath(obliquePath(regular, 0.2), 0.75);
 Use synthetic effects when the requested font style is not available:
 
 ```typescript
-function getGlyphWithStyle(font, glyphId, style) {
-	const path = getGlyphPath(font, glyphId);
+import { type Font, getGlyphPath, obliquePath, emboldenPath, condensePath } from "text-shaper";
 
-	if (style.italic && !font.hasItalicVariant) {
-		path = obliquePath(path, 0.2);
-	}
-
-	if (style.bold && !font.hasBoldVariant) {
-		path = emboldenPath(path, 30);
-	}
-
-	if (style.condensed && !font.hasCondensedVariant) {
-		path = condensePath(path, 0.75);
-	}
-
-	return path;
+function getGlyphWithStyle(font: Font, glyphId: number,
+  style: { italic?: boolean, bold?: boolean, condensed?: boolean }) {
+  let outline = getGlyphPath(font, glyphId);
+  if (!outline) return null;
+  if (style.italic) outline = obliquePath(outline, 0.2);
+  if (style.bold) outline = emboldenPath(outline, 30);
+  if (style.condensed) outline = condensePath(outline, 0.75);
+  return outline;
 }
-```
-
-### Text effects
-
-Create special text effects for headings, logos, etc:
-
-```typescript
-// Perspective effect
-const perspective = transformPath(path, [1, 0, 0.2, 1, 0, 0]);
-
-// Squash and stretch
-const squashed = transformPath(path, [1.2, 0, 0, 0.8, 0, 0]);
-
-// Mirror for palindromes
-const mirrored = transformPath(path, [-1, 0, 0, 1, width, 0]);
 ```
 
 ## Implementation Notes
 
-### Bounds Calculation
-
-All functions update the `bounds` property of the returned path:
-- `obliquePath`: Adjusts x bounds based on y values and slant
-- `emboldenPath`: Calculates new bounds from transformed points
-- `condensePath`: Scales x bounds by the factor
-- `transformPath`: Transforms all four corners and finds min/max
-
 ### Curve Handling
 
-- `obliquePath`, `condensePath`, and `transformPath` preserve curve types (Q, C)
+- `obliquePath` and `condensePath` preserve curve types (Q, C)
 - `emboldenPath` flattens curves into line segments for simplicity
   - Quadratic curves: 8 steps
   - Cubic curves: 12 steps
@@ -242,7 +168,6 @@ All functions update the `bounds` property of the returned path:
 
 - `obliquePath`: O(n) where n is the number of commands
 - `condensePath`: O(n) where n is the number of commands
-- `transformPath`: O(n) where n is the number of commands
 - `emboldenPath`: O(m) where m is the number of points after curve flattening
 
 ## Limitations

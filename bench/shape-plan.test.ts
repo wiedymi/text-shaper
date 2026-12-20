@@ -110,7 +110,7 @@ describe("Shape Plan Compilation Benchmark", () => {
 			expect(results.length).toBe(2)
 		})
 
-		test("varying features - cache miss pattern", () => {
+		test("alternate two cached plans", () => {
 			const text = "Hello World"
 			const results: BenchResult[] = []
 			let counter = 0
@@ -121,26 +121,26 @@ describe("Shape Plan Compilation Benchmark", () => {
 					() => {
 						const buffer = new UnicodeBuffer()
 						buffer.addStr(text)
-						// Different features each time forces new plan
+						// After two calls both configurations are cached.
 						shape(notoSans, buffer, { features: [{ tag: 0x74657374, enabled: counter++ % 2 === 0 }] })
 					},
 					{ warmup: 0, iterations: 100 },
 				),
 			)
 
-			printComparison("Plan Cache Miss - Varying Features", results, "varying features")
+			printComparison("Plan Cache - Two Alternating Configurations", results, "varying features")
 			expect(results.length).toBe(1)
 		})
 	})
 
 	describe("Feature Configuration Impact", () => {
-		test("no features", () => {
+		test("default features", () => {
 			const text = "Hello World"
 			const results: BenchResult[] = []
 
 			results.push(
 				measure(
-					"no features",
+					"default features",
 					() => {
 						const buffer = new UnicodeBuffer()
 						buffer.addStr(text)
@@ -164,7 +164,7 @@ describe("Shape Plan Compilation Benchmark", () => {
 				),
 			)
 
-			printComparison("Shape - No Features", results, "no features")
+			printComparison("Shape - Default Features", results, "default features")
 			expect(results.length).toBe(2)
 		})
 

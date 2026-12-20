@@ -25,7 +25,7 @@ interface ShapeOptions {
   /** Script tag (e.g., "arab", "latn") */
   script?: string;
 
-  /** Language tag (BCP 47, e.g., "en", "ar") */
+  /** OpenType language system tag, e.g., "ENG " or "ARA " */
   language?: string | null;
 
   /** Text direction: "ltr" or "rtl" */
@@ -40,7 +40,7 @@ interface ShapeOptions {
 
 ```typescript
 interface ShapeFeature {
-  tag: Tag;      // Feature tag (e.g., Tags.liga)
+  tag: Tag;      // Feature tag (e.g., tag("liga"))
   enabled: boolean;  // true to enable, false to disable
 }
 ```
@@ -48,7 +48,7 @@ interface ShapeFeature {
 ### Basic Usage
 
 ```typescript
-import { Font, UnicodeBuffer, shape } from "typeshaper";
+import { Font, UnicodeBuffer, shape } from "text-shaper";
 
 const font = await Font.fromFile("font.ttf");
 const buffer = new UnicodeBuffer();
@@ -64,13 +64,15 @@ for (const { info, position } of shaped) {
 ### With Options
 
 ```typescript
+import { shape, tag } from "text-shaper";
+
 const shaped = shape(font, buffer, {
   script: "arab",
-  language: "ar",
+  language: "ARA ",
   direction: "rtl",
   features: [
-    { tag: Tags.liga, enabled: false }, // Disable ligatures
-    { tag: Tags.calt, enabled: true }   // Enable contextual alternates
+    { tag: tag("liga"), enabled: false }, // Disable ligatures
+    { tag: tag("calt"), enabled: true }   // Enable contextual alternates
   ]
 });
 ```
@@ -80,7 +82,7 @@ const shaped = shape(font, buffer, {
 Use `Face` for variable font instances:
 
 ```typescript
-import { Font, Face, UnicodeBuffer, shape } from "typeshaper";
+import { Font, Face, UnicodeBuffer, shape } from "text-shaper";
 
 const font = await Font.fromFile("variable.ttf");
 const face = new Face(font, { wght: 700, wdth: 100 });
@@ -150,8 +152,8 @@ function createShapePlan(
   script: string,
   language: string | null,
   direction: "ltr" | "rtl",
-  features: ShapeFeature[],
-  axisCoords: number[] | null
+  features?: ShapeFeature[],
+  axisCoords?: number[] | null
 ): ShapePlan
 ```
 
@@ -177,57 +179,57 @@ Convenient functions for common OpenType features.
 ### Ligatures
 
 ```typescript
-import { standardLigatures, discretionaryLigatures } from "typeshaper";
+import { shape, standardLigatures, discretionaryLigatures } from "text-shaper";
 
 const shaped = shape(font, buffer, {
-  features: standardLigatures(true) // Enable standard ligatures
+  features: [standardLigatures(true)] // Enable standard ligatures
 });
 ```
 
 ### Small Caps
 
 ```typescript
-import { smallCaps } from "typeshaper";
+import { shape, smallCaps } from "text-shaper";
 
 const shaped = shape(font, buffer, {
-  features: smallCaps(true)
+  features: [smallCaps(true)]
 });
 ```
 
 ### Kerning
 
 ```typescript
-import { kerning } from "typeshaper";
+import { shape, kerning } from "text-shaper";
 
 const shaped = shape(font, buffer, {
-  features: kerning(false) // Disable kerning
+  features: [kerning(false)] // Disable kerning
 });
 ```
 
 ### Number Styles
 
 ```typescript
-import { oldstyleFigures, tabularFigures } from "typeshaper";
+import { shape, oldstyleFigures, tabularFigures } from "text-shaper";
 
 const shaped = shape(font, buffer, {
-  features: [...oldstyleFigures(true), ...tabularFigures(true)]
+  features: [oldstyleFigures(true), tabularFigures(true)]
 });
 ```
 
 ### Stylistic Sets
 
 ```typescript
-import { stylisticSet } from "typeshaper";
+import { shape, stylisticSet } from "text-shaper";
 
 const shaped = shape(font, buffer, {
-  features: stylisticSet(1, true) // Enable stylistic set 1
+  features: [stylisticSet(1, true)] // Enable stylistic set 1
 });
 ```
 
 ### Combining Features
 
 ```typescript
-import { combineFeatures, smallCaps, kerning, standardLigatures } from "typeshaper";
+import { shape, combineFeatures, smallCaps, kerning, standardLigatures } from "text-shaper";
 
 const shaped = shape(font, buffer, {
   features: combineFeatures(
@@ -240,7 +242,7 @@ const shaped = shape(font, buffer, {
 
 ## Default Features
 
-The shaper applies these features by default:
+These are the baseline features. Script-specific plans can change them. For example, Khmer uses `clig` and disables `liga` by default.
 
 **GSUB (Substitution)**
 - `ccmp` - Glyph composition/decomposition
@@ -272,10 +274,11 @@ When GPOS is not available, the shaper applies fallback positioning:
 2. **Fallback Mark Positioning** - Uses Unicode combining classes for basic mark attachment
 
 ```typescript
-import { applyFallbackKerning, applyFallbackMarkPositioning } from "typeshaper";
+import { applyFallbackKerning, applyFallbackMarkPositioning } from "text-shaper";
 
 // These are called automatically when GPOS is not available
 // Can also be called manually for custom workflows
+const { infos, positions } = glyphBuffer;
 applyFallbackKerning(font, infos, positions);
 applyFallbackMarkPositioning(font, infos, positions);
 ```

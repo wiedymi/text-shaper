@@ -12,44 +12,16 @@ interface Benchmark {
 	results: Result[]
 }
 
-const benchmarks: Benchmark[] = [
-	{
-		title: "Glyph path extraction",
+const benchmarks: Benchmark[] = benchmarkData.shaping
+	.filter(row => row.status === "match" && row.theirs)
+	.slice(0, 3)
+	.map(row => ({
+		title: `${row.name} · ${row.length} code points`,
 		results: [
-			{ name: "text-shaper", value: benchmarkData.path.extraction.textShaper, unit: "ops/s" },
-			{ name: "opentype.js", value: benchmarkData.path.extraction.opentypeJs, unit: "ops/s" },
-			{ name: "harfbuzzjs", value: benchmarkData.path.extraction.harfbuzzjs, unit: "ops/s" },
+			{ name: "text-shaper", value: 1_000_000 / row.ours.p50, unit: "ops/s" },
+			{ name: "harfbuzzjs", value: 1_000_000 / row.theirs!.p50, unit: "ops/s" },
 		],
-	},
-	{
-		title: "English shaping (1056 chars)",
-		results: [
-			{ name: "text-shaper", value: benchmarkData.shaping.english1056.textShaper, unit: "ops/s" },
-			{ name: "harfbuzzjs", value: benchmarkData.shaping.english1056.harfbuzzjs, unit: "ops/s" },
-		],
-	},
-	{
-		title: "Myanmar shaping (1916 chars)",
-		results: [
-			{ name: "text-shaper", value: benchmarkData.shaping.myanmar1916.textShaper, unit: "ops/s" },
-			{ name: "harfbuzzjs", value: benchmarkData.shaping.myanmar1916.harfbuzzjs, unit: "ops/s" },
-		],
-	},
-	{
-		title: "UI Simulation (8 labels)",
-		results: [
-			{ name: "text-shaper", value: benchmarkData.caching.uiSimulation.textShaper, unit: "ops/s" },
-			{ name: "harfbuzzjs", value: benchmarkData.caching.uiSimulation.harfbuzzjs, unit: "ops/s" },
-		],
-	},
-	{
-		title: "Rasterization @ 96px",
-		results: [
-			{ name: "text-shaper", value: benchmarkData.rasterization["96px"].textShaper, unit: "ops/s" },
-			{ name: "freetype2", value: benchmarkData.rasterization["96px"].freetype2, unit: "ops/s" },
-		],
-	},
-]
+	}))
 
 function sortResults(results: Result[]): Result[] {
 	return [...results].sort((a, b) => b.value - a.value)
@@ -94,14 +66,14 @@ function isOurs(name: string): boolean {
 				</div>
 			</div>
 			<div class="chart-footer">
-				{{ benchmarkData.meta.environment.platform }}, {{ benchmarkData.meta.environment.memory }}, {{ benchmarkData.meta.environment.runtime }}
+				{{ benchmarkData.meta.cpu }}, {{ benchmarkData.meta.memory }}, {{ benchmarkData.meta.runtime }}
 			</div>
 		</div>
 		<div class="info-side">
-			<h2 class="info-title">High performance</h2>
+			<h2 class="info-title">Paragraph shaping</h2>
 			<p class="info-desc">
-				By using lazy table parsing, pure TypeScript optimization, and efficient data structures,
-				TextShaper delivers exceptional performance for font loading, text shaping, and glyph rasterization.
+				Paragraphs per second, calculated from median shaping time.
+				Each pair produced the same glyphs, clusters, advances, and offsets.
 			</p>
 			<a href="/benchmarks" class="info-link">View all benchmarks →</a>
 		</div>

@@ -1,6 +1,6 @@
 # Font Tables Reference
 
-This document provides a brief overview of major OpenType and AAT font tables supported by TypeShaper.
+This document provides a brief overview of major OpenType and AAT font tables supported by TextShaper.
 
 ## Required Tables
 
@@ -53,7 +53,7 @@ Character to glyph mapping.
 **Access via:**
 ```typescript
 const glyphId = font.glyphId(0x0041); // Unicode codepoint
-const glyphId = font.glyphIdForChar("A"); // Character
+const byChar = font.glyphIdForChar("A"); // Character
 ```
 
 ## OpenType Layout Tables
@@ -122,9 +122,9 @@ Legacy kerning table (pre-OpenType).
 
 **Access via:**
 ```typescript
-import { getKernValue } from "typeshaper";
+import { getKernValue } from "text-shaper";
 
-const kern = getKernValue(font.kern, glyph1, glyph2);
+const kern = font.kern && getKernValue(font.kern, font.glyphIdForChar("A"), font.glyphIdForChar("V"));
 ```
 
 ## Variable Font Tables
@@ -144,7 +144,8 @@ interface VariationAxis {
   minValue: number;   // Minimum value
   defaultValue: number; // Default value
   maxValue: number;   // Maximum value
-  name: string;       // Axis name
+  flags: number;      // Axis flags
+  axisNameId: number; // Name table identifier
 }
 ```
 
@@ -221,9 +222,9 @@ Color layered glyphs (COLRv0 and COLRv1).
 
 **Access:**
 ```typescript
-import { hasColorGlyph, getColorLayers } from "typeshaper";
+import { hasColorGlyph, getColorLayers } from "text-shaper";
 
-if (hasColorGlyph(font.colr, glyphId)) {
+if (font.colr && hasColorGlyph(font.colr, glyphId)) {
   const layers = getColorLayers(font.colr, glyphId);
 }
 ```
@@ -234,9 +235,9 @@ Color palettes for COLR table.
 
 **Access:**
 ```typescript
-import { getColor } from "typeshaper";
+import { getColor } from "text-shaper";
 
-const color = getColor(font.cpal, paletteIndex, colorIndex);
+const color = font.cpal && getColor(font.cpal, 0, 0);
 // Returns { red, green, blue, alpha }
 ```
 
@@ -246,9 +247,9 @@ SVG glyphs embedded in font.
 
 **Access:**
 ```typescript
-import { hasSvgGlyph, getSvgDocument } from "typeshaper";
+import { hasSvgGlyph, getSvgDocument } from "text-shaper";
 
-if (hasSvgGlyph(font.svg, glyphId)) {
+if (font.svg && hasSvgGlyph(font.svg, glyphId)) {
   const svg = getSvgDocument(font.svg, glyphId);
 }
 ```
@@ -264,9 +265,9 @@ Apple bitmap glyphs with alpha channel.
 
 **Access:**
 ```typescript
-import { hasGlyphBitmap, getSbixGlyphBitmap } from "typeshaper";
+import { hasGlyphBitmap, getSbixGlyphBitmap } from "text-shaper";
 
-const bitmap = getSbixGlyphBitmap(font.sbix, glyphId, ppem);
+const bitmap = font.sbix && getSbixGlyphBitmap(font.sbix, glyphId, 48);
 ```
 
 ### CBDT/CBLC Tables
@@ -313,9 +314,10 @@ Tracking (letter spacing) adjustments.
 
 **Access:**
 ```typescript
-import { applyTracking } from "typeshaper";
+import { applyTracking } from "text-shaper";
 
-const adjustment = applyTracking(font.trak, pointSize, tracking);
+const advances = glyphBuffer.positions.map(pos => pos.xAdvance);
+if (font.trak) applyTracking(font.trak, advances, 12);
 ```
 
 ### FeatTable
@@ -324,9 +326,9 @@ Feature names for AAT features.
 
 **Usage:**
 ```typescript
-import { getAllFeatures, getFeature } from "typeshaper";
+import { getAllFeatures, getFeature } from "text-shaper";
 
-const features = getAllFeatures(font.feat);
+const features = font.feat && getAllFeatures(font.feat);
 ```
 
 ## Outline Tables
@@ -431,9 +433,9 @@ Style attributes for variable fonts.
 
 **Usage:**
 ```typescript
-import { getAxisRecord, matchAxisValue } from "typeshaper";
+import { getAxisRecord, matchAxisValue } from "text-shaper";
 
-const axis = getAxisRecord(font.stat, 0);
+const axis = font.stat && getAxisRecord(font.stat, 0);
 ```
 
 ## Table Access Pattern

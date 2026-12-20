@@ -7,12 +7,13 @@ TextShaper provides utilities to convert shaped glyphs into renderable paths for
 Extract vector paths from glyphs:
 
 ```typescript
-import { getGlyphPath } from "text-shaper";
+import { Font, getGlyphPath } from "text-shaper";
 
 const font = await Font.fromFile("font.ttf");
-const glyphId = font.cmap.map("A".codePointAt(0));
+const glyphId = font.glyphId(0x41);
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 
 // Path contains commands and bounds
 console.log(path.commands);  // PathCommand[]
@@ -50,9 +51,10 @@ TrueType fonts use quadratic bezier curves (Q), while PostScript/CFF fonts use c
 ### Path to SVG String
 
 ```typescript
-import { pathToSVG } from "text-shaper";
+import { getGlyphPath, pathToSVG } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 const svgPath = pathToSVG(path);
 
 console.log(svgPath);
@@ -66,7 +68,7 @@ import { glyphToSVG } from "text-shaper";
 
 const svg = glyphToSVG(font, glyphId, {
   fontSize: 48,
-  color: "#000000"
+  fill: "#000000"
 });
 
 console.log(svg);
@@ -75,98 +77,52 @@ console.log(svg);
 // </svg>
 
 // Write to file
-await Bun.write("glyph.svg", svg);
+if (svg) await Bun.write("glyph.svg", svg);
 ```
 
 ### Shaped Text SVG
 
-Render complete shaped text:
+Use `glyphBufferToShapedGlyphs` to combine glyph IDs and positions for the rendering helpers.
 
 ```typescript
-import { shapedTextToSVG, shape, UnicodeBuffer } from "text-shaper";
+import { shape, UnicodeBuffer, glyphBufferToShapedGlyphs, shapedTextToSVG } from "text-shaper";
 
 const buffer = new UnicodeBuffer().addStr("Hello World");
-const glyphBuffer = shape(font, buffer);
-
-const svg = shapedTextToSVG(font, glyphBuffer, {
-  fontSize: 48,
-  color: "#000000",
-  x: 0,
-  y: 0
-});
-
-await Bun.write("text.svg", svg);
-```
-
-Advanced options:
-
-```typescript
-const svg = shapedTextToSVG(font, glyphBuffer, {
-  fontSize: 48,
-  color: "#000000",
-  x: 100,
-  y: 200,
-  letterSpacing: 2,        // additional spacing between glyphs
-  features: {
-    liga: 1,               // enable ligatures
-    kern: 1                // enable kerning
-  },
-  rtl: false               // right-to-left rendering
-});
+const glyphs = glyphBufferToShapedGlyphs(shape(font, buffer));
+const svg = shapedTextToSVG(font, glyphs, { fontSize: 48, fill: "#222" });
 ```
 
 ## Canvas Rendering
 
+Use a browser canvas with a 2D context. Set `x` and `y` to the start of the baseline.
+
+```typescript
+import { renderShapedText, glyphBufferToShapedGlyphs, shape, UnicodeBuffer, type Font } from "text-shaper";
+
+function draw(canvas: HTMLCanvasElement, font: Font, text: string) {
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("2D context unavailable");
+  const buffer = new UnicodeBuffer().addStr(text);
+  const glyphs = glyphBufferToShapedGlyphs(shape(font, buffer));
+  renderShapedText(ctx, font, glyphs, { x: 20, y: 80, fontSize: 48, fill: "black" });
+}
+```
+
 ### Path2D API
 
-Modern browsers support Path2D for efficient canvas rendering:
+For individual outlines, use `createPath2D` to build a reusable path. `pathToCanvas` adds commands directly to the current path.
 
 ```typescript
-import { createPath2D } from "text-shaper";
+import { getGlyphPath, createPath2D, pathToCanvas } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
-const path2d = createPath2D(path);
-
-// Render on canvas
-const canvas = document.getElementById("canvas") as HTMLCanvasElement;
-const ctx = canvas.getContext("2d");
-
-ctx.fillStyle = "#000000";
-ctx.fill(path2d);
-```
-
-### Manual Canvas Rendering
-
-For environments without Path2D:
-
-```typescript
-import { pathToCanvas } from "text-shaper";
-
-const ctx = canvas.getContext("2d");
-const path = getGlyphPath(font, glyphId);
-
-pathToCanvas(ctx, path);
-
-ctx.fillStyle = "#000000";
-ctx.fill();
-```
-
-### Rendering Shaped Text
-
-```typescript
-import { renderShapedText, shape, UnicodeBuffer } from "text-shaper";
-
-const buffer = new UnicodeBuffer().addStr("Hello");
-const glyphBuffer = shape(font, buffer);
-
-const ctx = canvas.getContext("2d");
-
-renderShapedText(ctx, font, glyphBuffer, {
-  x: 0,
-  y: 100,
-  fontSize: 48,
-  color: "#000000"
-});
+if (path) {
+  const options = { scale: 48 / font.unitsPerEm, flipY: true, offsetY: 60 };
+  ctx.fill(createPath2D(path, options));
+  ctx.beginPath();
+  pathToCanvas(ctx, path, options);
+  ctx.stroke();
+}
 ```
 
 ## Text Metrics
@@ -174,26 +130,21 @@ renderShapedText(ctx, font, glyphBuffer, {
 ### Measure Text Width
 
 ```typescript
-import { getTextWidth } from "text-shaper";
+import { getTextWidth, glyphBufferToShapedGlyphs, shape, UnicodeBuffer } from "text-shaper";
 
 const buffer = new UnicodeBuffer().addStr("Hello World");
-const glyphBuffer = shape(font, buffer);
-
-const width = getTextWidth(font, glyphBuffer);
-console.log(`Text width: ${width} font units`);
-
-// Convert to pixels at specific font size
-const fontSize = 48;
-const unitsPerEm = font.head.unitsPerEm;
-const widthPx = (width / unitsPerEm) * fontSize;
-console.log(`Text width: ${widthPx}px`);
+const glyphs = glyphBufferToShapedGlyphs(shape(font, buffer));
+const widthPx = getTextWidth(glyphs, font, 48);
 ```
 
 ### Glyph Bounds
 
 ```typescript
-const glyphId = font.cmap.map("A".codePointAt(0));
+import { getGlyphPath } from "text-shaper";
+
+const glyphId = font.glyphId(0x41);
 const path = getGlyphPath(font, glyphId);
+if (!path?.bounds) throw new Error("Glyph has no bounds");
 
 console.log(path.bounds);
 // { xMin: 50, yMin: 0, xMax: 450, yMax: 700 }
@@ -224,54 +175,35 @@ console.log(`Line height: ${lineHeight}px`);
 ### Color Fonts (COLR/CPAL)
 
 ```typescript
-import { getColorGlyphLayers } from "text-shaper";
+import { getColorLayers, getGlyphPath } from "text-shaper";
 
-const glyphId = font.cmap.map("🎨".codePointAt(0));
-
-if (font.COLR) {
-  const layers = getColorGlyphLayers(font, glyphId);
-
-  layers.forEach(layer => {
+if (font.colr) {
+  for (const layer of getColorLayers(font.colr, glyphId) ?? []) {
     const path = getGlyphPath(font, layer.glyphId);
-    const color = layer.paletteIndex !== undefined
-      ? font.CPAL.colors[layer.paletteIndex]
-      : "#000000";
-
-    // Render each layer with its color
-    const svgPath = pathToSVG(path);
-    console.log(`<path d="${svgPath}" fill="${color}"/>`);
-  });
+    console.log(path, layer.paletteIndex);
+  }
 }
 ```
 
-### Bitmap Glyphs (EBDT/CBLC)
-
-Some fonts include embedded bitmaps for specific sizes:
+### Bitmap Glyphs (CBDT/CBLC)
 
 ```typescript
 import { getBitmapGlyph } from "text-shaper";
 
-if (font.CBLC && font.EBDT) {
-  const bitmap = getBitmapGlyph(font, glyphId, fontSize);
-
-  if (bitmap) {
-    console.log(`Bitmap size: ${bitmap.width}x${bitmap.height}`);
-    console.log(`Data: ${bitmap.data}`);  // pixel data
-  }
+if (font.cblc && font.cbdt) {
+  const bitmap = getBitmapGlyph(font.cblc, font.cbdt, glyphId, 48);
+  if (bitmap) console.log(bitmap.metrics, bitmap.imageFormat, bitmap.data);
 }
 ```
 
 ### Hinting
 
-TrueType hinting instructions improve rendering at small sizes:
+Enable TrueType hinting when rasterizing small glyphs.
 
 ```typescript
-// Most rasterizers apply hinting automatically
-// For manual control:
-const path = getGlyphPath(font, glyphId, {
-  hinting: true,
-  ppem: 16  // pixels per em (font size)
-});
+import { rasterizeGlyph } from "text-shaper";
+
+const result = rasterizeGlyph(font, glyphId, 16, { hinting: true });
 ```
 
 ## Practical Examples
@@ -279,16 +211,16 @@ const path = getGlyphPath(font, glyphId, {
 ### Text to SVG File
 
 ```typescript
-import { Font, UnicodeBuffer, shape, shapedTextToSVG } from "text-shaper";
+import { Font, UnicodeBuffer, shape, glyphBufferToShapedGlyphs, shapedTextToSVG } from "text-shaper";
 
 async function textToSVG(text: string, fontPath: string, outputPath: string) {
   const font = await Font.fromFile(fontPath);
   const buffer = new UnicodeBuffer().addStr(text);
   const glyphBuffer = shape(font, buffer);
 
-  const svg = shapedTextToSVG(font, glyphBuffer, {
+  const svg = shapedTextToSVG(font, glyphBufferToShapedGlyphs(glyphBuffer), {
     fontSize: 64,
-    color: "#000000"
+    fill: "#000000"
   });
 
   await Bun.write(outputPath, svg);
@@ -297,55 +229,10 @@ async function textToSVG(text: string, fontPath: string, outputPath: string) {
 await textToSVG("Hello World", "font.ttf", "output.svg");
 ```
 
-### Canvas Text Renderer
-
-```typescript
-import { Font, UnicodeBuffer, shape, getGlyphPath, pathToCanvas } from "text-shaper";
-
-class TextRenderer {
-  constructor(private font: Font, private ctx: CanvasRenderingContext2D) {}
-
-  render(text: string, x: number, y: number, fontSize: number) {
-    const buffer = new UnicodeBuffer().addStr(text);
-    const glyphBuffer = shape(this.font, buffer);
-
-    const scale = fontSize / this.font.head.unitsPerEm;
-    let cursorX = x;
-
-    for (let i = 0; i < glyphBuffer.glyphs.length; i++) {
-      const glyph = glyphBuffer.glyphs[i];
-      const path = getGlyphPath(this.font, glyph.id);
-
-      this.ctx.save();
-      this.ctx.translate(
-        cursorX + glyph.xOffset * scale,
-        y - glyph.yOffset * scale
-      );
-      this.ctx.scale(scale, -scale);  // flip Y axis
-
-      pathToCanvas(this.ctx, path);
-      this.ctx.fill();
-
-      this.ctx.restore();
-
-      cursorX += glyph.xAdvance * scale;
-    }
-  }
-}
-
-// Usage
-const font = await Font.fromFile("font.ttf");
-const canvas = document.getElementById("canvas") as HTMLCanvasElement;
-const ctx = canvas.getContext("2d");
-
-const renderer = new TextRenderer(font, ctx);
-renderer.render("Hello World", 10, 100, 48);
-```
-
 ### Multi-line Text
 
 ```typescript
-import { Font, UnicodeBuffer, shape, getTextWidth, analyzeLineBreaks } from "text-shaper";
+import { Font, UnicodeBuffer, shape, getTextWidth, glyphBufferToShapedGlyphs } from "text-shaper";
 
 async function renderMultilineText(
   text: string,
@@ -361,7 +248,7 @@ async function renderMultilineText(
     const testLine = currentLine ? `${currentLine} ${word}` : word;
     const buffer = new UnicodeBuffer().addStr(testLine);
     const shaped = shape(font, buffer);
-    const width = (getTextWidth(font, shaped) / font.head.unitsPerEm) * fontSize;
+    const width = getTextWidth(glyphBufferToShapedGlyphs(shaped), font, fontSize);
 
     if (width > maxWidth && currentLine) {
       lines.push(currentLine);

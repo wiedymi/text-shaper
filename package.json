@@ -52,7 +52,7 @@
   "scripts": {
     "patch:prebuilds": "node scripts/patch-pkg-prebuilds.js",
     "bench": "bun test ./bench/ --timeout 120000",
-    "bench:update": "bun scripts/update-benchmarks.ts",
+    "bench:update": "bun run build:prod && bun scripts/update-benchmarks.ts && bun scripts/benchmark-page.ts",
     "build": "bun build ./src/index.ts --outdir ./dist --target browser --minify --sourcemap=linked",
     "build:prod": "bun build ./src/index.ts --outdir ./dist --target browser --production",
     "build:analyze": "bun build ./src/index.ts --outdir ./dist --target browser --minify --metafile=./dist/meta.json",
@@ -62,6 +62,7 @@
     "check": "bun run typecheck && bun run lint",
     "prepublishOnly": "rm -rf dist && bun run build:prod && bun run build:dts",
     "docs:dev": "vitepress dev docs",
+    "docs:check": "bun run build:dts && bun scripts/check-docs.ts && bun scripts/benchmark-page.ts --check",
     "docs:build": "vitepress build docs",
     "docs:preview": "vitepress preview docs"
   },

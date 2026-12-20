@@ -11,37 +11,12 @@ import {
 	splitWords,
 } from "../src"
 import Graphemer from "graphemer"
+import { CLUSTER_TEXTS } from "./workloads.ts"
 
 const FONTS_DIR = "reference/rustybuzz/benches/fonts"
 
 // Reduced iterations for faster benchmarks
 const CLUSTER_OPTS = { warmup: 10, iterations: 3, batchSize: 100 }
-
-// Test texts with various cluster complexities
-const CLUSTER_TEXTS = {
-	// Simple ASCII
-	ascii: "Hello World",
-
-	// With combining marks (accents)
-	combining: "café résumé naïve über",
-
-	// Emoji with ZWJ sequences
-	emoji_simple: "😀😃😄😁😆",
-	emoji_zwj: "👨‍👩‍👧‍👦 👩‍💻 🏳️‍🌈 👨‍🦰",
-	emoji_skin: "👋🏻👋🏼👋🏽👋🏾👋🏿",
-
-	// Complex scripts
-	devanagari: "नमस्ते दुनिया", // Hindi with conjuncts
-	arabic: "مرحبا بالعالم", // Arabic with joining
-	thai: "สวัสดีครับ", // Thai with stacking
-
-	// Mixed complexity
-	mixed: "Hello 👋 नमस्ते مرحبا café 🏳️‍🌈",
-
-	// Long text for stress testing
-	long_ascii: "The quick brown fox jumps over the lazy dog. ".repeat(20),
-	long_mixed: "Hello 😀 café résumé नमस्ते مرحبا 🏳️‍🌈 ".repeat(10),
-}
 
 describe("Cluster Iteration Benchmark", () => {
 	let hb: any
@@ -102,7 +77,7 @@ describe("Cluster Iteration Benchmark", () => {
 				)
 
 				const graphemeCount = countGraphemes(text)
-				printComparison(`Count Graphemes - ${name} (${text.length} chars, ${graphemeCount} graphemes)`, results, "text-shaper")
+				printComparison(`Count Graphemes - ${name} (${[...text].length} code points, ${graphemeCount} graphemes)`, results, "text-shaper")
 				expect(results.length).toBe(3)
 			})
 		}
@@ -507,7 +482,7 @@ describe("Cluster Iteration Benchmark", () => {
 
 			const graphemes = splitGraphemes(text)
 			console.log(`\nEmoji ZWJ: "${text}"`)
-			console.log(`  Chars: ${text.length}, Graphemes: ${graphemes.length}`)
+			console.log(`  Code points: ${[...text].length}, Graphemes: ${graphemes.length}`)
 			console.log(`  Graphemes: ${graphemes.map((g) => `[${g}]`).join(" ")}`)
 
 			printComparison("Emoji ZWJ Sequences", results, "grapheme split")
@@ -530,7 +505,7 @@ describe("Cluster Iteration Benchmark", () => {
 
 			const graphemes = splitGraphemes(text)
 			console.log(`\nEmoji Skin Tones: "${text}"`)
-			console.log(`  Chars: ${text.length}, Graphemes: ${graphemes.length}`)
+			console.log(`  Code points: ${[...text].length}, Graphemes: ${graphemes.length}`)
 
 			printComparison("Emoji Skin Tone Modifiers", results, "grapheme split")
 			expect(results.length).toBe(1)

@@ -71,11 +71,11 @@ async function shapeText() {
   error.value = ''
 
   try {
-    const { UnicodeBuffer, shape, shapedTextToSVG, glyphBufferToShapedGlyphs, feature } = await import('text-shaper')
+    const { Direction, UnicodeBuffer, shape, shapedTextToSVG, glyphBufferToShapedGlyphs, feature } = await import('text-shaper')
 
     const buffer = new UnicodeBuffer()
       .addStr(text.value)
-      .setDirection(direction.value === 'rtl' ? 1 : 0)
+      .setDirection(direction.value === 'rtl' ? Direction.RTL : Direction.LTR)
       .setScript(script.value)
 
     if (language.value) {
@@ -115,6 +115,8 @@ const scriptOptions = [
   { value: 'arab', label: 'Arabic' },
   { value: 'deva', label: 'Devanagari' },
   { value: 'hebr', label: 'Hebrew' },
+  { value: 'khmr', label: 'Khmer' },
+  { value: 'mymr', label: 'Myanmar' },
   { value: 'thai', label: 'Thai' },
   { value: 'hang', label: 'Hangul' },
   { value: 'hani', label: 'Han' },
@@ -151,7 +153,7 @@ const scriptOptions = [
 
         <div class="option">
           <label>Language</label>
-          <input v-model="language" placeholder="e.g. en, ar, de" />
+          <input v-model="language" maxlength="4" placeholder="e.g. ENG, ARA, DEU" />
         </div>
 
         <div class="option">

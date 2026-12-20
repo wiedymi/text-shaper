@@ -20,19 +20,17 @@ if (font.isVariable) {
 Each axis has a tag (4-byte identifier) and a value range:
 
 ```typescript
-// Get all axes
+import { tagToString } from "text-shaper";
+
 const axes = font.fvar?.axes;
 
 axes?.forEach(axis => {
-  console.log(`${axis.tag}: ${axis.minValue} - ${axis.maxValue} (default: ${axis.defaultValue})`);
-  console.log(`  Name: ${axis.name}`);
+  console.log(`${tagToString(axis.tag)}: ${axis.minValue} - ${axis.maxValue} (default: ${axis.defaultValue})`);
 });
 
 // Example output:
 // wght: 100 - 900 (default: 400)
-//   Name: Weight
 // wdth: 75 - 125 (default: 100)
-//   Name: Width
 ```
 
 Common registered axes:
@@ -99,7 +97,7 @@ const weight = face.getAxisValue("wght");  // 600
 const width = face.getAxisValue("wdth");   // 90
 
 // Get glyph advance width (includes HVAR delta)
-const glyphId = font.cmap.map("H".codePointAt(0));
+const glyphId = font.glyphIdForChar("H");
 const advance = face.advanceWidth(glyphId);
 ```
 
@@ -111,7 +109,7 @@ Variable fonts use HVAR (Horizontal Metrics Variations) and GVAR (Glyph Variatio
 const font = await Font.fromFile("variable.ttf");
 
 // Check for variation tables
-console.log("HVAR:", font.HVAR ? "present" : "absent");
+console.log("HVAR:", font.hvar ? "present" : "absent");
 console.log("GVAR:", font.gvar ? "present" : "absent");
 
 // Create face with multiple axes
@@ -127,7 +125,7 @@ const face = new Face(font, {
 // 2. GVAR deltas to glyph outlines
 // 3. Axis normalization to [-1, 1] range
 
-const glyphId = font.cmap.map("g".codePointAt(0));
+const glyphId = font.glyphIdForChar("g");
 const advance = face.advanceWidth(glyphId);  // adjusted by HVAR
 ```
 

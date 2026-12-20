@@ -32,16 +32,11 @@ GlyphBuffer (output glyphs + positions)
 Font tables are only parsed when accessed. This reduces memory usage and improves startup time.
 
 ```typescript
-class Font {
-  private _gsub: GsubTable | null | undefined = undefined;
+import { Font } from "text-shaper";
 
-  get gsub(): GsubTable | null {
-    if (this._gsub === undefined) {
-      this._gsub = this.parseGsub();
-    }
-    return this._gsub;
-  }
-}
+const font = await Font.fromFile("font.ttf");
+const substitutions = font.gsub;
+console.log(substitutions === font.gsub); // cached
 ```
 
 ### 2. Zero-Copy Binary Reading
@@ -49,12 +44,10 @@ class Font {
 The `Reader` class uses `DataView` slices that share the underlying `ArrayBuffer`, avoiding unnecessary copies.
 
 ```typescript
-class Reader {
-  slice(offset: number, length: number): Reader {
-    // Returns new Reader with same buffer, different view
-    return new Reader(this.buffer, this.baseOffset + offset);
-  }
-}
+import { Reader } from "text-shaper";
+
+const reader = new Reader(new ArrayBuffer(32));
+const section = reader.slice(8, 16); // 16 bytes starting at offset 8
 ```
 
 ### 3. Big-Endian Data
@@ -62,11 +55,10 @@ class Reader {
 All font data follows the OpenType specification and is stored in big-endian format. The `Reader` class handles endianness conversion automatically.
 
 ```typescript
-readUint16(): number {
-  const value = this.view.getUint16(this.offset, false); // false = big-endian
-  this.offset += 2;
-  return value;
-}
+import { Reader } from "text-shaper";
+
+const reader = new Reader(Uint8Array.of(0x01, 0x02).buffer);
+console.log(reader.uint16()); // 258
 ```
 
 ### 4. Shape Plan Caching
@@ -74,7 +66,9 @@ readUint16(): number {
 Shape plans are computed once per font/script/language/features combination and cached for reuse.
 
 ```typescript
-const plan = getOrCreateShapePlan(font, script, language, direction, features);
+import { createShapePlan } from "text-shaper";
+
+const plan = createShapePlan(font, "latn", null, "ltr");
 // Subsequent calls with same parameters return cached plan
 ```
 
@@ -85,16 +79,6 @@ See [Shape Plans](./shape-plan.md) for details.
 When GPOS tables are unavailable, the shaper falls back to:
 - `kern` table for kerning
 - Unicode combining classes for mark positioning
-
-```typescript
-const hasGpos = font.gpos !== null && plan.gposLookups.length > 0;
-if (hasGpos) {
-  applyGpos(font, glyphBuffer, plan);
-} else {
-  applyFallbackKerning(font, glyphBuffer.infos, glyphBuffer.positions);
-  applyFallbackMarkPositioning(font, glyphBuffer.infos, glyphBuffer.positions);
-}
-```
 
 ## Module Structure
 
@@ -122,7 +106,7 @@ Manages input and output glyph sequences.
 
 ```typescript
 // Input
-class UnicodeBuffer {
+declare class UnicodeBuffer {
   codepoints: number[];
   clusters: number[];
   script?: string;
@@ -130,7 +114,7 @@ class UnicodeBuffer {
 }
 
 // Output
-class GlyphBuffer {
+declare class GlyphBuffer {
   infos: GlyphInfo[];     // glyphId, cluster, mask
   positions: GlyphPosition[]; // xAdvance, yAdvance, xOffset, yOffset
 }
@@ -220,8 +204,10 @@ const rgba = glyph(font, glyphId)
   .toRGBA();
 
 // Pipe style
-const rgba = pipe(
-  getGlyphPath(font, glyphId),
+const outline = getGlyphPath(font, glyphId);
+if (!outline) throw new Error("Glyph has no outline");
+const pixels = pipe(
+  outline,
   $scale(2),
   $rasterizeAuto(),
   $blur(5),
@@ -272,7 +258,7 @@ TextShaper implements dedicated shapers for complex scripts that require reorder
 | Arabic | Joining type analysis, init/medi/fina/isol forms |
 | Hebrew | RTL with combining marks |
 | Indic | Syllable analysis, vowel reordering (Devanagari, Bengali, etc.) |
-| Thai/Lao | Leading vowel reordering |
+| Thai/Lao | Sara Am decomposition and tone mark ordering |
 | Khmer | Subscript consonants, pre-base vowels |
 | Myanmar | Medial consonants, pre-base vowels, stacking |
 | Hangul | Jamo sequence normalization |

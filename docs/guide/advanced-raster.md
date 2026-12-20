@@ -12,8 +12,9 @@ GPU shaders can sample this distance field with anti-aliasing at any scale, unli
 import { Font, getGlyphPath, renderSdf, PixelMode } from "text-shaper";
 
 const font = await Font.fromFile("font.ttf");
-const glyphId = font.cmap.map("A".codePointAt(0));
+const glyphId = font.glyphId(0x41);
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 
 // Render as signed distance field
 const sdf = renderSdf(path, {
@@ -47,6 +48,7 @@ Create fake bold, italic, and condensed variants when native font styles are una
 import { getGlyphPath, obliquePath, rasterizePath } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 
 // Apply slant transformation
 const italic = obliquePath(path, 0.2); // 0.2 = ~12 degrees (typical italic)
@@ -65,9 +67,10 @@ const bitmap = rasterizePath(italic, {
 ### Fake Bold (Emboldening)
 
 ```typescript
-import { emboldenPath } from "text-shaper";
+import { getGlyphPath, rasterizePath, emboldenPath } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 
 // Make path bolder by offsetting outline
 const bold = emboldenPath(path, 20); // Strength in font units
@@ -87,9 +90,10 @@ The emboldening algorithm flattens bezier curves to polygons and offsets them ou
 ### Condensed/Extended
 
 ```typescript
-import { condensePath } from "text-shaper";
+import { getGlyphPath, condensePath } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 
 // Horizontal scaling
 const narrow = condensePath(path, 0.8);  // 80% width
@@ -111,9 +115,10 @@ const condensedItalic = obliquePath(condensePath(path, 0.85), 0.18);
 Convert outlines into stroked paths for outlined text effects.
 
 ```typescript
-import { strokePath, rasterizePath } from "text-shaper";
+import { getGlyphPath, strokePath, rasterizePath } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 
 // Create stroked outline
 const stroked = strokePath(path, {
@@ -151,7 +156,7 @@ Post-process bitmaps after rasterization.
 ### Emboldening Bitmaps
 
 ```typescript
-import { rasterizeGlyph, emboldenBitmap } from "text-shaper";
+import { PixelMode, rasterizeGlyph, emboldenBitmap } from "text-shaper";
 
 const result = rasterizeGlyph(font, glyphId, 48, {
   pixelMode: PixelMode.Gray,
@@ -197,26 +202,26 @@ if (result) {
 import { convertBitmap, PixelMode } from "text-shaper";
 
 // Grayscale to monochrome (thresholded at 128)
-const mono = convertBitmap(grayBitmap, PixelMode.Mono);
+const mono = convertBitmap(bitmap, PixelMode.Mono);
 
 // Monochrome to grayscale
-const gray = convertBitmap(monoBitmap, PixelMode.Gray);
+const gray = convertBitmap(mono, PixelMode.Gray);
 
 // Grayscale to LCD subpixel
-const lcd = convertBitmap(grayBitmap, PixelMode.LCD);
+const lcd = convertBitmap(bitmap, PixelMode.LCD);
 ```
 
 ### Bitmap Blending
 
 ```typescript
-import { blendBitmap, createBitmap, PixelMode } from "text-shaper";
+import { rasterizeGlyph, blendBitmap, createBitmap, PixelMode } from "text-shaper";
 
 // Create background bitmap
 const background = createBitmap(128, 128, PixelMode.Gray);
 
 // Rasterize some glyphs
-const glyph1 = rasterizeGlyph(font, glyphId1, 48);
-const glyph2 = rasterizeGlyph(font, glyphId2, 48);
+const glyph1 = rasterizeGlyph(font, font.glyphIdForChar("A"), 48);
+const glyph2 = rasterizeGlyph(font, font.glyphIdForChar("B"), 48);
 
 if (glyph1 && glyph2) {
   // Blend glyphs onto background
@@ -244,7 +249,7 @@ const resized = resizeBitmap(bitmap, 128, 128);
 Post-process bitmaps with blur for effects like glow and soft shadows.
 
 ```typescript
-import { rasterizeGlyph, blurBitmap, copyBitmap, blendBitmap } from "text-shaper";
+import { createBitmap, PixelMode, rasterizeGlyph, blurBitmap, copyBitmap, blendBitmap } from "text-shaper";
 
 // Rasterize glyph
 const result = rasterizeGlyph(font, glyphId, 48);
@@ -254,6 +259,8 @@ if (result) {
   const glow = copyBitmap(result.bitmap);
   blurBitmap(glow, 8, "gaussian"); // Soft blur
 
+  const output = createBitmap(128, 128, PixelMode.Gray);
+  const x = 16, y = 16;
   // Composite: glow behind original
   blendBitmap(output, glow, x - 4, y - 4, 0.5);      // Offset glow
   blendBitmap(output, result.bitmap, x, y, 1.0);     // Sharp text on top
@@ -282,12 +289,13 @@ The blur radius controls the spread. Higher values create softer, more diffuse e
 Fill glyphs with gradients instead of solid colors.
 
 ```typescript
-import { getGlyphPath, rasterizePathWithGradient } from "text-shaper";
+import { getGlyphPath, rasterizePathWithGradient, type Gradient } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 
 // Rainbow gradient
-const gradient = {
+const gradient: Gradient = {
   type: "linear",
   x0: 0,
   y0: 0,
@@ -342,6 +350,7 @@ Standard bounding boxes only consider control points, which can overestimate the
 import { getGlyphPath, getExactBounds } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 
 // Approximate bounds (from control points)
 const approxBounds = path.bounds;
@@ -381,6 +390,7 @@ The algorithm solves for parameter t where the bezier derivative equals zero, th
 import { getGlyphPath, strokePath, rasterizePath, PixelMode } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 const scale = fontSize / font.unitsPerEm;
 
 // Create outline
@@ -435,6 +445,7 @@ for (let i = 0; i < shaped.length; i++) {
 
   if (!sdfAtlas.has(glyphId)) {
     const path = getGlyphPath(font, glyphId);
+    if (!path) continue;
     const sdf = renderSdf(path, {
       width: glyphSize,
       height: glyphSize,
@@ -455,7 +466,7 @@ for (let i = 0; i < shaped.length; i++) {
 ### Bold Weight Adjustment
 
 ```typescript
-import { rasterizeGlyph, emboldenBitmap, PixelMode } from "text-shaper";
+import { Font, type Bitmap, rasterizeGlyph, emboldenBitmap, PixelMode } from "text-shaper";
 
 function rasterizeWithWeight(
   font: Font,

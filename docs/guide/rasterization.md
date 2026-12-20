@@ -22,10 +22,10 @@ const result = rasterizeGlyph(font, glyphId, 48, {
 if (result) {
   console.log({
     width: result.bitmap.width,
-    height: result.bitmap.height,
+    height: result.bitmap.rows,
     bearingX: result.bearingX,
     bearingY: result.bearingY,
-    advance: result.advance,
+    advance: font.advanceWidth(glyphId) * 48 / font.unitsPerEm,
   });
 
   // Access pixel data
@@ -99,7 +99,7 @@ const bitmap = rasterizeText(font, "Hello", 32, {
 });
 
 if (bitmap) {
-  console.log(`${bitmap.width}x${bitmap.height}`);
+  console.log(`${bitmap.width}x${bitmap.rows}`);
 }
 ```
 
@@ -109,6 +109,7 @@ For GPU rendering, build a texture atlas containing multiple glyphs:
 
 ```typescript
 import {
+	PixelMode,
   Font, buildAtlas, buildAsciiAtlas, buildStringAtlas,
   atlasToRGBA, atlasToAlpha, getGlyphUV
 } from "text-shaper";
@@ -116,7 +117,8 @@ import {
 const font = await Font.fromFile("font.ttf");
 
 // Build atlas from specific glyph IDs
-const atlas = buildAtlas(font, [65, 66, 67], {
+const ids = Array.from("ABC", char => font.glyphIdForChar(char));
+const atlas = buildAtlas(font, ids, {
   fontSize: 32,
   // sizeMode: "height",
   padding: 1,
@@ -138,12 +140,12 @@ const textAtlas = buildStringAtlas(font, "Hello World!", {
 // Access atlas data
 console.log({
   width: atlas.bitmap.width,
-  height: atlas.bitmap.height,
+  height: atlas.bitmap.rows,
   glyphCount: atlas.glyphs.size,
 });
 
 // Get UV coordinates for a glyph
-const uv = getGlyphUV(atlas, 65); // 'A'
+const uv = getGlyphUV(atlas, ids[0]); // 'A'
 if (uv) {
   console.log({ u0: uv.u0, v0: uv.v0, u1: uv.u1, v1: uv.v1 });
 }
@@ -172,8 +174,9 @@ Each glyph in the atlas includes positioning metrics:
 
 ```typescript
 interface GlyphMetrics {
-  x: number;        // X position in atlas
-  y: number;        // Y position in atlas
+  glyphId: number;
+  atlasX: number;   // X position in atlas
+  atlasY: number;   // Y position in atlas
   width: number;    // Glyph bitmap width
   height: number;   // Glyph bitmap height
   bearingX: number; // Horizontal bearing (left side)
@@ -207,12 +210,13 @@ Hinting adjusts glyph outlines to align with the pixel grid, improving readabili
 For LCD displays, use subpixel rendering for sharper text:
 
 ```typescript
-import { rasterizeLcd, lcdToRGBA, LcdMode } from "text-shaper";
+import { getGlyphPath, rasterizeLcd, lcdToRGBA, LcdMode } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 const scale = fontSize / font.unitsPerEm;
 
-const lcd = rasterizeLcd(path, width, height, scale, offsetX, offsetY, LcdMode.RGB);
+const lcd = rasterizeLcd(path, 64, 64, scale, 4, 56, LcdMode.RGB);
 
 // Convert to RGBA for display
 const rgba = lcdToRGBA(lcd, [255, 255, 255], [0, 0, 0]); // bg, fg colors
@@ -229,9 +233,10 @@ LCD modes:
 Rasterize arbitrary paths:
 
 ```typescript
-import { rasterizePath, getGlyphPath } from "text-shaper";
+import { PixelMode, rasterizePath, getGlyphPath } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 const scale = 48 / font.unitsPerEm;
 
 const bitmap = rasterizePath(path, {
@@ -264,9 +269,10 @@ const gray = bitmapToGray(bitmap);
 Validate glyph paths before rasterization:
 
 ```typescript
-import { validateOutline, OutlineError } from "text-shaper";
+import { getGlyphPath, validateOutline, OutlineError } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
+if (!path) throw new Error("Glyph has no outline");
 const result = validateOutline(path);
 
 if (result.error !== OutlineError.Ok) {
@@ -392,7 +398,7 @@ See the [Fluent API Reference](/api/fluent) for complete documentation.
 ## Example: Canvas Rendering with Atlas
 
 ```typescript
-import { Font, buildAsciiAtlas, shape, UnicodeBuffer } from "text-shaper";
+import { Font, atlasToRGBA, buildAsciiAtlas, shape, UnicodeBuffer } from "text-shaper";
 
 const font = await Font.fromFile("font.ttf");
 const atlas = buildAsciiAtlas(font, { fontSize: 32, hinting: true });
@@ -403,8 +409,17 @@ const shaped = shape(font, buffer);
 
 // Render to canvas
 const canvas = document.createElement("canvas");
-const ctx = canvas.getContext("2d");
+const ctx = canvas.getContext("2d")!;
 
+const atlasCanvas = document.createElement("canvas");
+atlasCanvas.width = atlas.bitmap.width;
+atlasCanvas.height = atlas.bitmap.rows;
+const pixels = new Uint8ClampedArray(atlasToRGBA(atlas));
+const image = new ImageData(pixels, atlasCanvas.width, atlasCanvas.height);
+atlasCanvas.getContext("2d")!.putImageData(image, 0, 0);
+
+const scale = atlas.fontSize / font.unitsPerEm;
+const baseline = 40;
 let x = 0;
 for (let i = 0; i < shaped.length; i++) {
   const info = shaped.infos[i];
@@ -413,11 +428,11 @@ for (let i = 0; i < shaped.length; i++) {
 
   if (metrics) {
     // Draw glyph from atlas
-    const scale = 32 / font.unitsPerEm;
     ctx.drawImage(
       atlasCanvas, // Atlas as canvas/image
-      metrics.x, metrics.y, metrics.width, metrics.height,
-      x + metrics.bearingX, baseline - metrics.bearingY,
+      metrics.atlasX, metrics.atlasY, metrics.width, metrics.height,
+      x + pos.xOffset * scale + metrics.bearingX,
+      baseline - pos.yOffset * scale - metrics.bearingY,
       metrics.width, metrics.height
     );
   }

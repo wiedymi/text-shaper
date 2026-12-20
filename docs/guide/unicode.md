@@ -1,366 +1,104 @@
 # Unicode
 
-TextShaper provides comprehensive Unicode support following Unicode Standard algorithms for bidirectional text, normalization, line breaking, and text segmentation.
+A code point is a Unicode value. A grapheme cluster is a group of code points that a reader usually sees as one character. A glyph is a shape in a font. These counts can differ.
 
 ## Bidirectional Text (UAX #9)
 
-The BiDi algorithm handles mixed left-to-right and right-to-left text:
+Use `detectDirection` for the base direction. `getEmbeddings` returns levels and paragraph ranges. `getVisualOrder` returns indices for display.
 
 ```typescript
-import { processBidi, detectDirection, BidiType } from "text-shaper";
+import { detectDirection, Direction, getEmbeddings, getVisualOrder } from "text-shaper";
 
-const text = "Hello עברית مرحبا world";
-
-// Process bidirectional text
-const result = processBidi(text);
-
-// Result contains paragraphs with level information
-result.paragraphs.forEach(para => {
-  console.log(`Paragraph direction: ${para.direction}`);
-  console.log(`Levels: ${para.levels}`);
-});
-
-// Detect overall direction
-const direction = detectDirection(text);
-console.log(direction);  // "ltr" or "rtl"
+const text = "Hello שלום";
+const base = detectDirection(text);
+const result = getEmbeddings(text, base);
+console.log(base === Direction.LTR, result.paragraphs);
+console.log(getVisualOrder(text, result));
 ```
 
-### Reordering Glyphs
-
-After shaping, reorder glyphs for visual display:
-
-```typescript
-import { processBidi, reorderGlyphs } from "text-shaper";
-
-const text = "Hello עברית";
-const bidiResult = processBidi(text);
-
-// Shape each run...
-const glyphs = [...]; // shaped glyphs
-
-// Reorder for visual display
-const reordered = reorderGlyphs(glyphs, bidiResult.paragraphs[0].levels);
-```
-
-### BiDi Types
-
-Check character bidirectional types:
-
-```typescript
-import { getBidiType, BidiType } from "text-shaper";
-
-const type = getBidiType("A".codePointAt(0));
-console.log(type === BidiType.L);  // true (Left-to-Right)
-
-const arabicType = getBidiType("م".codePointAt(0));
-console.log(arabicType === BidiType.AL);  // true (Arabic Letter)
-```
-
-Common BiDi types:
-- `L` - Left-to-Right (Latin, etc.)
-- `R` - Right-to-Left (Hebrew)
-- `AL` - Arabic Letter
-- `EN` - European Number
-- `AN` - Arabic Number
-- `WS` - Whitespace
-- `ON` - Other Neutral
+The lower-level `processBidi(infos, baseDirection)` takes a `GlyphInfo[]` and returns `{ infos, levels }`. Keep glyph positions in sync if you change the order. For multiple scripts, see [Complex Scripts](./complex-scripts.md).
 
 ## Text Normalization
 
-Unicode normalization ensures equivalent representations:
+Use the built-in `String.normalize` to convert a string to NFC, NFD, NFKC, or NFKD. The library also exposes helpers for individual code points and glyph data.
 
 ```typescript
-import { normalize, decompose, compose, NormalizationMode } from "text-shaper";
+import { decompose, getCombiningClass, normalize, NormalizationMode, type GlyphInfo } from "text-shaper";
 
-const text = "café";  // é can be single char or e + combining accent
+console.log("e\u0301".normalize("NFC")); // é
+console.log(decompose(0x00e9), getCombiningClass(0x0301));
 
-// Normalize to NFD (canonical decomposition)
-const nfd = normalize(text.split("").map(c => c.codePointAt(0)), NormalizationMode.NFD);
-
-// Normalize to NFC (canonical composition)
-const nfc = normalize(text.split("").map(c => c.codePointAt(0)), NormalizationMode.NFC);
-
-// NFKD (compatibility decomposition)
-const nfkd = normalize(codepoints, NormalizationMode.NFKD);
-
-// NFKC (compatibility composition)
-const nfkc = normalize(codepoints, NormalizationMode.NFKC);
+function decomposeGlyphs(infos: GlyphInfo[]) {
+  return normalize(infos, NormalizationMode.Decompose);
+}
 ```
 
-### Decomposition
-
-```typescript
-import { decompose, getCombiningClass } from "text-shaper";
-
-// Decompose a character
-const decomposed = decompose(0x00E9);  // é
-console.log(decomposed);  // [0x0065, 0x0301] (e + combining acute)
-
-// Get combining class
-const combiningClass = getCombiningClass(0x0301);
-console.log(combiningClass);  // 230 (above)
-```
-
-Combining classes determine stacking order:
-- 0 - Base character
-- 1-9 - Overlays and nuktas
-- 200-234 - Below base
-- 240 - Above base
+The other glyph modes are `None`, `Compose`, and `Auto`. Normalize text before shaping if you need the font to map the new code points.
 
 ## Line Breaking (UAX #14)
 
-Analyze line break opportunities:
+`analyzeLineBreaks` returns break opportunities and character classes. To fit text into a given width, also measure the advances of the shaped glyphs.
 
 ```typescript
-import { analyzeLineBreaks, findNextBreak, canBreakAt, LineBreakClass } from "text-shaper";
+import { analyzeLineBreaks } from "text-shaper";
 
-const text = "Hello world! This is a test.";
-
-// Analyze all break opportunities
-const analysis = analyzeLineBreaks(text);
-
-// Check if break is allowed at position
-const canBreak = canBreakAt(analysis, 5);
-console.log(canBreak);  // true (after "Hello")
-
-// Find next break point
-const nextBreak = findNextBreak(analysis, 0);
-console.log(nextBreak);  // 5
-```
-
-### Line Breaking Classes
-
-```typescript
-import { getLineBreakClass, LineBreakClass } from "text-shaper";
-
-const char = "A".codePointAt(0);
-const lbClass = getLineBreakClass(char);
-
-console.log(lbClass === LineBreakClass.AL);  // true (Alphabetic)
-```
-
-Common line break classes:
-- `AL` - Alphabetic
-- `BA` - Break After
-- `BB` - Break Before
-- `CM` - Combining Mark
-- `CL` - Close Punctuation
-- `EX` - Exclamation/Interrogation
-- `GL` - Non-breaking Glue
-- `OP` - Open Punctuation
-- `SP` - Space
-- `ZW` - Zero Width Space
-
-### Practical Line Breaking
-
-```typescript
-import { analyzeLineBreaks, findNextBreak } from "text-shaper";
-
-function wrapText(text: string, maxWidth: number, measureFunc: (text: string) => number) {
-  const analysis = analyzeLineBreaks(text);
-  const lines = [];
-  let start = 0;
-
-  while (start < text.length) {
-    let end = start;
-    let lastBreak = start;
-
-    // Find longest substring that fits
-    while (end < text.length) {
-      const nextBreak = findNextBreak(analysis, end);
-      if (nextBreak === -1) break;
-
-      const substr = text.slice(start, nextBreak);
-      const width = measureFunc(substr);
-
-      if (width > maxWidth && lastBreak > start) {
-        break;
-      }
-
-      lastBreak = nextBreak;
-      end = nextBreak;
-
-      if (width > maxWidth) break;
-    }
-
-    lines.push(text.slice(start, lastBreak));
-    start = lastBreak;
-  }
-
-  return lines;
-}
+const { breaks, classes } = analyzeLineBreaks("First line\nSecond line");
+console.log(breaks, classes);
 ```
 
 ## Text Segmentation (UAX #29)
 
-### Grapheme Clusters
-
-Grapheme clusters are user-perceived characters:
+Use the string helpers for text. Pass an array of code points to the lower-level boundary functions. A JavaScript string index counts UTF-16 units, so an emoji can occupy two indices.
 
 ```typescript
-import { splitGraphemes, countGraphemes, findGraphemeBoundaries } from "text-shaper";
+import {
+  countGraphemes, splitGraphemes, splitWords,
+  findGraphemeBoundaries, findWordBoundaries
+} from "text-shaper";
 
-const text = "👨‍👩‍👧‍👦";  // family emoji (single grapheme, multiple codepoints)
-
-// Split into grapheme clusters
-const graphemes = splitGraphemes(text);
-console.log(graphemes.length);  // 1
-
-// Count graphemes
-const count = countGraphemes(text);
-console.log(count);  // 1
-
-// Find boundaries
-const boundaries = findGraphemeBoundaries(text);
-console.log(boundaries);  // [0, text.length]
-```
-
-Examples of grapheme clusters:
-- Base + combining marks: `e` + `◌́` = `é`
-- Emoji sequences: `👨‍👩‍👧‍👦` (family)
-- Hangul syllables: `각` (U+AC01)
-- Regional indicators: `🇺🇸` (US flag)
-
-### Word Segmentation
-
-```typescript
-import { splitWords, findWordBoundaries } from "text-shaper";
-
-const text = "Hello, world! How are you?";
-
-// Split into words
-const words = splitWords(text);
-console.log(words);
-// ["Hello", ",", " ", "world", "!", " ", "How", " ", "are", " ", "you", "?"]
-
-// Find word boundaries
-const boundaries = findWordBoundaries(text);
-console.log(boundaries);  // [0, 5, 6, 7, 12, 13, 14, 17, 18, 21, 22, 25, 26]
+const text = "Hi 👋🏽";
+const points = Array.from(text, char => char.codePointAt(0)!);
+console.log(countGraphemes(text), splitGraphemes(text));
+console.log(splitWords(text));
+console.log(findGraphemeBoundaries(points).boundaries);
+console.log(findWordBoundaries(points).boundaries);
 ```
 
 ### Sentence Segmentation
 
+Use the runtime's `Intl.Segmenter` for sentences and the string locale methods for case conversion.
+
 ```typescript
-import { splitSentences, findSentenceBoundaries } from "text-shaper";
-
-const text = "Hello world. How are you? I'm fine.";
-
-// Split into sentences
-const sentences = splitSentences(text);
-console.log(sentences);
-// ["Hello world. ", "How are you? ", "I'm fine."]
-
-// Find sentence boundaries
-const boundaries = findSentenceBoundaries(text);
-console.log(boundaries);  // [0, 13, 26, 36]
+const sentences = new Intl.Segmenter("en", { granularity: "sentence" });
+for (const { segment } of sentences.segment("Hi! How are you?")) {
+  console.log(segment.toLocaleUpperCase("en"));
+}
 ```
 
 ## Script Detection
 
-Identify scripts used in text:
+A script run groups adjacent characters. Run offsets count code points. Convert the script to its OpenType tag before selecting font features.
 
 ```typescript
-import { detectScript, getScriptRuns, Script, isComplexScript } from "text-shaper";
+import { getScriptRuns, getScriptTag, getScriptDirection } from "text-shaper";
 
-// Detect dominant script
-const script = detectScript("Hello");
-console.log(Script[script]);  // "Latin"
-
-// Get all script runs
-const text = "Hello עברית مرحبا";
-const runs = getScriptRuns(text);
-
-runs.forEach(run => {
-  const scriptName = Script[run.script];
-  const substr = text.slice(run.start, run.end);
-  console.log(`${scriptName}: "${substr}"`);
-});
-
-// Check if script is complex (requires special shaping)
-const isComplex = isComplexScript(Script.Arabic);
-console.log(isComplex);  // true
-```
-
-### Script Enum
-
-```typescript
-console.log(Script.Latin);      // 0
-console.log(Script.Arabic);     // 1
-console.log(Script.Hebrew);     // 2
-console.log(Script.Devanagari); // 3
-console.log(Script.Thai);       // 4
-// ... and many more
+const text = "Hello مرحبا";
+const chars = Array.from(text);
+for (const { script, start, end } of getScriptRuns(text)) {
+  const run = chars.slice(start, end).join("");
+  console.log(run, script, getScriptTag(script), getScriptDirection(script));
+}
 ```
 
 ## Character Properties
 
-### General Category
+Use `getScript`, `isRTL`, and `isLTR` with code points. `getCharType` takes a character. JavaScript Unicode property escapes can check general categories.
 
 ```typescript
-import { getGeneralCategory, GeneralCategory } from "text-shaper";
+import { getScript, isRTL, getCharType } from "text-shaper";
 
-const category = getGeneralCategory("A".codePointAt(0));
-console.log(category === GeneralCategory.Lu);  // true (uppercase letter)
+const char = "ش";
+const point = char.codePointAt(0)!;
+console.log(getScript(point), isRTL(point), getCharType(char));
+console.log(/\p{Letter}/u.test(char));
 ```
-
-Categories:
-- `Lu` - Uppercase Letter
-- `Ll` - Lowercase Letter
-- `Lt` - Titlecase Letter
-- `Lm` - Modifier Letter
-- `Lo` - Other Letter
-- `Mn` - Nonspacing Mark
-- `Mc` - Spacing Mark
-- `Nd` - Decimal Number
-- `Ps` - Open Punctuation
-- `Pe` - Close Punctuation
-
-### Case Conversion
-
-```typescript
-import { toUpperCase, toLowerCase, toTitleCase } from "text-shaper";
-
-const upper = toUpperCase("hello".split("").map(c => c.codePointAt(0)));
-const lower = toLowerCase("HELLO".split("").map(c => c.codePointAt(0)));
-const title = toTitleCase("hello world".split("").map(c => c.codePointAt(0)));
-```
-
-## Practical Example: Text Analysis
-
-```typescript
-import {
-  splitGraphemes,
-  splitWords,
-  splitSentences,
-  getScriptRuns,
-  detectDirection,
-  analyzeLineBreaks,
-  Script
-} from "text-shaper";
-
-function analyzeText(text: string) {
-  return {
-    graphemeCount: splitGraphemes(text).length,
-    wordCount: splitWords(text).filter(w => /\w/.test(w)).length,
-    sentenceCount: splitSentences(text).length,
-    direction: detectDirection(text),
-    scripts: getScriptRuns(text).map(run => ({
-      script: Script[run.script],
-      text: text.slice(run.start, run.end)
-    })),
-    breakOpportunities: analyzeLineBreaks(text).filter(b => b).length
-  };
-}
-
-const text = "Hello world! مرحبا بك. 123 test.";
-const analysis = analyzeText(text);
-console.log(JSON.stringify(analysis, null, 2));
-```
-
-## Performance Tips
-
-- Use segmentation functions instead of regex for Unicode-aware operations
-- Cache script detection results for repeated operations
-- Process text in chunks for large documents
-- BiDi processing is fast but can be skipped for pure LTR text
-- Normalization is expensive - only apply when necessary (e.g., before comparison)

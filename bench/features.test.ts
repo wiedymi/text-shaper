@@ -43,15 +43,15 @@ describe("OpenType Features Benchmark", () => {
 		hbNotoSans = { font: hb.createFont(face), face, blob }
 	})
 
-	describe("No Features (Baseline)", () => {
-		test("mixed text - no features", () => {
+	describe("Default Features (Baseline)", () => {
+		test("mixed text - default features", () => {
 			const text = FEATURE_TEXTS.mixed
 			const results: BenchResult[] = []
 
 			results.push(
 				measure("text-shaper", () => {
 					const buffer = new UnicodeBuffer()
-					buffer.addStr(text)
+					buffer.addStr(text).setScript("latn")
 					shape(notoSans, buffer, { features: [] })
 				}),
 			)
@@ -66,7 +66,7 @@ describe("OpenType Features Benchmark", () => {
 				}),
 			)
 
-			printComparison("No Features - mixed text", results, "text-shaper")
+			printComparison("Default Features - mixed text", results, "text-shaper")
 			expect(results.length).toBe(2)
 		})
 	})
@@ -79,7 +79,7 @@ describe("OpenType Features Benchmark", () => {
 			results.push(
 				measure("text-shaper", () => {
 					const buffer = new UnicodeBuffer()
-					buffer.addStr(text)
+					buffer.addStr(text).setScript("latn")
 					shape(notoSans, buffer, { features: [standardLigatures()] })
 				}),
 			)
@@ -105,7 +105,7 @@ describe("OpenType Features Benchmark", () => {
 			results.push(
 				measure("text-shaper", () => {
 					const buffer = new UnicodeBuffer()
-					buffer.addStr(text)
+					buffer.addStr(text).setScript("latn")
 					shape(notoSans, buffer, { features: [standardLigatures()] })
 				}),
 			)
@@ -133,7 +133,7 @@ describe("OpenType Features Benchmark", () => {
 			results.push(
 				measure("text-shaper", () => {
 					const buffer = new UnicodeBuffer()
-					buffer.addStr(text)
+					buffer.addStr(text).setScript("latn")
 					shape(notoSans, buffer, { features: [kerning()] })
 				}),
 			)
@@ -161,7 +161,7 @@ describe("OpenType Features Benchmark", () => {
 			results.push(
 				measure("text-shaper", () => {
 					const buffer = new UnicodeBuffer()
-					buffer.addStr(text)
+					buffer.addStr(text).setScript("latn")
 					shape(notoSans, buffer, { features: [smallCaps()] })
 				}),
 			)
@@ -189,7 +189,7 @@ describe("OpenType Features Benchmark", () => {
 			results.push(
 				measure("text-shaper", () => {
 					const buffer = new UnicodeBuffer()
-					buffer.addStr(text)
+					buffer.addStr(text).setScript("latn")
 					shape(notoSans, buffer, { features: [oldstyleFigures()] })
 				}),
 			)
@@ -215,7 +215,7 @@ describe("OpenType Features Benchmark", () => {
 			results.push(
 				measure("text-shaper", () => {
 					const buffer = new UnicodeBuffer()
-					buffer.addStr(text)
+					buffer.addStr(text).setScript("latn")
 					shape(notoSans, buffer, { features: [tabularFigures()] })
 				}),
 			)
@@ -243,7 +243,7 @@ describe("OpenType Features Benchmark", () => {
 			results.push(
 				measure("text-shaper", () => {
 					const buffer = new UnicodeBuffer()
-					buffer.addStr(text)
+					buffer.addStr(text).setScript("latn")
 					shape(notoSans, buffer, { features: [fractions()] })
 				}),
 			)
@@ -271,7 +271,7 @@ describe("OpenType Features Benchmark", () => {
 			results.push(
 				measure("text-shaper", () => {
 					const buffer = new UnicodeBuffer()
-					buffer.addStr(text)
+					buffer.addStr(text).setScript("latn")
 					shape(notoSans, buffer, { features: [standardLigatures(), kerning()] })
 				}),
 			)
@@ -297,7 +297,7 @@ describe("OpenType Features Benchmark", () => {
 			results.push(
 				measure("text-shaper", () => {
 					const buffer = new UnicodeBuffer()
-					buffer.addStr(text)
+					buffer.addStr(text).setScript("latn")
 					shape(notoSans, buffer, {
 						features: [standardLigatures(), kerning(), smallCaps()],
 					})
@@ -325,7 +325,7 @@ describe("OpenType Features Benchmark", () => {
 			results.push(
 				measure("text-shaper", () => {
 					const buffer = new UnicodeBuffer()
-					buffer.addStr(text)
+					buffer.addStr(text).setScript("latn")
 					shape(notoSans, buffer, {
 						features: [
 							standardLigatures(),
@@ -352,7 +352,7 @@ describe("OpenType Features Benchmark", () => {
 	})
 
 	describe("Feature Toggle Overhead", () => {
-		test("feature lookup overhead - 0 features", () => {
+		test("feature lookup overhead - 0 overrides", () => {
 			const text = "Hello World"
 			const results: BenchResult[] = []
 
@@ -361,18 +361,18 @@ describe("OpenType Features Benchmark", () => {
 					"text-shaper",
 					() => {
 						const buffer = new UnicodeBuffer()
-						buffer.addStr(text)
+						buffer.addStr(text).setScript("latn")
 						shape(notoSans, buffer, { features: [] })
 					},
 					{ iterations: 500 },
 				),
 			)
 
-			printComparison("Feature Overhead - 0 features", results, "text-shaper")
+			printComparison("Feature Overhead - 0 overrides", results, "text-shaper")
 			expect(results.length).toBe(1)
 		})
 
-		test("feature lookup overhead - 1 feature", () => {
+		test("feature lookup overhead - 1 override", () => {
 			const text = "Hello World"
 			const results: BenchResult[] = []
 
@@ -381,18 +381,18 @@ describe("OpenType Features Benchmark", () => {
 					"text-shaper",
 					() => {
 						const buffer = new UnicodeBuffer()
-						buffer.addStr(text)
+						buffer.addStr(text).setScript("latn")
 						shape(notoSans, buffer, { features: [standardLigatures()] })
 					},
 					{ iterations: 500 },
 				),
 			)
 
-			printComparison("Feature Overhead - 1 feature", results, "text-shaper")
+			printComparison("Feature Overhead - 1 override", results, "text-shaper")
 			expect(results.length).toBe(1)
 		})
 
-		test("feature lookup overhead - 5 features", () => {
+		test("feature lookup overhead - 5 overrides", () => {
 			const text = "Hello World"
 			const results: BenchResult[] = []
 
@@ -401,7 +401,7 @@ describe("OpenType Features Benchmark", () => {
 					"text-shaper",
 					() => {
 						const buffer = new UnicodeBuffer()
-						buffer.addStr(text)
+						buffer.addStr(text).setScript("latn")
 						shape(notoSans, buffer, {
 							features: [
 								standardLigatures(),
@@ -416,7 +416,7 @@ describe("OpenType Features Benchmark", () => {
 				),
 			)
 
-			printComparison("Feature Overhead - 5 features", results, "text-shaper")
+			printComparison("Feature Overhead - 5 overrides", results, "text-shaper")
 			expect(results.length).toBe(1)
 		})
 	})
@@ -430,7 +430,7 @@ describe("OpenType Features Benchmark", () => {
 				results.push(
 					measure("text-shaper", () => {
 						const buffer = new UnicodeBuffer()
-						buffer.addStr(text)
+						buffer.addStr(text).setScript("latn")
 						shape(notoSans, buffer, { features: [stylisticSet(ssNum)] })
 					}),
 				)

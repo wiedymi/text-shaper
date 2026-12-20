@@ -6,8 +6,7 @@ import { fileURLToPath, URL } from 'node:url'
 // https://vitepress.dev/reference/site-config
 export default defineConfig({
   title: "TextShaper",
-  description: "Pure TypeScript text shaping engine with OpenType layout, TrueType hinting, and FreeType-style rasterization",
-  ignoreDeadLinks: true,
+  description: "TypeScript-first text shaping engine with OpenType layout, TrueType hinting, and FreeType-style rasterization",
   srcExclude: ['**/reference/**', '**/node_modules/**'],
   vite: {
     resolve: {

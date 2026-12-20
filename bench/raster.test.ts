@@ -72,7 +72,7 @@ describe("Rasterization Benchmark", () => {
 					measure("freetype2", () => {
 						ftNotoSans.setPixelSizes(0, size)
 						for (const glyphId of LATIN_GLYPHS) {
-							ftNotoSans.loadGlyph(glyphId, { render: true })
+							ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true })
 						}
 					}, RASTER_OPTS),
 				)
@@ -100,7 +100,7 @@ describe("Rasterization Benchmark", () => {
 				measure("freetype2", () => {
 					ftNotoSans.setPixelSizes(0, fontSize)
 					for (const glyphId of LATIN_GLYPHS) {
-						ftNotoSans.loadGlyph(glyphId, { render: true })
+						ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true })
 					}
 				}, RASTER_OPTS),
 			)
@@ -125,7 +125,7 @@ describe("Rasterization Benchmark", () => {
 				measure("freetype2", () => {
 					ftNotoSans.setPixelSizes(0, fontSize)
 					for (const glyphId of LATIN_GLYPHS) {
-						ftNotoSans.loadGlyph(glyphId, { render: true, loadTarget: RenderMode.LCD })
+						ftNotoSans.loadGlyph(glyphId, { noHinting: true, loadTarget: RenderMode.LCD })
 						ftNotoSans.renderGlyph(RenderMode.LCD)
 					}
 				}, RASTER_OPTS),
@@ -151,7 +151,7 @@ describe("Rasterization Benchmark", () => {
 				measure("freetype2", () => {
 					ftNotoSans.setPixelSizes(0, fontSize)
 					for (const glyphId of LATIN_GLYPHS) {
-						ftNotoSans.loadGlyph(glyphId, { render: true, monochrome: true })
+						ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true, monochrome: true })
 					}
 				}, RASTER_OPTS),
 			)
@@ -176,7 +176,7 @@ describe("Rasterization Benchmark", () => {
 				measure("freetype2", () => {
 					ftNotoSans.setPixelSizes(0, fontSize)
 					for (const glyphId of LATIN_GLYPHS) {
-						ftNotoSans.loadGlyph(glyphId, { render: true })
+						ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true })
 					}
 				}, RASTER_OPTS),
 			)
@@ -280,7 +280,7 @@ describe("Rasterization Benchmark", () => {
 				measure("freetype2", () => {
 					ftNotoSans.setPixelSizes(0, fontSize)
 					for (const glyphId of LATIN_GLYPHS) {
-						ftNotoSans.loadGlyph(glyphId, { render: true })
+						ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true })
 					}
 				}, RASTER_OPTS),
 			)
@@ -305,7 +305,7 @@ describe("Rasterization Benchmark", () => {
 				measure("freetype2", () => {
 					ftNotoSansArabic.setPixelSizes(0, fontSize)
 					for (const glyphId of ARABIC_GLYPHS) {
-						ftNotoSansArabic.loadGlyph(glyphId, { render: true })
+						ftNotoSansArabic.loadGlyph(glyphId, { noHinting: true, render: true })
 					}
 				}, RASTER_OPTS),
 			)
@@ -332,7 +332,7 @@ describe("Rasterization Benchmark", () => {
 				measure("freetype2", () => {
 					ftNotoSans.setPixelSizes(0, fontSize)
 					for (const glyphId of LATIN_GLYPHS) {
-						ftNotoSans.loadGlyph(glyphId, { render: true })
+						ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true })
 					}
 				}, RASTER_OPTS),
 			)
@@ -357,7 +357,7 @@ describe("Rasterization Benchmark", () => {
 				measure("freetype2", () => {
 					ftVariableFont.setPixelSizes(0, fontSize)
 					for (const glyphId of LATIN_GLYPHS) {
-						ftVariableFont.loadGlyph(glyphId, { render: true })
+						ftVariableFont.loadGlyph(glyphId, { noHinting: true, render: true })
 					}
 				}, RASTER_OPTS),
 			)
@@ -465,7 +465,7 @@ describe("Rasterization Benchmark", () => {
 					() => {
 						ftNotoSans.setPixelSizes(0, fontSize)
 						for (const glyphId of MIXED_GLYPHS) {
-							ftNotoSans.loadGlyph(glyphId, { render: true })
+							ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true })
 						}
 					},
 					{ warmup: 10, iterations: 3, batchSize: 50 },
@@ -498,7 +498,7 @@ describe("Rasterization Benchmark", () => {
 					() => {
 						ftNotoSans.setPixelSizes(0, fontSize)
 						for (const glyphId of MIXED_GLYPHS) {
-							ftNotoSans.loadGlyph(glyphId, { render: true })
+							ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true })
 						}
 					},
 					{ warmup: 10, iterations: 3, batchSize: 50 },
@@ -532,7 +532,7 @@ describe("Rasterization Benchmark", () => {
 					() => {
 						for (const size of sizes) {
 							ftNotoSans.setPixelSizes(0, size)
-							ftNotoSans.loadGlyph(glyphId, { render: true })
+							ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true })
 						}
 					},
 					{ warmup: 10, iterations: 3, batchSize: 50 },
@@ -570,7 +570,7 @@ describe("Rasterization Benchmark", () => {
 					() => {
 						ftNotoSans.setPixelSizes(0, fontSize)
 						for (const glyphId of LATIN_GLYPHS) {
-							ftNotoSans.loadGlyph(glyphId, { render: true })
+							ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true })
 						}
 					},
 					{ warmup: 0, iterations: 3, batchSize: 50 },
@@ -607,7 +607,7 @@ describe("Rasterization Benchmark", () => {
 					() => {
 						ftNotoSansArabic.setPixelSizes(0, fontSize)
 						for (const glyphId of complexArabic) {
-							ftNotoSansArabic.loadGlyph(glyphId, { render: true })
+							ftNotoSansArabic.loadGlyph(glyphId, { noHinting: true, render: true })
 						}
 					},
 					{ warmup: 10, iterations: 3, batchSize: 50 },
@@ -636,7 +636,7 @@ describe("Rasterization Benchmark", () => {
 				measure("freetype2", () => {
 					ftNotoSans.setPixelSizes(0, fontSize)
 					for (const glyphId of MANY_LATIN_GLYPHS) {
-						ftNotoSans.loadGlyph(glyphId, { render: true })
+						ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true })
 					}
 				}, RASTER_OPTS),
 			)
@@ -667,7 +667,7 @@ describe("Rasterization Benchmark", () => {
 					() => {
 						ftNotoSans.setPixelSizes(0, fontSize)
 						for (const glyphId of LATIN_GLYPHS) {
-							ftNotoSans.loadGlyph(glyphId, { render: true })
+							ftNotoSans.loadGlyph(glyphId, { noHinting: true, render: true })
 						}
 					},
 					{ warmup: 5, iterations: 3, batchSize: 20 },

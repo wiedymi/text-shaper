@@ -8,7 +8,7 @@ The `Font` class represents a loaded font file with lazy-loaded tables.
 
 #### `Font.load(buffer: ArrayBuffer, options?: FontLoadOptions): Font`
 
-Load a font from an ArrayBuffer.
+Load an uncompressed TTF, OTF, or TTC from an ArrayBuffer.
 
 ```typescript
 const buffer = await fetch("font.ttf").then(r => r.arrayBuffer());
@@ -17,9 +17,20 @@ const font = Font.load(buffer);
 
 For TrueType Collections (`.ttc`), pass `collectionIndex` to select a subfont.
 
+#### `Font.loadAsync(buffer: ArrayBuffer, options?: FontLoadOptions): Promise<Font>`
+
+Use this method for WOFF2 or uncompressed fonts. `fromURL` and `fromFile` also decode WOFF2. WOFF1 is unsupported.
+
+```typescript
+import { Font } from "text-shaper";
+
+const data = await fetch("/font.woff2").then(response => response.arrayBuffer());
+const font = await Font.loadAsync(data);
+```
+
 #### `Font.fromURL(url: string, options?: FontLoadOptions): Promise<Font>`
 
-Load a font from a URL (works in browser and Bun).
+Load a font from a URL (works in browsers, Bun, and Node.js with fetch).
 
 ```typescript
 const font = await Font.fromURL("https://example.com/font.ttf");
@@ -68,7 +79,7 @@ interface CollectionFaceName {
   postScriptName?: string;
 }
 
-class FontCollection {
+declare class FontCollection {
   count: number;
   get(index: number, options?: FontLoadOptions): Font;
   names(): CollectionFaceName[];

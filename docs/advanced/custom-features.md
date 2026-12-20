@@ -47,6 +47,7 @@ TextShaper provides semantic helpers for common features.
 
 ```typescript
 import {
+	shape,
   standardLigatures,
   discretionaryLigatures,
   historicalLigatures
@@ -64,7 +65,7 @@ shape(font, buffer, {
 ### Small Caps
 
 ```typescript
-import { smallCaps, capsToSmallCaps, allSmallCaps } from "text-shaper";
+import { shape, smallCaps, capsToSmallCaps, allSmallCaps } from "text-shaper";
 
 // Just lowercase to small caps
 shape(font, buffer, {
@@ -86,6 +87,7 @@ shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
   oldstyleFigures,
   liningFigures,
   tabularFigures,
@@ -107,6 +109,7 @@ shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
   fractions,
   ordinals,
   slashedZero,
@@ -133,7 +136,7 @@ shape(font, buffer, {
 ### Stylistic Sets
 
 ```typescript
-import { stylisticSet, stylisticSets } from "text-shaper";
+import { shape, stylisticSet, stylisticSets } from "text-shaper";
 
 // Single set
 shape(font, buffer, {
@@ -149,7 +152,7 @@ shape(font, buffer, {
 ### Character Variants
 
 ```typescript
-import { characterVariant, characterVariants } from "text-shaper";
+import { shape, characterVariant, characterVariants } from "text-shaper";
 
 // Single variant
 shape(font, buffer, {
@@ -166,6 +169,7 @@ shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
   contextualAlternates,
   stylisticAlternates,
   swash
@@ -190,7 +194,7 @@ shape(font, buffer, {
 ### Kerning
 
 ```typescript
-import { kerning } from "text-shaper";
+import { shape, kerning } from "text-shaper";
 
 // Disable kerning (enabled by default)
 shape(font, buffer, {
@@ -201,7 +205,7 @@ shape(font, buffer, {
 ### Case-Sensitive Forms
 
 ```typescript
-import { caseSensitiveForms, capitalSpacing } from "text-shaper";
+import { shape, caseSensitiveForms, capitalSpacing } from "text-shaper";
 
 // Adjust punctuation for uppercase
 shape(font, buffer, {
@@ -214,10 +218,13 @@ shape(font, buffer, {
 });
 ```
 
-### Vertical Layout (CJK)
+### Vertical glyph forms (CJK)
+
+These features select vertical glyph variants. The caller must arrange the glyphs into columns.
 
 ```typescript
 import {
+	shape,
   verticalForms,
   verticalAlternatesRotation,
   verticalKanaAlternates,
@@ -226,13 +233,11 @@ import {
 
 // All vertical features
 shape(font, buffer, {
-  direction: "ttb",  // top-to-bottom
   features: verticalLayoutFeatures()
 });
 
 // Individual control
 shape(font, buffer, {
-  direction: "ttb",
   features: [
     verticalForms(),
     verticalAlternatesRotation(),
@@ -245,6 +250,7 @@ shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
   halfWidthForms,
   fullWidthForms,
   proportionalWidthForms,
@@ -267,6 +273,7 @@ shape(font, buffer, {
 
 ```typescript
 import {
+	shape,
   jis78Forms,
   jis83Forms,
   jis90Forms,
@@ -289,7 +296,7 @@ shape(font, buffer, {
 ### Ruby Notation
 
 ```typescript
-import { ruby } from "text-shaper";
+import { shape, ruby } from "text-shaper";
 
 // Smaller glyphs for ruby annotations
 shape(font, buffer, {
@@ -302,7 +309,7 @@ shape(font, buffer, {
 Use `combineFeatures()` to merge multiple feature sets:
 
 ```typescript
-import { combineFeatures, allSmallCaps, oldstyleFigures, feature } from "text-shaper";
+import { shape, combineFeatures, allSmallCaps, oldstyleFigures, feature } from "text-shaper";
 
 shape(font, buffer, {
   features: combineFeatures(
@@ -318,7 +325,7 @@ shape(font, buffer, {
 Use `features()` to create multiple features from tag strings:
 
 ```typescript
-import { features } from "text-shaper";
+import { shape, features } from "text-shaper";
 
 shape(font, buffer, {
   features: features(["dlig", "swsh", "calt"], true)
@@ -388,11 +395,13 @@ shape(font, buffer, {
 Not all fonts support all features. To check which features a font supports:
 
 ```typescript
+import { tagToString } from "text-shaper";
+
 const gsub = font.gsub;
-const gpos = font.gpos;
+if (!gsub) throw new Error("Font has no GSUB table");
 
 // Get script and language
-const script = gsub?.scriptList.scripts.find(s =>
+const script = gsub.scriptList.scripts.find(s =>
   tagToString(s.scriptTag) === "latn"
 );
 const langSys = script?.script.defaultLangSys;

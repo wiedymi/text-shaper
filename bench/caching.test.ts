@@ -15,6 +15,9 @@ const FONTS_DIR = "reference/rustybuzz/benches/fonts"
 
 describe("Caching Benchmark", () => {
 	let hb: any
+	let latinBytes: ArrayBuffer
+	let arabicBytes: ArrayBuffer
+	let fresh: Font
 	let notoSans: Font
 	let notoSansArabic: Font
 	let hbNotoSans: any
@@ -23,6 +26,7 @@ describe("Caching Benchmark", () => {
 		hb = await import("harfbuzzjs").then((m) => m.default)
 
 		const buffer = await loadFontBuffer(`${FONTS_DIR}/NotoSans-Regular.ttf`)
+		latinBytes = buffer
 		notoSans = Font.load(buffer)
 
 		const blob = hb.createBlob(buffer)
@@ -30,6 +34,7 @@ describe("Caching Benchmark", () => {
 		hbNotoSans = { font: hb.createFont(face), face, blob }
 
 		const arabicBuffer = await loadFontBuffer(`${FONTS_DIR}/NotoSansArabic-Regular.ttf`)
+		arabicBytes = arabicBuffer
 		notoSansArabic = Font.load(arabicBuffer)
 	})
 
@@ -45,9 +50,9 @@ describe("Caching Benchmark", () => {
 					() => {
 						const buffer = new UnicodeBuffer()
 						buffer.addStr(text)
-						shape(notoSans, buffer)
+						shape(fresh, buffer)
 					},
-					{ warmup: 0, iterations: 10 },
+					{ warmup: 0, iterations: 10, batchSize: 1, beforeBatch: () => { fresh = Font.load(latinBytes) } },
 				),
 			)
 
@@ -79,9 +84,9 @@ describe("Caching Benchmark", () => {
 					() => {
 						const buffer = new UnicodeBuffer()
 						buffer.addStr(text)
-						shape(notoSansArabic, buffer)
+						shape(fresh, buffer, {script: "arab", direction: "rtl"})
 					},
-					{ warmup: 0, iterations: 10 },
+					{ warmup: 0, iterations: 10, batchSize: 1, beforeBatch: () => { fresh = Font.load(arabicBytes) } },
 				),
 			)
 
@@ -92,7 +97,7 @@ describe("Caching Benchmark", () => {
 					() => {
 						const buffer = new UnicodeBuffer()
 						buffer.addStr(text)
-						shape(notoSansArabic, buffer)
+						shape(notoSansArabic, buffer, {script: "arab", direction: "rtl"})
 					},
 					{ warmup: 10, iterations: 100 },
 				),
@@ -115,9 +120,9 @@ describe("Caching Benchmark", () => {
 					() => {
 						const buffer = new UnicodeBuffer()
 						buffer.addStr(text)
-						shape(notoSans, buffer)
+						shape(fresh, buffer)
 					},
-					{ warmup: 0, iterations: 1 },
+					{ warmup: 0, iterations: 10, batchSize: 1, beforeBatch: () => { fresh = Font.load(latinBytes) } },
 				),
 			)
 
@@ -166,9 +171,9 @@ describe("Caching Benchmark", () => {
 					() => {
 						const buffer = new UnicodeBuffer()
 						buffer.addStr(text)
-						shape(notoSans, buffer)
+						shape(fresh, buffer)
 					},
-					{ warmup: 0, iterations: 1 },
+					{ warmup: 0, iterations: 10, batchSize: 1, beforeBatch: () => { fresh = Font.load(latinBytes) } },
 				),
 			)
 
@@ -241,7 +246,7 @@ describe("Caching Benchmark", () => {
 				),
 			)
 
-			printComparison("Unique Texts (no cache benefit)", results, "text-shaper")
+			printComparison("Unique texts, same font and plan", results, "text-shaper")
 			expect(results.length).toBe(2)
 		})
 
@@ -290,7 +295,7 @@ describe("Caching Benchmark", () => {
 				),
 			)
 
-			printComparison("Cycling 10 texts (some cache hits)", results, "text-shaper")
+			printComparison("Cycling 10 texts, same font and plan", results, "text-shaper")
 			expect(results.length).toBe(2)
 		})
 	})
@@ -304,9 +309,9 @@ describe("Caching Benchmark", () => {
 				measure(
 					"first access",
 					() => {
-						getGlyphPath(notoSans, glyphId)
+						getGlyphPath(fresh, glyphId)
 					},
-					{ warmup: 0, iterations: 1 },
+					{ warmup: 0, iterations: 10, batchSize: 1, beforeBatch: () => { fresh = Font.load(latinBytes) } },
 				),
 			)
 
@@ -328,15 +333,16 @@ describe("Caching Benchmark", () => {
 			const glyphs = Array.from({ length: 26 }, (_, i) => 36 + i) // A-Z
 			const results: BenchResult[] = []
 			let index = 0
+			const alphabetFont = Font.load(latinBytes)
 
 			results.push(
 				measure(
 					"first pass",
 					() => {
 						const gid = glyphs[index++ % glyphs.length]
-						getGlyphPath(notoSans, gid)
+						getGlyphPath(alphabetFont, gid)
 					},
-					{ warmup: 0, iterations: 26 },
+					{ warmup: 0, iterations: 26, batchSize: 1 },
 				),
 			)
 
@@ -346,7 +352,7 @@ describe("Caching Benchmark", () => {
 					"subsequent passes",
 					() => {
 						const gid = glyphs[index++ % glyphs.length]
-						getGlyphPath(notoSans, gid)
+						getGlyphPath(alphabetFont, gid)
 					},
 					{ warmup: 26, iterations: 260 },
 				),
@@ -367,9 +373,9 @@ describe("Caching Benchmark", () => {
 				measure(
 					"first rasterize",
 					() => {
-						rasterizeGlyph(notoSans, glyphId, fontSize)
+						rasterizeGlyph(fresh, glyphId, fontSize)
 					},
-					{ warmup: 0, iterations: 1 },
+					{ warmup: 0, iterations: 10, batchSize: 1, beforeBatch: () => { fresh = Font.load(latinBytes) } },
 				),
 			)
 

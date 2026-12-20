@@ -1,6 +1,6 @@
 # Getting Started
 
-TextShaper is a TypeScript-first text shaping engine. It handles OpenType layout, complex text shaping, TrueType hinting, FreeType-style rasterization, and an opt-in libass-style tiled rasterizer backed by a small embedded WebAssembly kernel. It supports all major scripts including Arabic, Indic, and CJK.
+TextShaper is a TypeScript-first text shaping engine. It handles OpenType layout, complex text shaping, TrueType hinting, FreeType-style rasterization, and an opt-in libass-style tiled rasterizer backed by a small embedded WebAssembly kernel.
 
 ## Installation
 
@@ -16,7 +16,7 @@ npm install text-shaper
 
 ## Quick Start
 
-Here's a minimal example to shape text:
+Run this example with Bun and a local font.
 
 ```typescript
 import { Font, shape, UnicodeBuffer } from "text-shaper";
@@ -48,15 +48,25 @@ for (let i = 0; i < result.length; i++) {
 
 ## Loading Fonts
 
-TextShaper provides three ways to load fonts:
+Use `Font.load` for an uncompressed TTF, OTF, or TTC. For WOFF2, use `Font.loadAsync`, `Font.fromFile`, or `Font.fromURL`. WOFF1 is unsupported.
 
-### From File (Bun/Node.js)
+### From File (Bun)
 
 ```typescript
 const font = await Font.fromFile("/path/to/font.ttf");
 ```
 
-### From URL (Browser/Bun)
+### From File (Node.js)
+
+```typescript
+import { readFile } from "node:fs/promises";
+import { Font } from "text-shaper";
+
+const bytes = await readFile("./font.woff2");
+const font = await Font.loadAsync(Uint8Array.from(bytes).buffer);
+```
+
+### From URL (Browser/Bun/Node.js)
 
 ```typescript
 const font = await Font.fromURL("https://example.com/font.ttf");

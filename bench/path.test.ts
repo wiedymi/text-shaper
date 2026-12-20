@@ -31,7 +31,7 @@ describe("Path Rendering Benchmark", () => {
 
 			// text-shaper
 			results.push(
-				measure("text-shaper", () => {
+				measure("text-shaper cached path", () => {
 					for (const glyphId of LATIN_GLYPHS) {
 						getGlyphPath(notoSans, glyphId)
 					}
@@ -40,7 +40,7 @@ describe("Path Rendering Benchmark", () => {
 
 			// opentype.js
 			results.push(
-				measure("opentype.js", () => {
+				measure("opentype.js scaled path", () => {
 					for (const glyphId of LATIN_GLYPHS) {
 						notoSansOT.glyphs.get(glyphId)?.getPath(0, 0, 72)
 					}
@@ -49,14 +49,14 @@ describe("Path Rendering Benchmark", () => {
 
 			// harfbuzzjs
 			results.push(
-				measure("harfbuzzjs", () => {
+				measure("harfbuzzjs SVG", () => {
 					for (const glyphId of LATIN_GLYPHS) {
 						hbFont.glyphToPath(glyphId)
 					}
 				}),
 			)
 
-			printComparison("Glyph Path Extraction (10 glyphs)", results, "text-shaper")
+			printComparison("Cached outline lookup, scaled path or SVG serialization (10 glyphs)", results, "text-shaper")
 			expect(results.length).toBe(3)
 		})
 	})
@@ -179,7 +179,7 @@ describe("Path Rendering Benchmark", () => {
 				}),
 			)
 
-			printComparison("Text to SVG - Paragraph (87 chars)", results, "text-shaper")
+			printComparison(`Text to SVG paths - Paragraph (${[...text].length} code points)`, results, "text-shaper")
 			expect(results.length).toBe(3)
 		})
 	})

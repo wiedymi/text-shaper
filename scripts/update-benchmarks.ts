@@ -1,617 +1,270 @@
-#!/usr/bin/env bun
-/**
- * Automatically runs benchmarks and exports results to JSON.
- * Usage: bun scripts/update-benchmarks.ts [--runs=3] [--commit]
- */
+import { execFileSync } from "node:child_process";
+import { cpus, platform, release, totalmem } from "node:os";
+import freetype from "freetype2";
+import opentype from "opentype.js";
+import { compareGlyphs, sample, sampling } from "../bench/report.ts";
+import {
+	ADDITIONAL_SCRIPTS,
+	CLUSTER_TEXTS,
+	FONTS_DIR,
+	SCRIPTS,
+	TEXTS_DIR,
+} from "../bench/workloads.ts";
+import type { Font as FontInstance } from "../src/index.ts";
+import pkg from "../package.json";
 
-import { $ } from "bun"
+const bundle = "../dist/index.js";
+const {
+	Font,
+	UnicodeBuffer,
+	feature,
+	getGlyphPath,
+	glyphBufferToShapedGlyphs,
+	pathToSVG,
+	PixelMode,
+	rasterizeGlyph,
+	shape,
+	shapedTextToSVG,
+	splitGraphemes,
+}: typeof import("../src/index.ts") = await import(bundle);
 
-interface BenchmarkResult {
-	title: string
-	results: Map<string, number> // library -> ops/sec
+const hb = await import("harfbuzzjs").then((m) => m.default);
+const git = (...args: string[]) =>
+	execFileSync("git", args, { encoding: "utf8" }).trim();
+const version = async (name: string) =>
+	(await Bun.file(`node_modules/${name}/package.json`).json())
+		.version as string;
+const meta = {
+	date: new Date().toISOString(),
+	version: pkg.version,
+	commit: git("rev-parse", "--short", "HEAD"),
+	modified: !!git("status", "--porcelain", "--", "src"),
+	build: new Bun.CryptoHasher("sha256")
+		.update(await Bun.file("dist/index.js").arrayBuffer())
+		.digest("hex"),
+	platform: `${platform()} ${release()} ${process.arch}`,
+	cpu: cpus()[0].model,
+	memory: `${Math.round(totalmem() / 2 ** 30)} GiB`,
+	runtime: `Bun ${Bun.version}`,
+	harfbuzzjs: await version("harfbuzzjs"),
+	opentype: await version("opentype.js"),
+	freetype2: await version("freetype2"),
+	sampling,
+};
+
+const shaping = [];
+for (const config of [...SCRIPTS, ...ADDITIONAL_SCRIPTS]) {
+	const { script, direction, textDir, name } = config;
+	const file = config.texts.find((path) => path.startsWith("paragraph_long"))!;
+	const text = (
+		await Bun.file(`${config.textsDir ?? TEXTS_DIR}/${textDir}/${file}`).text()
+	).trim();
+	if (!text) throw new Error(`Empty paragraph for ${name}`);
+	const bytes = await Bun.file(
+		`${config.fontDir ?? FONTS_DIR}/${config.font}`,
+	).arrayBuffer();
+	const font = Font.load(bytes);
+	const blob = hb.createBlob(bytes);
+	const face = hb.createFace(blob, 0);
+	const hbFont = hb.createFont(face);
+	const local = () =>
+		shape(font, new UnicodeBuffer().addStr(text), { script, direction });
+	const reference = (read = false) => {
+		const buffer = hb.createBuffer();
+		try {
+			buffer.addText(text);
+			buffer.setScript(script);
+			buffer.setDirection(direction);
+			hb.shape(hbFont, buffer);
+			if (read) return buffer.json();
+		} finally {
+			buffer.destroy();
+		}
+	};
+	try {
+		const out = local();
+		const actual = out.infos.map(({ glyphId: g, cluster: cl }, i) => {
+			const {
+				xAdvance: ax,
+				yAdvance: ay,
+				xOffset: dx,
+				yOffset: dy,
+			} = out.positions[i];
+			return { g, cl, ax, ay, dx, dy };
+		});
+		const expected = reference(true)!;
+		const status = compareGlyphs(actual, expected);
+		// A shared .notdef is identical output, but an incomplete rendering.
+		const codepoints = Array.from(text);
+		const missing = actual
+			.filter((glyph) => glyph.g === 0)
+			.map((glyph) => codepoints[glyph.cl].codePointAt(0)!);
+		const batch = 5;
+		const [ours, theirs] = sample(
+			batch,
+			status === "match" ? [local, reference] : [local],
+		);
+		shaping.push({
+			id: textDir,
+			name,
+			file,
+			font: config.font,
+			script,
+			direction,
+			length: codepoints.length,
+			missing,
+			glyphs: actual.length,
+			referenceGlyphs: expected.length,
+			status,
+			batch,
+			ours,
+			theirs,
+		});
+		console.log(name, actual.length, expected.length, status);
+	} finally {
+		hbFont.destroy();
+		face.destroy();
+		blob.destroy();
+	}
 }
 
-// Parse command line args
-const args = process.argv.slice(2)
-const runs = parseInt(args.find((a) => a.startsWith("--runs="))?.split("=")[1] || "3")
-const shouldCommit = args.includes("--commit")
-
-console.log(`Running benchmarks ${runs} time(s)...`)
-
-// Benchmark files and their important tests
-const BENCHMARK_FILES = [
-	"bench/path.test.ts",
-	"bench/shaping.test.ts",
-	"bench/caching.test.ts",
-	"bench/raster.test.ts",
-	"bench/cjk.test.ts",
-	"bench/features.test.ts",
-	"bench/clusters.test.ts",
-]
-
-// Parse ops/sec from formatted string like "1.93M", "138.05k", "33500"
-function parseOps(str: string): number {
-	str = str.trim()
-	if (str.endsWith("M")) return parseFloat(str) * 1_000_000
-	if (str.endsWith("k")) return parseFloat(str) * 1_000
-	return parseFloat(str)
+const fontPath = `${FONTS_DIR}/NotoSans-Regular.ttf`;
+const bytes = await Bun.file(fontPath).arrayBuffer();
+const font = Font.load(bytes);
+const ot = opentype.parse(bytes);
+const ft = freetype.NewFace(fontPath);
+const costs: {
+	name: string;
+	batch: number;
+	time: ReturnType<typeof sample>[number];
+}[] = [];
+function record(
+	name: string,
+	batch: number,
+	operation: () => void,
+	prepare?: () => void,
+) {
+	const [time] = sample(batch, [operation], prepare);
+	costs.push({ name, batch, time });
 }
-
-// Parse benchmark output to extract results
-function parseBenchmarkOutput(output: string): BenchmarkResult[] {
-	const results: BenchmarkResult[] = []
-	const lines = output.split("\n")
-
-	let currentTitle = ""
-	let currentResults = new Map<string, number>()
-
-	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i]
-
-		// Look for title line (line before the table border)
-		if (line && !line.startsWith("│") && !line.startsWith("├") && !line.startsWith("┌") && !line.startsWith("└") && line.trim() && !line.includes("PASS") && !line.includes("FAIL") && !line.includes("bun test")) {
-			// Check if next line is a table border
-			const nextLine = lines[i + 1] || ""
-			if (nextLine.startsWith("┌")) {
-				// Save previous result if exists
-				if (currentTitle && currentResults.size > 0) {
-					results.push({ title: currentTitle, results: new Map(currentResults) })
-				}
-				currentTitle = line.trim()
-				currentResults = new Map()
+const label = "Hello World";
+const paragraph =
+	"The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs.";
+const mixed = "The five boxing wizards jump quickly. 1234567890 fi fl ff";
+const labels = [
+	"Home",
+	"Settings",
+	"Profile",
+	"Search",
+	"Help",
+	"Save",
+	"Cancel",
+	"Sign out",
+];
+const latin = (f: FontInstance, text: string) =>
+	shape(f, new UnicodeBuffer().addStr(text), { script: "latn" });
+let fresh: FontInstance;
+record(
+	"First shape on a fresh font",
+	1,
+	() => latin(fresh, label),
+	() => {
+		fresh = Font.load(bytes);
+	},
+);
+record("Repeated shape on the same font", 100, () => latin(font, label));
+record(`Shape ${labels.length} UI labels`, 20, () => {
+	for (const text of labels) latin(font, text);
+});
+for (const enabled of [true, false]) {
+	const features = enabled
+		? []
+		: [feature("kern", false), feature("liga", false)];
+	record(
+		`${[...mixed].length} code points, ${enabled ? "default features" : "kern and liga off"}`,
+		30,
+		() =>
+			shape(font, new UnicodeBuffer().addStr(mixed), {
+				script: "latn",
+				features,
+			}),
+	);
+}
+const ids = [..."ABCDEFGHIJ"].map((c) => font.glyphId(c.charCodeAt(0)));
+if (ids.some((id) => !getGlyphPath(font, id)))
+	throw new Error("Missing outline");
+record("Look up 10 cached outlines", 300, () => {
+	for (const id of ids) getGlyphPath(font, id);
+});
+record("Get SVG paths for 10 cached outlines", 100, () => {
+	for (const id of ids) pathToSVG(getGlyphPath(font, id)!);
+});
+record("opentype.js, create 10 paths at 72 px", 30, () => {
+	for (const id of ids) ot.glyphs.get(id).getPath(0, 0, 72);
+});
+for (const text of [label, paragraph]) {
+	record(`Shape and build SVG, ${[...text].length} code points`, 10, () =>
+		shapedTextToSVG(font, glyphBufferToShapedGlyphs(latin(font, text)), {
+			fontSize: 48,
+		}),
+	);
+}
+const raster = [];
+const letters = ids.slice(0, 5);
+for (const size of [12, 24, 48, 96]) {
+	ft.setPixelSizes(0, size);
+	for (const [mode, pixelMode] of [
+		["Gray", PixelMode.Gray],
+		["Mono", PixelMode.Mono],
+		["LCD", PixelMode.LCD],
+	] as const) {
+		if (size !== 24 && mode !== "Gray") continue;
+		const options = { pixelMode, hinting: false } as const;
+		const operation = () => {
+			for (const id of letters) {
+				if (!rasterizeGlyph(font, id, size, options)?.bitmap.rows)
+					throw new Error("Empty bitmap");
 			}
-		}
-
-		// Parse table rows
-		if (line.startsWith("│") && !line.includes("Library") && !line.includes("ops/sec")) {
-			const parts = line.split("│").map((p) => p.trim()).filter(Boolean)
-			if (parts.length >= 2) {
-				const name = parts[0]
-				const opsStr = parts[1]
-				if (name && opsStr) {
-					const ops = parseOps(opsStr)
-					if (!isNaN(ops) && ops > 0) {
-						currentResults.set(name, ops)
-					}
-				}
+		};
+		const [time] = sample(5, [operation]);
+		raster.push({ size, mode, library: "text-shaper", time });
+	}
+	const [time] = sample(5, [
+		() => {
+			for (const id of letters) {
+				if (!ft.loadGlyph(id, { render: true, noHinting: true }).bitmap?.height)
+					throw new Error("Empty native bitmap");
 			}
-		}
-	}
-
-	// Save last result
-	if (currentTitle && currentResults.size > 0) {
-		results.push({ title: currentTitle, results: currentResults })
-	}
-
-	return results
-}
-
-// Run benchmarks and collect results
-async function runBenchmarks(numRuns: number): Promise<Map<string, Map<string, number[]>>> {
-	// Map: title -> library -> array of ops/sec values
-	const allResults = new Map<string, Map<string, number[]>>()
-
-	for (let run = 1; run <= numRuns; run++) {
-		console.log(`\nRun ${run}/${numRuns}...`)
-
-		for (const file of BENCHMARK_FILES) {
-			console.log(`  Running ${file}...`)
-			try {
-				// Use .nothrow() since bun test may return non-zero even on success
-				const result = await $`bun test ./${file} 2>&1`.nothrow().text()
-				const parsed = parseBenchmarkOutput(result)
-
-				for (const bench of parsed) {
-					if (!allResults.has(bench.title)) {
-						allResults.set(bench.title, new Map())
-					}
-					const titleMap = allResults.get(bench.title)!
-
-					for (const [lib, ops] of bench.results) {
-						if (!titleMap.has(lib)) {
-							titleMap.set(lib, [])
-						}
-						titleMap.get(lib)!.push(ops)
-					}
-				}
-			} catch (e) {
-				console.error(`  Error running ${file}:`, e)
-			}
-		}
-	}
-
-	return allResults
-}
-
-// Calculate averages from multiple runs
-function calculateAverages(allResults: Map<string, Map<string, number[]>>): Map<string, Map<string, number>> {
-	const averages = new Map<string, Map<string, number>>()
-
-	for (const [title, libResults] of allResults) {
-		const titleAvg = new Map<string, number>()
-		for (const [lib, values] of libResults) {
-			if (values.length > 0) {
-				const avg = values.reduce((a, b) => a + b, 0) / values.length
-				titleAvg.set(lib, avg)
-			}
-		}
-		averages.set(title, titleAvg)
-	}
-
-	return averages
-}
-
-// Get result by title pattern - returns LAST match (longest text variant)
-function getResult(averages: Map<string, Map<string, number>>, pattern: string | RegExp): Map<string, number> | undefined {
-	let lastMatch: Map<string, number> | undefined
-	for (const [title, results] of averages) {
-		if (typeof pattern === "string" ? title.includes(pattern) : pattern.test(title)) {
-			lastMatch = results
-		}
-	}
-	return lastMatch
-}
-
-// Get result by exact title match or first match
-function getResultFirst(averages: Map<string, Map<string, number>>, pattern: string | RegExp): Map<string, number> | undefined {
-	for (const [title, results] of averages) {
-		if (typeof pattern === "string" ? title.includes(pattern) : pattern.test(title)) {
-			return results
-		}
-	}
-	return undefined
-}
-
-// Build the JSON data structure
-function buildJsonData(averages: Map<string, Map<string, number>>): object {
-	const r = (n: number) => Math.round(n)
-
-	// Path benchmarks
-	const pathExtract = getResult(averages, "Glyph Path Extraction")
-	const svgGen = getResult(averages, "SVG Path Generation")
-	const textSvgHello = getResult(averages, "Text to SVG - 'Hello World'")
-	const textSvgPara = getResult(averages, "Text to SVG - Paragraph")
-
-	// Basic shaping - from features.test.ts
-	const ltrNoFeatures = getResultFirst(averages, /No Features - mixed text/i)
-	const ligaKern = getResultFirst(averages, /All Common Features - mixed text/i)
-	const manyFeatures = getResultFirst(averages, /Standard Ligatures - mixed text/i)
-
-	// Cyrillic
-	const russian = getResult(averages, /Russian paragraph_long/i)
-	const ukrainian = getResult(averages, /Ukrainian paragraph_long/i)
-	const belarusian = getResult(averages, /Belarusian paragraph_long/i)
-
-	// CJK
-	const chinese = getResult(averages, /Chinese.*paragraph_long/i)
-	const japanese = getResult(averages, /Japanese paragraph_long/i)
-	const korean = getResult(averages, /Korean paragraph_long/i)
-
-	// Latin
-	const english = getResult(averages, /English paragraph_long/i)
-
-	// RTL
-	const arabic = getResult(averages, /Arabic paragraph_long/i)
-	const hebrew = getResult(averages, /Hebrew paragraph_long/i)
-
-	// Complex scripts
-	const hindi = getResult(averages, /Hindi paragraph_long/i)
-	const myanmar = getResult(averages, /Myanmar paragraph_long/i)
-	const khmer = getResult(averages, /Khmer paragraph_long/i)
-	const thai = getResult(averages, /Thai paragraph_long/i)
-
-	// Greek
-	const greek = getResult(averages, /Greek paragraph_long/i)
-
-	// Caching
-	const cachingHello = getResult(averages, /Repeated Shaping - "Hello"/i)
-	const cachingPara = getResult(averages, /Repeated Shaping - paragraph/i)
-	const glyphPathSame = getResultFirst(averages, /Glyph Path - same glyph/i)
-	const uiSim = getResult(averages, "UI Simulation - 8 labels")
-	const docSim = getResultFirst(averages, /Document Simulation/i)
-
-	// Rasterization
-	const raster12 = getResultFirst(averages, /Rasterization - 12px Grayscale/i)
-	const raster24 = getResultFirst(averages, /Rasterization - 24px Grayscale/i)
-	const raster48 = getResultFirst(averages, /Rasterization - 48px Grayscale/i)
-	const raster96 = getResultFirst(averages, /Rasterization - 96px Grayscale/i)
-	const raster200 = getResultFirst(averages, /Very large - 5 glyphs at 200px/i)
-	const lcd24 = getResultFirst(averages, /Rasterization - LCD \(24px/i)
-	const hinted12 = getResultFirst(averages, /Rasterization - Hinted \(12px/i)
-	const throughput62 = getResultFirst(averages, /Throughput - 62 glyphs at 16px/i)
-	const varyingSizes = getResultFirst(averages, /Varying sizes - 15 sizes/i)
-
-	// Features
-	const noFeatures = getResultFirst(averages, /No Features - mixed text/i)
-	const liga = getResultFirst(averages, /Standard Ligatures - liga text/i)
-	const kern = getResultFirst(averages, /Kerning - pairs text/i)
-	const smcp = getResultFirst(averages, /Small Caps - text/i)
-	const onum = getResultFirst(averages, /Oldstyle Figures - numbers/i)
-	const tnum = getResultFirst(averages, /Tabular Figures - numbers/i)
-	const frac = getResultFirst(averages, /Fractions - text/i)
-	const allCommon = getResultFirst(averages, /All Common Features - mixed text/i)
-
-	// Grapheme clusters
-	const graphAscii = getResultFirst(averages, /Count Graphemes - ascii/i)
-	const graphEmojiSimple = getResultFirst(averages, /Count Graphemes - emoji_simple/i)
-	const graphEmojiZwj = getResultFirst(averages, /Count Graphemes - emoji_zwj/i)
-	const graphDevanagari = getResultFirst(averages, /Count Graphemes - devanagari/i)
-	const graphMixed = getResultFirst(averages, /Count Graphemes - mixed/i)
-	const graphSplit = getResultFirst(averages, /Split Graphemes - emoji_zwj/i)
-
-	return {
-		meta: {
-			generatedAt: new Date().toISOString(),
-			runs,
-			environment: {
-				platform: "MacBook Pro M1 Pro",
-				memory: "16 GB",
-				runtime: "Bun 1.3.4",
-			},
 		},
-		path: {
-			extraction: {
-				textShaper: r(pathExtract?.get("text-shaper") || 0),
-				opentypeJs: r(pathExtract?.get("opentype.js") || 0),
-				harfbuzzjs: r(pathExtract?.get("harfbuzzjs") || 0),
-			},
-			svgGeneration: {
-				textShaper: r(svgGen?.get("text-shaper") || 0),
-				opentypeJs: r(svgGen?.get("opentype.js") || 0),
-				harfbuzzjs: r(svgGen?.get("harfbuzzjs") || 0),
-			},
-			textToSvgHello: {
-				textShaper: r(textSvgHello?.get("text-shaper") || 0),
-				opentypeJs: r(textSvgHello?.get("opentype.js") || 0),
-				harfbuzzjs: r(textSvgHello?.get("harfbuzzjs") || 0),
-			},
-			textToSvgParagraph: {
-				textShaper: r(textSvgPara?.get("text-shaper") || 0),
-				opentypeJs: r(textSvgPara?.get("opentype.js") || 0),
-				harfbuzzjs: r(textSvgPara?.get("harfbuzzjs") || 0),
-			},
-		},
-		shaping: {
-			english1056: {
-				textShaper: r(english?.get("text-shaper") || 0),
-				harfbuzzjs: r(english?.get("harfbuzzjs") || 0),
-			},
-			myanmar1916: {
-				textShaper: r(myanmar?.get("text-shaper") || 0),
-				harfbuzzjs: r(myanmar?.get("harfbuzzjs") || 0),
-			},
-			arabic1121: {
-				textShaper: r(arabic?.get("text-shaper") || 0),
-				harfbuzzjs: r(arabic?.get("harfbuzzjs") || 0),
-			},
-		},
-		caching: {
-			hello: {
-				textShaper: r(cachingHello?.get("text-shaper (repeat)") || 0),
-				harfbuzzjs: r(cachingHello?.get("harfbuzzjs") || 0),
-			},
-			paragraph: {
-				textShaper: r(cachingPara?.get("text-shaper (repeat)") || 0),
-				harfbuzzjs: r(cachingPara?.get("harfbuzzjs") || 0),
-			},
-			uiSimulation: {
-				textShaper: r(uiSim?.get("text-shaper") || 0),
-				harfbuzzjs: r(uiSim?.get("harfbuzzjs") || 0),
-			},
-		},
-		rasterization: {
-			"12px": {
-				textShaper: r(raster12?.get("text-shaper") || 0),
-				freetype2: r(raster12?.get("freetype2") || 0),
-			},
-			"24px": {
-				textShaper: r(raster24?.get("text-shaper") || 0),
-				freetype2: r(raster24?.get("freetype2") || 0),
-			},
-			"48px": {
-				textShaper: r(raster48?.get("text-shaper") || 0),
-				freetype2: r(raster48?.get("freetype2") || 0),
-			},
-			"96px": {
-				textShaper: r(raster96?.get("text-shaper") || 0),
-				freetype2: r(raster96?.get("freetype2") || 0),
-			},
-			"200px": {
-				textShaper: r(raster200?.get("text-shaper") || 0),
-				freetype2: r(raster200?.get("freetype2") || 0),
-			},
-		},
-		benchmarks: {
-			path: {
-				extraction: {
-					textShaper: r(pathExtract?.get("text-shaper") || 0),
-					opentypeJs: r(pathExtract?.get("opentype.js") || 0),
-					harfbuzzjs: r(pathExtract?.get("harfbuzzjs") || 0),
-				},
-				svgGeneration: {
-					textShaper: r(svgGen?.get("text-shaper") || 0),
-					opentypeJs: r(svgGen?.get("opentype.js") || 0),
-					harfbuzzjs: r(svgGen?.get("harfbuzzjs") || 0),
-				},
-				textToSvgHello: {
-					textShaper: r(textSvgHello?.get("text-shaper") || 0),
-					opentypeJs: r(textSvgHello?.get("opentype.js") || 0),
-					harfbuzzjs: r(textSvgHello?.get("harfbuzzjs") || 0),
-				},
-				textToSvgParagraph: {
-					textShaper: r(textSvgPara?.get("text-shaper") || 0),
-					opentypeJs: r(textSvgPara?.get("opentype.js") || 0),
-					harfbuzzjs: r(textSvgPara?.get("harfbuzzjs") || 0),
-				},
-			},
-			basic: {
-				ltrNoFeatures: {
-					textShaper: r(ltrNoFeatures?.get("text-shaper") || 0),
-					harfbuzzjs: r(ltrNoFeatures?.get("harfbuzzjs") || 0),
-				},
-				ligaKern: {
-					textShaper: r(ligaKern?.get("text-shaper") || 0),
-					harfbuzzjs: r(ligaKern?.get("harfbuzzjs") || 0),
-				},
-				manyFeatures: {
-					textShaper: r(manyFeatures?.get("text-shaper") || 0),
-					harfbuzzjs: r(manyFeatures?.get("harfbuzzjs") || 0),
-				},
-			},
-			cyrillic: {
-				russian: {
-					textShaper: r(russian?.get("text-shaper") || 0),
-					harfbuzzjs: r(russian?.get("harfbuzzjs") || 0),
-					opentypeJs: r(russian?.get("opentype.js") || 0),
-				},
-				ukrainian: {
-					textShaper: r(ukrainian?.get("text-shaper") || 0),
-					harfbuzzjs: r(ukrainian?.get("harfbuzzjs") || 0),
-					opentypeJs: r(ukrainian?.get("opentype.js") || 0),
-				},
-				belarusian: {
-					textShaper: r(belarusian?.get("text-shaper") || 0),
-					harfbuzzjs: r(belarusian?.get("harfbuzzjs") || 0),
-					opentypeJs: r(belarusian?.get("opentype.js") || 0),
-				},
-			},
-			cjk: {
-				chinese: {
-					textShaper: r(chinese?.get("text-shaper") || 0),
-					harfbuzzjs: r(chinese?.get("harfbuzzjs") || 0),
-					opentypeJs: r(chinese?.get("opentype.js") || 0),
-				},
-				japanese: {
-					textShaper: r(japanese?.get("text-shaper") || 0),
-					harfbuzzjs: r(japanese?.get("harfbuzzjs") || 0),
-					opentypeJs: r(japanese?.get("opentype.js") || 0),
-				},
-				korean: {
-					textShaper: r(korean?.get("text-shaper") || 0),
-					harfbuzzjs: r(korean?.get("harfbuzzjs") || 0),
-					opentypeJs: r(korean?.get("opentype.js") || 0),
-				},
-			},
-			latin: {
-				english: {
-					textShaper: r(english?.get("text-shaper") || 0),
-					harfbuzzjs: r(english?.get("harfbuzzjs") || 0),
-					opentypeJs: r(english?.get("opentype.js") || 0),
-				},
-			},
-			rtl: {
-				arabic: {
-					textShaper: r(arabic?.get("text-shaper") || 0),
-					harfbuzzjs: r(arabic?.get("harfbuzzjs") || 0),
-					opentypeJs: r(arabic?.get("opentype.js") || 0),
-				},
-				hebrew: {
-					textShaper: r(hebrew?.get("text-shaper") || 0),
-					harfbuzzjs: r(hebrew?.get("harfbuzzjs") || 0),
-					opentypeJs: r(hebrew?.get("opentype.js") || 0),
-				},
-			},
-			complex: {
-				hindi: {
-					textShaper: r(hindi?.get("text-shaper") || 0),
-					harfbuzzjs: r(hindi?.get("harfbuzzjs") || 0),
-					opentypeJs: r(hindi?.get("opentype.js") || 0),
-				},
-				myanmar: {
-					textShaper: r(myanmar?.get("text-shaper") || 0),
-					harfbuzzjs: r(myanmar?.get("harfbuzzjs") || 0),
-					opentypeJs: r(myanmar?.get("opentype.js") || 0),
-				},
-				khmer: {
-					textShaper: r(khmer?.get("text-shaper") || 0),
-					harfbuzzjs: r(khmer?.get("harfbuzzjs") || 0),
-					opentypeJs: r(khmer?.get("opentype.js") || 0),
-				},
-				thai: {
-					textShaper: r(thai?.get("text-shaper") || 0),
-					harfbuzzjs: r(thai?.get("harfbuzzjs") || 0),
-					opentypeJs: r(thai?.get("opentype.js") || 0),
-				},
-			},
-			greek: {
-				greek: {
-					textShaper: r(greek?.get("text-shaper") || 0),
-					harfbuzzjs: r(greek?.get("harfbuzzjs") || 0),
-					opentypeJs: r(greek?.get("opentype.js") || 0),
-				},
-			},
-			caching: {
-				hello: {
-					textShaper: r(cachingHello?.get("text-shaper (repeat)") || 0),
-					harfbuzzjs: r(cachingHello?.get("harfbuzzjs") || 0),
-					firstCall: r(cachingHello?.get("text-shaper (first)") || 0),
-				},
-				paragraph: {
-					textShaper: r(cachingPara?.get("text-shaper (repeat)") || 0),
-					harfbuzzjs: r(cachingPara?.get("harfbuzzjs") || 0),
-					firstCall: r(cachingPara?.get("text-shaper (first)") || 0),
-				},
-				glyphPath: {
-					textShaper: r(glyphPathSame?.get("repeated access") || 0),
-					firstCall: r(glyphPathSame?.get("first access") || 0),
-				},
-			},
-			simulation: {
-				ui: {
-					textShaper: r(uiSim?.get("text-shaper") || 0),
-					harfbuzzjs: r(uiSim?.get("harfbuzzjs") || 0),
-				},
-				document: {
-					textShaper: r(docSim?.get("text-shaper") || 0),
-					harfbuzzjs: r(docSim?.get("harfbuzzjs") || 0),
-				},
-			},
-			raster: {
-				"12px": {
-					textShaper: r(raster12?.get("text-shaper") || 0),
-					freetype2: r(raster12?.get("freetype2") || 0),
-				},
-				"24px": {
-					textShaper: r(raster24?.get("text-shaper") || 0),
-					freetype2: r(raster24?.get("freetype2") || 0),
-				},
-				"48px": {
-					textShaper: r(raster48?.get("text-shaper") || 0),
-					freetype2: r(raster48?.get("freetype2") || 0),
-				},
-				"96px": {
-					textShaper: r(raster96?.get("text-shaper") || 0),
-					freetype2: r(raster96?.get("freetype2") || 0),
-				},
-				"200px": {
-					textShaper: r(raster200?.get("text-shaper") || 0),
-					freetype2: r(raster200?.get("freetype2") || 0),
-				},
-			},
-			rasterModes: {
-				lcd24px: {
-					textShaper: r(lcd24?.get("text-shaper") || 0),
-					freetype2: r(lcd24?.get("freetype2") || 0),
-				},
-				hinted12px: {
-					textShaper: r(hinted12?.get("text-shaper") || 0),
-					freetype2: r(hinted12?.get("freetype2") || 0),
-				},
-			},
-			throughput: {
-				"62glyphs16px": {
-					textShaper: r(throughput62?.get("text-shaper") || 0),
-					freetype2: r(throughput62?.get("freetype2") || 0),
-				},
-				varyingSizes: {
-					textShaper: r(varyingSizes?.get("text-shaper") || 0),
-					freetype2: r(varyingSizes?.get("freetype2") || 0),
-				},
-				veryLarge: {
-					textShaper: r(raster200?.get("text-shaper") || 0),
-					freetype2: r(raster200?.get("freetype2") || 0),
-				},
-			},
-			features: {
-				noFeatures: {
-					textShaper: r(noFeatures?.get("text-shaper") || 0),
-					harfbuzzjs: r(noFeatures?.get("harfbuzzjs") || 0),
-				},
-				liga: {
-					textShaper: r(liga?.get("text-shaper") || 0),
-					harfbuzzjs: r(liga?.get("harfbuzzjs") || 0),
-				},
-				kern: {
-					textShaper: r(kern?.get("text-shaper") || 0),
-					harfbuzzjs: r(kern?.get("harfbuzzjs") || 0),
-				},
-				smcp: {
-					textShaper: r(smcp?.get("text-shaper") || 0),
-					harfbuzzjs: r(smcp?.get("harfbuzzjs") || 0),
-				},
-				onum: {
-					textShaper: r(onum?.get("text-shaper") || 0),
-					harfbuzzjs: r(onum?.get("harfbuzzjs") || 0),
-				},
-				tnum: {
-					textShaper: r(tnum?.get("text-shaper") || 0),
-					harfbuzzjs: r(tnum?.get("harfbuzzjs") || 0),
-				},
-				frac: {
-					textShaper: r(frac?.get("text-shaper") || 0),
-					harfbuzzjs: r(frac?.get("harfbuzzjs") || 0),
-				},
-				allCommon: {
-					textShaper: r(allCommon?.get("text-shaper") || 0),
-					harfbuzzjs: r(allCommon?.get("harfbuzzjs") || 0),
-				},
-			},
-			graphemes: {
-				ascii: {
-					textShaper: r(graphAscii?.get("text-shaper") || 0),
-					intlSegmenter: r(graphAscii?.get("Intl.Segmenter") || 0),
-					graphemer: r(graphAscii?.get("graphemer") || 0),
-				},
-				emojiSimple: {
-					textShaper: r(graphEmojiSimple?.get("text-shaper") || 0),
-					intlSegmenter: r(graphEmojiSimple?.get("Intl.Segmenter") || 0),
-					graphemer: r(graphEmojiSimple?.get("graphemer") || 0),
-				},
-				emojiZwj: {
-					textShaper: r(graphEmojiZwj?.get("text-shaper") || 0),
-					intlSegmenter: r(graphEmojiZwj?.get("Intl.Segmenter") || 0),
-					graphemer: r(graphEmojiZwj?.get("graphemer") || 0),
-				},
-				devanagari: {
-					textShaper: r(graphDevanagari?.get("text-shaper") || 0),
-					intlSegmenter: r(graphDevanagari?.get("Intl.Segmenter") || 0),
-					graphemer: r(graphDevanagari?.get("graphemer") || 0),
-				},
-				mixed: {
-					textShaper: r(graphMixed?.get("text-shaper") || 0),
-					intlSegmenter: r(graphMixed?.get("Intl.Segmenter") || 0),
-					graphemer: r(graphMixed?.get("graphemer") || 0),
-				},
-				splitEmojiZwj: {
-					textShaper: r(graphSplit?.get("text-shaper") || 0),
-					intlSegmenter: r(graphSplit?.get("Intl.Segmenter") || 0),
-					graphemer: r(graphSplit?.get("graphemer") || 0),
-				},
-			},
-		},
-	}
+	]);
+	raster.push({ size, mode: "Gray", library: "freetype2", time });
 }
-
-// Main
-async function main() {
-	// Run benchmarks
-	const allResults = await runBenchmarks(runs)
-	const averages = calculateAverages(allResults)
-
-	console.log("\nCalculated averages:")
-	for (const [title, results] of averages) {
-		console.log(`\n${title}:`)
-		for (const [lib, ops] of results) {
-			console.log(`  ${lib}: ${Math.round(ops)} ops/s`)
-		}
-	}
-
-	// Build and write JSON
-	const jsonData = buildJsonData(averages)
-	const outputPath = "docs/.vitepress/data/benchmarks.json"
-
-	await Bun.write(outputPath, JSON.stringify(jsonData, null, "\t"))
-	console.log(`\nWritten to ${outputPath}`)
-
-	// Optionally commit
-	if (shouldCommit) {
-		console.log("\nCommitting changes...")
-		await $`git add ${outputPath}`
-		await $`git commit -m "update benchmark data"`
-		console.log("Committed!")
-	}
-
-	console.log("\nDone!")
+const segmenter = new Intl.Segmenter("en", { granularity: "grapheme" });
+const segmentation = [];
+for (const text of [
+	CLUSTER_TEXTS.ascii,
+	CLUSTER_TEXTS.combining,
+	CLUSTER_TEXTS.emoji_zwj,
+	CLUSTER_TEXTS.devanagari,
+	CLUSTER_TEXTS.arabic,
+]) {
+	const local = () => splitGraphemes(text);
+	const reference = () =>
+		Array.from(segmenter.segment(text), (item) => item.segment);
+	const groups = local();
+	const expected = reference();
+	const match = JSON.stringify(groups) === JSON.stringify(expected);
+	const [ours, theirs] = sample(100, match ? [local, reference] : [local]);
+	segmentation.push({
+		text,
+		count: groups.length,
+		referenceCount: expected.length,
+		ours,
+		theirs,
+	});
 }
-
-main().catch(console.error)
+const data = { meta, shaping, costs, raster, segmentation };
+await Bun.write(
+	"docs/.vitepress/data/benchmarks.json",
+	JSON.stringify(data, null, 2) + "\n",
+);
