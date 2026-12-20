@@ -1,4 +1,4 @@
-import type { GlyphInfo } from "../../types.ts";
+import { ClusterLevel, type GlyphInfo } from "../../types.ts";
 
 /**
  * Khmer shaper
@@ -109,15 +109,6 @@ export function setupKhmerMasks(infos: GlyphInfo[]): void {
 			continue;
 		}
 
-		// Find syllable extent
-		const _syllableStart = i;
-		let _base = -1;
-
-		// Find base consonant
-		if (cat === KhmerCategory.Consonant) {
-			_base = i;
-		}
-
 		// Process syllable
 		let j = i + 1;
 		while (j < infos.length) {
@@ -196,61 +187,53 @@ export function setupKhmerMasks(infos: GlyphInfo[]): void {
 	}
 }
 
-/**
- * Reorder Khmer pre-base vowels
- * Pre-base vowels (◌េ ◌ែ ◌ៃ) should visually appear before the base
- */
-export function reorderKhmer(infos: GlyphInfo[]): void {
+function isKhmerBase(cp: number): boolean {
+	const category = getKhmerCategory(cp);
+	return (
+		category === KhmerCategory.Consonant ||
+		category === KhmerCategory.IndependentVowel
+	);
+}
+
+/** Keep COENG pairs together while moving RO and pre-base vowels. */
+export function reorderKhmer(
+	infos: GlyphInfo[],
+	clusterLevel = ClusterLevel.MonotoneGraphemes,
+): void {
 	let i = 0;
-
 	while (i < infos.length) {
-		const info = infos[i];
-		if (!info) {
-			i++;
-			continue;
-		}
-		const cat = getKhmerCategory(info.codepoint);
+		const start = i;
+		const base = infos[i++];
+		if (!base || !isKhmerBase(base.codepoint)) continue;
 
-		if (cat !== KhmerCategory.Consonant) {
-			i++;
-			continue;
-		}
-
-		// Found base consonant, look for pre-base vowels after it
-		const base = i;
-		let j = i + 1;
-
-		// Skip coeng sequences
-		while (j < infos.length) {
-			const jInfo = infos[j];
-			if (!jInfo) break;
-			const jCat = getKhmerCategory(jInfo.codepoint);
-			if (jCat === KhmerCategory.Coeng && j + 1 < infos.length) {
-				j += 2; // Skip coeng + consonant
-			} else {
-				break;
+		// A Khmer syllable has at most two subscripts.
+		for (let n = 0; n < 2 && infos[i]?.codepoint === 0x17d2; n++) {
+			const coeng = infos[i]!;
+			const next = infos[i + 1];
+			if (!next || !isKhmerBase(next.codepoint)) break;
+			if (clusterLevel === ClusterLevel.MonotoneGraphemes) {
+				coeng.cluster = base.cluster;
 			}
-		}
-
-		// Check for pre-base vowel
-		if (j < infos.length) {
-			const jInfo = infos[j];
-			if (jInfo) {
-				const cp = jInfo.codepoint;
-				if (cp >= 0x17c1 && cp <= 0x17c3) {
-					// Move pre-base vowel before base
-					const vowel = jInfo;
-					for (let k = j; k > base; k--) {
-						const prevInfo = infos[k - 1];
-						if (prevInfo) {
-							infos[k] = prevInfo;
-						}
-					}
-					infos[base] = vowel;
+			if (next.codepoint === 0x179a) {
+				// The pref lookup expects COENG RO before the base.
+				infos.copyWithin(start + 2, start, i);
+				infos[start] = coeng;
+				infos[start + 1] = next;
+				if (clusterLevel !== ClusterLevel.Characters) {
+					for (let j = start; j <= i + 1; j++) infos[j]!.cluster = base.cluster;
 				}
 			}
+			i += 2;
 		}
 
-		i = j + 1;
+		const vowel = infos[i];
+		if (vowel && vowel.codepoint >= 0x17c1 && vowel.codepoint <= 0x17c3) {
+			infos.copyWithin(start + 1, start, i);
+			infos[start] = vowel;
+			if (clusterLevel !== ClusterLevel.Characters) {
+				for (let j = start; j <= i; j++) infos[j]!.cluster = base.cluster;
+			}
+			i++;
+		}
 	}
 }

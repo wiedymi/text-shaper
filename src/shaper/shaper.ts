@@ -70,7 +70,7 @@ import {
 } from "../layout/structures/layout-common.ts";
 import { SetDigest } from "../layout/structures/set-digest.ts";
 import type { GlyphId, GlyphInfo, GlyphPosition } from "../types.ts";
-import { GlyphClass, tag } from "../types.ts";
+import { type ClusterLevel, GlyphClass, tag } from "../types.ts";
 import { setupArabicMasks } from "./complex/arabic.ts";
 import {
 	isKorean,
@@ -85,6 +85,7 @@ import {
 	reorderMyanmar,
 	setupMyanmarMasks,
 } from "./complex/myanmar.ts";
+import { preprocessSinhala } from "./complex/sinhala.ts";
 import {
 	isLao,
 	isThai,
@@ -364,7 +365,15 @@ export function shapeInto(
 	const font = getFont(fontLike);
 	const face = getFace(fontLike);
 
-	const script = options.script ?? buffer.script ?? "latn";
+	let script = options.script ?? buffer.script ?? "latn";
+	// Resolve the script before selecting OpenType lookups and preprocessing.
+	if (script === "Khmr" || script === "Sinh") {
+		script = script.toLowerCase();
+	} else if (script === "Zyyy" || script === "Zinh" || script === "Zzzz") {
+		const first = buffer.codepoints[0];
+		if (isKhmer(first)) script = "khmr";
+		else if (first >= 0x0d80 && first <= 0x0dff) script = "sinh";
+	}
 	const language = options.language ?? buffer.language ?? null;
 	const direction = options.direction ?? "ltr";
 	const features = options.features ?? [];
@@ -400,9 +409,10 @@ export function shapeInto(
 	glyphBuffer.language = language;
 
 	// Use pooled object initialization - inline glyphId lookup to avoid closure
+	const input = script === "sinh" ? preprocessSinhala(buffer) : buffer;
 	glyphBuffer.initFromCodepointsWithFont(
-		buffer.codepoints,
-		buffer.clusters,
+		input.codepoints,
+		input.clusters,
 		font,
 	);
 
@@ -410,7 +420,7 @@ export function shapeInto(
 	const hasVariationSelectors = applyVariationSelectors(font, glyphBuffer);
 
 	// Pre-shaping: Apply complex script analysis
-	preShape(glyphBuffer, script);
+	preShape(glyphBuffer, script, buffer.clusterLevel);
 
 	// Apply GSUB
 	applyGsub(font, glyphBuffer, plan);
@@ -455,7 +465,11 @@ export function shapeInto(
 
 // Pre-shaping for complex scripts
 
-function preShape(buffer: GlyphBuffer, script: string): void {
+function preShape(
+	buffer: GlyphBuffer,
+	script: string,
+	clusterLevel: ClusterLevel,
+): void {
 	// Arabic joining analysis
 	if (
 		script === "arab" ||
@@ -511,7 +525,7 @@ function preShape(buffer: GlyphBuffer, script: string): void {
 	// Khmer (subscript consonants, pre-base vowels)
 	if (script === "khmr") {
 		setupKhmerMasks(buffer.infos);
-		reorderKhmer(buffer.infos);
+		reorderKhmer(buffer.infos, clusterLevel);
 		return;
 	}
 
@@ -1643,6 +1657,7 @@ function applyGposLookup(
 				lookup,
 				glyphClassCache,
 				baseIndexArray,
+				plan.direction,
 			);
 			break;
 		case GposLookupType.MarkToLigature:
@@ -2029,6 +2044,7 @@ function applyMarkBasePosLookup(
 	lookup: MarkBasePosLookup,
 	glyphClassCache: GlyphClassCache,
 	baseIndexArray: Int16Array,
+	direction: "ltr" | "rtl",
 ): void {
 	const digest = lookup.digest;
 	const infos = buffer.infos;
@@ -2078,8 +2094,12 @@ function applyMarkBasePosLookup(
 			const basePos = positions[baseIndex];
 			if (!markPos || !basePos) continue;
 
+			// In LTR output the pen has already advanced past the base.
 			markPos.xOffset =
-				baseAnchor.xCoordinate - markAnchor.xCoordinate + basePos.xOffset;
+				baseAnchor.xCoordinate -
+				markAnchor.xCoordinate +
+				basePos.xOffset -
+				(direction === "ltr" ? basePos.xAdvance : 0);
 			markPos.yOffset =
 				baseAnchor.yCoordinate - markAnchor.yCoordinate + basePos.yOffset;
 

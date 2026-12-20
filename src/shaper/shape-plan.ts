@@ -10,14 +10,14 @@ import {
 	findScript,
 	getFeature,
 } from "../layout/structures/layout-common.ts";
+import type { Tag, uint16 } from "../types.ts";
+import { tag, tagToString } from "../types.ts";
 import { getArabicFeatures } from "./complex/arabic.ts";
 import { getEthiopicFeatures, usesEthiopic } from "./complex/ethiopic.ts";
 import { getGeorgianFeatures, usesGeorgian } from "./complex/georgian.ts";
 import { getMongolianFeatures, usesMongolian } from "./complex/mongolian.ts";
 import { getSyriacFeatures, usesSyriac } from "./complex/syriac.ts";
 import { getTibetanFeatures, usesTibetan } from "./complex/tibetan.ts";
-import type { Tag, uint16 } from "../types.ts";
-import { tag, tagToString } from "../types.ts";
 
 /** Shape plan cache for reusing computed plans */
 const shapePlanCache = new WeakMap<Font, Map<string, ShapePlan>>();
@@ -56,7 +56,9 @@ export interface ShapePlan {
 	gposLookupMap: Map<number, LookupEntry<AnyGposLookup>>;
 }
 
-function buildLookupMap<T>(lookups: T[] | undefined): Map<number, LookupEntry<T>> {
+function buildLookupMap<T>(
+	lookups: T[] | undefined,
+): Map<number, LookupEntry<T>> {
 	const lookupMap = new Map<number, LookupEntry<T>>();
 	if (!lookups) return lookupMap;
 
@@ -245,6 +247,24 @@ function createShapePlanInternal(
 	}
 	for (let i = 0; i < DEFAULT_GPOS_FEATURES.length; i++) {
 		enabledFeatures.add(tag(DEFAULT_GPOS_FEATURES[i]!));
+	}
+
+	// COENG pairs can form pre-, below- or post-base glyphs. Select
+	// contextual forms and attachment lookups before applying user overrides.
+	if (script === "khmr") {
+		for (const feature of [
+			"pref",
+			"blwf",
+			"pstf",
+			"pres",
+			"blws",
+			"psts",
+			"clig",
+			"dist",
+			"blwm",
+		]) {
+			enabledFeatures.add(tag(feature));
+		}
 	}
 
 	// Apply user features
