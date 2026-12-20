@@ -209,6 +209,24 @@ function parseCmapFormat0(reader: Reader): CmapFormat0 {
 	};
 }
 
+// Cache non-ASCII lookups, including missing mappings. Keep a separate key
+// for each slot because unrelated code points can share their low bits.
+function cacheLookup(search: (cp: number) => GlyphId | undefined) {
+	const keys = new Uint32Array(512),
+		values = new Uint32Array(512);
+	return (cp: number): GlyphId | undefined => {
+		if (!Number.isInteger(cp) || cp > 0x10ffff) return search(cp);
+		const slot = cp & 511;
+		if (keys[slot] === cp) return values[slot] ? values[slot]! - 1 : undefined;
+		const glyph = search(cp);
+		if (glyph === undefined || glyph < 0xffffffff) {
+			keys[slot] = cp;
+			values[slot] = glyph === undefined ? 0 : glyph + 1;
+		}
+		return glyph;
+	};
+}
+
 function parseCmapFormat4(reader: Reader): CmapFormat4 {
 	const _length = reader.uint16();
 	const _language = reader.uint16();
@@ -277,6 +295,7 @@ function parseCmapFormat4(reader: Reader): CmapFormat4 {
 		asciiCache[cp] = gid !== undefined ? gid + 1 : 0;
 	}
 
+	const lookupNonAscii = cacheLookup(binarySearchLookup);
 	return {
 		format: 4,
 		segCount,
@@ -294,8 +313,7 @@ function parseCmapFormat4(reader: Reader): CmapFormat4 {
 
 			if (codepoint > 0xffff) return undefined;
 
-			// SLOW PATH: Binary search for higher codepoints
-			return binarySearchLookup(codepoint);
+			return lookupNonAscii(codepoint);
 		},
 	};
 }
@@ -345,6 +363,7 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 		asciiCache[cp] = gid !== undefined ? gid + 1 : 0;
 	}
 
+	const lookupNonAscii = cacheLookup(binarySearchLookup);
 	return {
 		format: 12,
 		groups,
@@ -355,8 +374,7 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 				return cached === 0 ? undefined : cached - 1;
 			}
 
-			// SLOW PATH: Binary search for higher codepoints
-			return binarySearchLookup(codepoint);
+			return lookupNonAscii(codepoint);
 		},
 	};
 }

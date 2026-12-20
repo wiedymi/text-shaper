@@ -136,10 +136,25 @@ export function isIndic(cp: number): boolean {
 	);
 }
 
+// Compact range covering the frequently visited Indic blocks. Category X
+// is zero, so reserve zero for an uninitialized slot.
+const categories = new Uint8Array(0x400);
+
 /**
  * Get the Indic category for a codepoint
  */
 export function getIndicCategory(cp: number): IndicCategory {
+	const index = cp - 0x900;
+	if (index < 0 || index >= categories.length || !Number.isInteger(cp))
+		return classifyIndic(cp);
+	const stored = categories[index];
+	if (stored) return stored - 1;
+	const category = classifyIndic(cp);
+	categories[index] = category + 1;
+	return category;
+}
+
+function classifyIndic(cp: number): IndicCategory {
 	// Zero-width characters
 	if (cp === 0x200c) return IndicCategory.ZWNJ;
 	if (cp === 0x200d) return IndicCategory.ZWJ;

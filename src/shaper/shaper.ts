@@ -165,6 +165,30 @@ function getFace(fontLike: FontLike): Face {
 	return face;
 }
 
+// Direct-mapped Unicode caches share storage across fonts. Verify the full
+// key on every read so code points 512 apart cannot reuse one another's value.
+const mirrors = new Uint32Array(512),
+	mirrorKeys = new Uint32Array(512);
+const markKeys = new Uint32Array(512),
+	markValues = new Uint8Array(512);
+function mirrorCached(cp: number): number {
+	if (!Number.isInteger(cp)) return getMirror(cp);
+	const slot = cp & 511;
+	if (mirrorKeys[slot] !== cp) {
+		mirrors[slot] = getMirror(cp);
+		mirrorKeys[slot] = cp;
+	}
+	return mirrors[slot]!;
+}
+function markCached(cp: number): boolean {
+	const slot = cp & 511;
+	if (markKeys[slot] !== cp) {
+		markValues[slot] = Number(/\p{M}/u.test(String.fromCodePoint(cp)));
+		markKeys[slot] = cp;
+	}
+	return markValues[slot] !== 0;
+}
+
 /**
  * Pre-computed skip markers for efficient glyph skipping in contextual matching.
  * Bit is set to 1 if glyph at that position should be skipped for the given lookup flag.
@@ -189,6 +213,7 @@ function precomputeSkipMarkers(
 		return markers;
 	}
 
+	const classes = classesForFont(font);
 	const ignoreBase = lookupFlag & LookupFlag.IgnoreBaseGlyphs;
 	const ignoreLig = lookupFlag & LookupFlag.IgnoreLigatures;
 	const ignoreMark = lookupFlag & LookupFlag.IgnoreMarks;
@@ -198,7 +223,7 @@ function precomputeSkipMarkers(
 		const info = buffer.infos[i];
 		if (!info) continue;
 
-		const glyphClass = getGlyphClass(gdef, info.glyphId);
+		const glyphClass = getCachedGlyphClass(font, info.glyphId, classes);
 
 		if (ignoreBase && glyphClass === GlyphClass.Base) {
 			markers[i] = 1;
@@ -248,12 +273,13 @@ function buildNextNonSkipArray(skip: SkipMarkers, length: number): Int32Array {
  */
 function hasAnyMarks(buffer: GlyphBuffer, font: Font): boolean {
 	if (!font.gdef) return false;
+	const classes = classesForFont(font);
 	const infos = buffer.infos;
 	const len = buffer.length;
 	for (let i = 0; i < len; i++) {
 		const info = infos[i];
 		if (!info) continue;
-		const cls = getGlyphClass(font.gdef, info.glyphId);
+		const cls = getCachedGlyphClass(font, info.glyphId, classes);
 		if (cls === GlyphClass.Mark) return true;
 	}
 	return false;
@@ -337,18 +363,14 @@ export function shape(
 	buffer: UnicodeBuffer,
 	options: ShapeOptions = {},
 ): GlyphBuffer {
-	// Try to get a pooled buffer
-	let glyphBuffer = _glyphBufferPool.pop();
-	if (!glyphBuffer) {
-		glyphBuffer = GlyphBuffer.withCapacity(64);
-	}
-
-	shapeInto(fontLike, buffer, glyphBuffer, options);
+	const pooled = _glyphBufferPool.pop();
+	const glyphBuffer = pooled ?? new GlyphBuffer();
+	shapeBuffer(fontLike, buffer, glyphBuffer, options, pooled !== undefined);
 	return glyphBuffer;
 }
 
 /**
- * Shape text into an existing GlyphBuffer (zero-allocation hot path).
+ * Shape text into an existing GlyphBuffer.
  *
  * This is a performance-optimized version of shape() that reuses an existing GlyphBuffer
  * instead of allocating a new one. Use this for maximum performance when shaping repeatedly,
@@ -371,6 +393,16 @@ export function shapeInto(
 	buffer: UnicodeBuffer,
 	glyphBuffer: GlyphBuffer,
 	options: ShapeOptions = {},
+): void {
+	shapeBuffer(fontLike, buffer, glyphBuffer, options, true);
+}
+
+function shapeBuffer(
+	fontLike: FontLike,
+	buffer: UnicodeBuffer,
+	glyphBuffer: GlyphBuffer,
+	options: ShapeOptions,
+	reuse: boolean,
 ): void {
 	const font = getFont(fontLike);
 	const face = getFace(fontLike);
@@ -447,16 +479,35 @@ export function shapeInto(
 			!!font.glyphId(0x25cc),
 			!!font.glyphId(0x17c1),
 		);
-	glyphBuffer.initFromCodepointsWithFont(
-		input.codepoints,
-		input.clusters,
-		font,
-	);
+	if (reuse) {
+		glyphBuffer.initFromCodepointsWithFont(
+			input.codepoints,
+			input.clusters,
+			font,
+		);
+	} else {
+		// A new result has no pool to reuse. Fill the output arrays just once.
+		const length = input.codepoints.length;
+		const infos = new Array<GlyphInfo>(length);
+		const positions = new Array<GlyphPosition>(length);
+		for (let i = 0; i < length; i++) {
+			const cp = input.codepoints[i]!;
+			infos[i] = {
+				glyphId: font.glyphId(cp),
+				cluster: input.clusters[i]!,
+				mask: 0xffffffff,
+				codepoint: cp,
+			};
+			positions[i] = { xAdvance: 0, yAdvance: 0, xOffset: 0, yOffset: 0 };
+		}
+		glyphBuffer.infos = infos;
+		glyphBuffer.positions = positions;
+	}
 
 	if (direction === "rtl") {
 		for (const info of glyphBuffer.infos) {
 			if (info.codepoint < 0 || info.codepoint > 0x10ffff) continue;
-			const mirror = getMirror(info.codepoint);
+			const mirror = mirrorCached(info.codepoint);
 			if (mirror !== info.codepoint)
 				info.glyphId = font.glyphId(mirror) || info.glyphId;
 		}
@@ -481,9 +532,7 @@ export function shapeInto(
 			if (
 				saraAmTail ||
 				cp === 0x200d ||
-				(cp >= 0x300 &&
-					cp <= 0x10ffff &&
-					/\p{M}/u.test(String.fromCodePoint(cp)))
+				(cp >= 0x300 && cp <= 0x10ffff && markCached(cp))
 			)
 				info.cluster = infos[i - 1]!.cluster;
 		}
@@ -648,7 +697,7 @@ function applyGsub(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
 	if (!lookups.length) return;
 	// Add new glyph IDs as substitutions run. Stale bits can only cause extra
 	// coverage checks, never a missed lookup, even after same-length changes.
-	const bufferDigest = new SetDigest();
+	const bufferDigest = SetDigest.forBuffer(buffer.length);
 	const infos = buffer.infos;
 	for (let i = 0; i < buffer.length; i++) {
 		bufferDigest.add(infos[i]!.glyphId);
@@ -1049,6 +1098,39 @@ function applyContextSubstLookup(
 	}
 }
 
+// Cache only first-glyph eligibility. Full matching still runs in original
+// lookup order, including the backtrack, lookahead and skipped marks.
+type ChainingLookup = ChainingContextSubstLookup | ChainingContextPosLookup;
+type CandidateList = ChainingLookup["subtables"][number][];
+type CandidateCache = Map<GlyphId, CandidateList>;
+const lookupIndexes = new WeakMap<ChainingLookup, CandidateCache>();
+
+function candidates(lookup: ChainingLookup): CandidateCache | null {
+	if (lookup.subtables.length < 3) return null;
+	let map = lookupIndexes.get(lookup);
+	if (!map) {
+		map = new Map();
+		lookupIndexes.set(lookup, map);
+	}
+	return map;
+}
+
+function applicable(
+	map: CandidateCache,
+	lookup: ChainingLookup,
+	glyphId: GlyphId,
+): CandidateList {
+	const cached = map.get(glyphId);
+	if (cached) return cached;
+	if (map.size >= 64) return lookup.subtables;
+	const list = lookup.subtables.filter(
+		(table) =>
+			table.format !== 3 || table.inputCoverages[0]?.get(glyphId) !== null,
+	);
+	map.set(glyphId, list);
+	return list;
+}
+
 function applyChainingContextSubstLookup(
 	font: Font,
 	buffer: GlyphBuffer,
@@ -1067,7 +1149,7 @@ function applyChainingContextSubstLookup(
 		skip = precomputeSkipMarkers(font, buffer, lookup.flag);
 	}
 
-	const subtables = lookup.subtables;
+	const indexMap = candidates(lookup);
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
 		if (!info || buffer.isDeleted(i)) continue;
@@ -1075,6 +1157,10 @@ function applyChainingContextSubstLookup(
 		// Fast digest check before expensive Coverage lookup
 		if (!maySubstitute(info, digest, featureMask)) continue;
 
+		const subtables =
+			indexMap && !(skip && shouldSkipGlyph(font, info.glyphId, lookup.flag))
+				? applicable(indexMap, lookup, info.glyphId)
+				: lookup.subtables;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			let lookupRecords: SequenceLookupRecord[] | null = null;
@@ -1564,31 +1650,41 @@ function initializePositions(face: Face, buffer: GlyphBuffer): void {
 	}
 }
 
-/**
- * Glyph class cache for efficient repeated lookups during GPOS positioning.
- * Map from GlyphId to GlyphClass (avoids repeated GDEF lookups for same glyph).
- */
-type GlyphClassCache = Map<GlyphId, number>;
+// Store class + 1 so zero is always a miss. Large glyph IDs fall back to
+// GDEF directly, keeping storage bounded even for fonts with 65k glyphs.
+const fontClasses = new WeakMap<Font, Uint8Array>();
+function classesForFont(font: Font): Uint8Array {
+	let classes = fontClasses.get(font);
+	if (!classes) {
+		classes = new Uint8Array(Math.min(font.numGlyphs, 4096));
+		fontClasses.set(font, classes);
+	}
+	return classes;
+}
 
-/**
- * Get glyph class with caching for O(1) repeated lookups.
- */
+type GlyphClassCache = Uint8Array | Map<GlyphId, number>;
 function getCachedGlyphClass(
 	font: Font,
 	glyphId: GlyphId,
 	cache: GlyphClassCache,
 ): number {
-	let cls = cache.get(glyphId);
-	if (cls === undefined) {
-		cls = getGlyphClass(font.gdef, glyphId);
+	if (cache instanceof Map) {
+		const entry = cache.get(glyphId);
+		if (entry !== undefined) return entry;
+		const cls = getGlyphClass(font.gdef, glyphId);
 		cache.set(glyphId, cls);
+		return cls;
 	}
+	const entry = cache[glyphId];
+	if (entry) return entry - 1;
+	const cls = getGlyphClass(font.gdef, glyphId);
+	if (cls < 255) cache[glyphId] = cls + 1;
 	return cls;
 }
 
 function applyGpos(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
 	// Build buffer digest for fast lookup skipping
-	const bufferDigest = new SetDigest();
+	const bufferDigest = SetDigest.forBuffer(buffer.length);
 	const infos = buffer.infos;
 	const len = buffer.length;
 	for (let i = 0; i < len; i++) {
@@ -1603,7 +1699,7 @@ function applyGpos(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
 	let baseIndexArray: Int16Array | Int32Array;
 	let glyphClassCache: GlyphClassCache;
 	if (hasMarks) {
-		glyphClassCache = new Map();
+		glyphClassCache = classesForFont(font);
 		baseIndexArray = buildBaseIndexArray(buffer, glyphClassCache, font);
 	} else {
 		// Provide empty placeholders - these won't be used since hasMarks is false
@@ -1631,7 +1727,7 @@ function applyGpos(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
 
 // Empty placeholders for non-mark text to avoid allocation
 const _emptyBaseIndex = new Int32Array(0);
-const _emptyGlyphClassCache: GlyphClassCache = new Map();
+const _emptyGlyphClassCache: GlyphClassCache = new Uint8Array();
 
 function applyGposLookup(
 	font: Font,
@@ -2434,7 +2530,7 @@ function applyChainingContextPosLookup(
 	const infos = buffer.infos;
 
 	const digest = lookup.digest;
-	const subtables = lookup.subtables;
+	const indexMap = target < 0 ? candidates(lookup) : null;
 
 	// Pre-compute skip markers only if needed
 	let skip: Uint8Array | null = null;
@@ -2450,6 +2546,9 @@ function applyChainingContextPosLookup(
 		// Fast digest check before expensive Coverage lookup
 		if (!digest.mayHave(info.glyphId)) continue;
 
+		const subtables = indexMap
+			? applicable(indexMap, lookup, info.glyphId)
+			: lookup.subtables;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			let lookupRecords: PosLookupRecord[] | null = null;
