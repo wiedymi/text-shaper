@@ -13,7 +13,7 @@ import {
 	type GdefTable,
 } from "../../../src/font/tables/gdef.ts";
 import { GlyphClass } from "../../../src/types.ts";
-import type { Reader } from "../../../src/font/binary/reader.ts";
+import { Reader } from "../../../src/font/binary/reader.ts";
 
 const ARIAL_PATH = "/System/Library/Fonts/Supplemental/Arial.ttf";
 
@@ -2084,68 +2084,11 @@ describe("gdef table - parseGdef code coverage", () => {
 		view.setUint16(36, 1, false);			// format = 1
 		view.setUint16(38, 0, false);			// count = 0
 
-		let readOffset = 0;
-		const reader = {
-			uint16: () => {
-				const val = view.getUint16(readOffset, false);
-				readOffset += 2;
-				return val;
-			},
-			offset16: () => {
-				const val = view.getUint16(readOffset, false);
-				readOffset += 2;
-				return val;
-			},
-			sliceFrom: (sliceOffset: number) => {
-				let sliceReadOffset = 0;
-				return {
-					uint16: () => {
-						const val = view.getUint16(sliceOffset + sliceReadOffset, false);
-						sliceReadOffset += 2;
-						return val;
-					},
-					offset16: () => {
-						const val = view.getUint16(sliceOffset + sliceReadOffset, false);
-						sliceReadOffset += 2;
-						return val;
-					},
-					uint16Array: (count: number) => {
-						const arr: number[] = [];
-						for (let i = 0; i < count; i++) {
-							arr.push(view.getUint16(sliceOffset + sliceReadOffset, false));
-							sliceReadOffset += 2;
-						}
-						return arr;
-					},
-					skip: (n: number) => {
-						sliceReadOffset += n;
-					},
-					sliceFrom: (subOffset: number) => {
-						let subReadOffset = 0;
-						return {
-							uint16: () => {
-								const val = view.getUint16(subOffset + subReadOffset, false);
-								subReadOffset += 2;
-								return val;
-							},
-							uint16Array: (count: number) => {
-								const arr: number[] = [];
-								for (let i = 0; i < count; i++) {
-									arr.push(view.getUint16(subOffset + subReadOffset, false));
-									subReadOffset += 2;
-								}
-								return arr;
-							},
-						};
-					},
-				};
-			},
-		} as any as Reader;
-
-		const gdef = parseGdef(reader);
+		const gdef = parseGdef(new Reader(buf));
 		expect(gdef.version.major).toBe(1);
 		// Just verify attachList was created (even if empty), proving parseAttachList was called
 		expect(gdef.attachList).not.toBeNull();
+		expect(gdef.attachList?.size).toBe(0);
 	});
 });
 
