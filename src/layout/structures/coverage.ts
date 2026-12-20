@@ -142,16 +142,19 @@ export class Coverage {
  * @returns Parsed coverage instance (Format 1 or Format 2)
  */
 export function parseCoverage(reader: Reader): Coverage {
+	reader.ensureRemaining(4);
 	const format = reader.uint16();
 
 	if (format === 1) {
 		const glyphCount = reader.uint16();
+		reader.ensureRemaining(glyphCount * 2);
 		const glyphArray = reader.uint16Array(glyphCount);
 		return Coverage.format1(glyphArray);
 	}
 
 	if (format === 2) {
 		const rangeCount = reader.uint16();
+		reader.ensureRemaining(rangeCount * 6);
 		const ranges: RangeRecord[] = new Array(rangeCount);
 
 		for (let i = 0; i < rangeCount; i++) {

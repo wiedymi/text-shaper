@@ -1,0 +1,46 @@
+import { expect, test } from "bun:test";
+import { Reader } from "../../../src/font/binary/reader.ts";
+import {
+	ClassDef,
+	parseClassDef,
+} from "../../../src/layout/structures/class-def.ts";
+import { parseCoverage } from "../../../src/layout/structures/coverage.ts";
+
+function truncated(values: number[]) {
+	const bytes = new ArrayBuffer(values.length * 2);
+	const view = new DataView(bytes);
+	values.forEach((word, i) => view.setUint16(i * 2, word));
+	return new Reader(bytes, 0, bytes.byteLength - 1);
+}
+
+test("class and coverage lists reject a partial final word even inside a larger font", () => {
+	expect(() => parseClassDef(truncated([1, 5, 1, 20]))).toThrow();
+	expect(() => parseCoverage(truncated([1, 1, 5]))).toThrow();
+	for (const parse of [parseClassDef, parseCoverage])
+		expect(() => parse(truncated([2, 1, 4, 6, 0]))).toThrow();
+});
+
+test("class zero distinguishes explicit entries from gaps when enumerating glyphs", () => {
+	const table = ClassDef.format2([
+		{ startGlyphId: 65529, endGlyphId: 65531, classValue: 65535 },
+		{ startGlyphId: 65533, endGlyphId: 65535, classValue: 0 },
+	]);
+	expect(table.get(65528)).toBe(0);
+	expect(table.get(65531)).toBe(65535);
+	expect(table.get(65532)).toBe(0);
+	expect(table.get(65536)).toBe(0);
+	expect(table.glyphsInClass(0)).toEqual([65533, 65534, 65535]);
+	expect(table.glyphsInClass(65535)).toEqual([65529, 65530, 65531]);
+});
+
+test("sparse class lookup covers both limits and rejects overlapping ranges", () => {
+	const low = { startGlyphId: 0, endGlyphId: 1, classValue: 7 };
+	const high = { startGlyphId: 65535, endGlyphId: 65535, classValue: 8 };
+	const table = ClassDef.format2([low, high]);
+	expect([table.get(0), table.get(1), table.get(2), table.get(65535)]).toEqual([
+		7, 7, 0, 8,
+	]);
+	expect(() => ClassDef.format2([low, low])).toThrow();
+	expect(() => ClassDef.format2([high, low])).toThrow();
+	expect(() => ClassDef.format2([{ ...low, startGlyphId: 2 }])).toThrow();
+});

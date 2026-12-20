@@ -15,35 +15,18 @@ interface ClassRangeRecord {
  * monomorphic call sites in V8. Polymorphic calls can be 7-8x slower!
  */
 export class ClassDef {
-	// Format 1: array lookup
-	private readonly startGlyphId: GlyphId;
-	private readonly classValueArray: Uint16Array | null;
-	// Format 2: ranges + optional hash map
-	private readonly ranges: ClassRangeRecord[] | null;
-	private readonly glyphMap: Map<GlyphId, number> | null;
-	// Empty flag
-	private readonly isEmpty: boolean;
-
 	private constructor(
-		startGlyphId: GlyphId,
-		classValueArray: Uint16Array | null,
-		ranges: ClassRangeRecord[] | null,
-		glyphMap: Map<GlyphId, number> | null,
-		isEmpty: boolean,
-	) {
-		this.startGlyphId = startGlyphId;
-		this.classValueArray = classValueArray;
-		this.ranges = ranges;
-		this.glyphMap = glyphMap;
-		this.isEmpty = isEmpty;
-	}
+		private readonly startGlyphId: GlyphId,
+		private readonly classValueArray: Uint16Array | null,
+		private readonly ranges: ClassRangeRecord[] | null,
+	) {}
 
 	/**
 	 * Create an empty ClassDef
 	 * @returns Empty ClassDef instance where all glyphs return class 0
 	 */
 	static empty(): ClassDef {
-		return new ClassDef(0, null, null, null, true);
+		return new ClassDef(0, null, []);
 	}
 
 	/**
@@ -56,36 +39,38 @@ export class ClassDef {
 		startGlyphId: GlyphId,
 		classValueArray: Uint16Array,
 	): ClassDef {
-		return new ClassDef(startGlyphId, classValueArray, null, null, false);
+		return new ClassDef(startGlyphId, classValueArray, null);
 	}
 
 	/**
 	 * Create Format 2 ClassDef (ranges)
 	 * @param ranges - Array of range records mapping glyph ranges to class values
-	 * @returns ClassDef instance using hash map (for small tables) or binary search (for large tables)
+	 * @returns ClassDef instance using direct indexing for dense ranges and binary search otherwise
 	 */
 	static format2(ranges: ClassRangeRecord[]): ClassDef {
-		// Calculate total glyphs covered
-		let totalGlyphs = 0;
-		for (let i = 0; i < ranges.length; i++) {
-			const range = ranges[i]!;
-			totalGlyphs += range.endGlyphId - range.startGlyphId + 1;
+		if (!ranges.length) return ClassDef.empty();
+		const first = ranges[0]!.startGlyphId;
+		let end = first - 1,
+			covered = 0;
+		for (const range of ranges) {
+			if (range.startGlyphId <= end || range.endGlyphId < range.startGlyphId)
+				throw new Error("Invalid ClassDef range order");
+			end = range.endGlyphId;
+			covered += end - range.startGlyphId + 1;
 		}
-
-		// Use hash map for small-medium tables (< 10000 glyphs) for O(1) lookup
-		// Very large tables stick with binary search to avoid memory overhead
-		let glyphMap: Map<GlyphId, number> | null = null;
-		if (totalGlyphs < 10000) {
-			glyphMap = new Map();
-			for (let i = 0; i < ranges.length; i++) {
-				const range = ranges[i]!;
-				for (let g = range.startGlyphId; g <= range.endGlyphId; g++) {
-					glyphMap.set(g, range.classValue);
-				}
-			}
-		}
-
-		return new ClassDef(0, null, ranges, glyphMap, false);
+		// Keep the index at most 20 KB and 24 bytes per covered glyph.
+		// Retain the original ranges for enumerating explicit class-zero entries.
+		const span = end - first + 1;
+		if (span > 10000 || span > covered * 12)
+			return new ClassDef(0, null, ranges);
+		const values = new Uint16Array(span);
+		for (const range of ranges)
+			values.fill(
+				range.classValue,
+				range.startGlyphId - first,
+				range.endGlyphId - first + 1,
+			);
+		return new ClassDef(first, values, ranges);
 	}
 
 	/**
@@ -94,22 +79,11 @@ export class ClassDef {
 	 * @returns Class value for the glyph, or 0 if not defined
 	 */
 	get(glyphId: GlyphId): number {
-		// Empty: all glyphs are class 0
-		if (this.isEmpty) {
-			return 0;
-		}
-
-		// Format 1: array lookup
 		if (this.classValueArray) {
 			const index = glyphId - this.startGlyphId;
 			return index >= 0 && index < this.classValueArray.length
 				? this.classValueArray[index]!
 				: 0;
-		}
-
-		// Format 2: hash or binary search
-		if (this.glyphMap) {
-			return this.glyphMap.get(glyphId) ?? 0;
 		}
 
 		// Binary search for large tables
@@ -139,19 +113,11 @@ export class ClassDef {
 	 * @returns Array of all glyph IDs assigned to this class
 	 */
 	glyphsInClass(classValue: number): GlyphId[] {
-		// Empty
-		if (this.isEmpty) {
-			return [];
-		}
-
-		// Format 1
-		if (this.classValueArray) {
+		if (!this.ranges) {
+			const values = this.classValueArray!;
 			const result: GlyphId[] = [];
-			for (let i = 0; i < this.classValueArray.length; i++) {
-				if (this.classValueArray[i] === classValue) {
-					result.push(this.startGlyphId + i);
-				}
-			}
+			for (let i = 0; i < values.length; i++)
+				if (values[i] === classValue) result.push(this.startGlyphId + i);
 			return result;
 		}
 
@@ -179,17 +145,21 @@ export const EMPTY_CLASS_DEF: ClassDef = ClassDef.empty();
  * @returns Parsed ClassDef instance (Format 1 or Format 2)
  */
 export function parseClassDef(reader: Reader): ClassDef {
+	reader.ensureRemaining(4);
 	const format = reader.uint16();
 
 	if (format === 1) {
+		reader.ensureRemaining(4);
 		const startGlyphId = reader.uint16();
 		const glyphCount = reader.uint16();
+		reader.ensureRemaining(glyphCount * 2);
 		const classValueArray = reader.uint16Array(glyphCount);
 		return ClassDef.format1(startGlyphId, classValueArray);
 	}
 
 	if (format === 2) {
 		const classRangeCount = reader.uint16();
+		reader.ensureRemaining(classRangeCount * 6);
 		const ranges: ClassRangeRecord[] = new Array(classRangeCount);
 
 		for (let i = 0; i < classRangeCount; i++) {
