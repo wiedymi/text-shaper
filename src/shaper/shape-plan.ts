@@ -146,13 +146,12 @@ function getCacheKey(
 			: `${script}|${language}|${direction}||`;
 	}
 
+	// The last setting wins for repeated tags. Sorting would erase that order.
 	const featuresKey = userFeatures
 		.map((f) => `${tagToString(f.tag)}:${f.enabled ? "1" : "0"}`)
-		.sort()
 		.join(",");
-	const coordsKey = axisCoords
-		? axisCoords.map((c) => c.toFixed(4)).join(",")
-		: "";
+	// Even a small rounding error can move an axis across a condition boundary.
+	const coordsKey = axisCoords?.join(",") ?? "";
 	return `${script}|${language || ""}|${direction}|${featuresKey}|${coordsKey}`;
 }
 
