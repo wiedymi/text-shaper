@@ -663,6 +663,7 @@ export function reorderIndic(
 	mergeClusters = false,
 	syllables = findSyllables(infos),
 ): void {
+	const preBase: GlyphInfo[] = [];
 	for (let i = 0; i < syllables.length; i++) {
 		const syllable = syllables[i]!;
 		if (
@@ -674,46 +675,41 @@ export function reorderIndic(
 			for (let j = syllable.start + 1; j < syllable.end; j++)
 				infos[j]!.cluster = cluster;
 		}
-		reorderSyllable(infos, syllable);
+		reorderSyllable(infos, syllable, preBase);
 	}
 }
 
 /**
  * Reorder a single syllable
  */
-function reorderSyllable(infos: GlyphInfo[], syllable: Syllable): void {
+function reorderSyllable(
+	infos: GlyphInfo[],
+	syllable: Syllable,
+	preBase: GlyphInfo[],
+): void {
 	const { start, end, baseConsonant, hasReph } = syllable;
 
-	// Collect pre-base matras that need to move
-	const preBaseMatras: { index: number; info: GlyphInfo }[] = [];
-
-	for (let i = baseConsonant + 1; i < end; i++) {
+	// Partition only this syllable. Splicing each matra shifts the rest of
+	// the paragraph and invalidates the indices of the remaining matras.
+	let write = baseConsonant + 1;
+	for (let i = write; i < end; i++) {
 		const info = infos[i];
-		if (!info) continue;
-
-		const cat = getIndicCategory(info.codepoint);
-		if (cat === IndicCategory.M) {
-			const matraPos = getMatraPosition(info.codepoint);
-			if (matraPos === MatraPosition.PreBase) {
-				preBaseMatras.push({ index: i, info });
-			}
+		if (
+			info &&
+			getIndicCategory(info.codepoint) === IndicCategory.M &&
+			getMatraPosition(info.codepoint) === MatraPosition.PreBase
+		) {
+			preBase.push(info);
+		} else {
+			if (write !== i) infos[write] = info!;
+			write++;
 		}
 	}
-
-	// Move pre-base matras before the base (or before reph if present)
-	if (preBaseMatras.length > 0) {
-		// Sort by original index descending to process from right to left
-		preBaseMatras.sort((a, b) => b.index - a.index);
-
-		for (let i = 0; i < preBaseMatras.length; i++) {
-			const { index, info } = preBaseMatras[i]!;
-			// Remove from current position
-			infos.splice(index, 1);
-
-			// Insert before base (accounting for reph)
-			const insertPos = hasReph ? start + 2 : start;
-			infos.splice(insertPos, 0, info);
-		}
+	if (preBase.length) {
+		const at = hasReph ? start + 2 : start;
+		infos.copyWithin(at + preBase.length, at, write);
+		for (let k = 0; k < preBase.length; k++) infos[at + k] = preBase[k]!;
+		preBase.length = 0;
 	}
 
 	// Handle reph movement (Ra + Halant at start moves to end of syllable)
@@ -745,12 +741,9 @@ function reorderSyllable(infos: GlyphInfo[], syllable: Syllable): void {
 
 			// Only move if target is different from current position
 			if (rephTarget > start + 1) {
-				// Remove Ra + Halant from start
-				infos.splice(start, 2);
-
-				// Insert at new position (adjusted for removal)
-				const adjustedTarget = rephTarget - 2;
-				infos.splice(adjustedTarget + 1, 0, rephRa, rephH);
+				infos.copyWithin(start, start + 2, rephTarget + 1);
+				infos[rephTarget - 1] = rephRa;
+				infos[rephTarget] = rephH;
 			}
 		}
 	}
