@@ -42,3 +42,14 @@ test.skipIf(!(await Bun.file(path).exists()))(
 		]);
 	},
 );
+
+test.skipIf(!(await Bun.file(path).exists()))(
+	"preserve supported intermediate compositions in a limited font",
+	async () => {
+		const font = await Font.fromFile(path);
+		const input = new UnicodeBuffer().addCodepoints([117, 0x303, 0x301]);
+		const out = shape(font, input, { script: "latn" });
+		expect(out.infos.map((g) => g.glyphId)).toEqual([334, 372]);
+		expect(out.infos.map((g) => g.cluster)).toEqual([0, 0]);
+	},
+);

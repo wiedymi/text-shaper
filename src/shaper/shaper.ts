@@ -530,38 +530,56 @@ function normalizeCluster(
 	let text = "";
 	for (let i = start; i < end; i++)
 		text += String.fromCodePoint(codepoints[i]!);
-	const baseLength = isCombiningMark(codepoints[start]!) ? 0 : 1;
-	const limit = maxCombiningMarks + baseLength;
-	if (end - start > limit || [...text.normalize("NFD")].length > limit) {
-		let base = "",
-			marks = "";
-		let previousClass = 0;
-		for (const c of text) {
-			const part = c.normalize("NFD");
-			for (const mark of part === c || canRender(font, part) ? part : c) {
-				const cls = getCombiningClass(mark.codePointAt(0)!);
-				if (!base) {
-					base = mark;
-					continue;
-				}
-				if (cls > previousClass) {
-					const pair = (base + mark).normalize("NFC");
-					const cp = pair.codePointAt(0)!;
-					if (pair === String.fromCodePoint(cp) && font.glyphId(cp)) {
-						base = pair;
-						continue;
-					}
-				}
-				marks += mark;
-				previousClass = cls;
+	const limit =
+		maxCombiningMarks + (isCombiningMark(codepoints[start]!) ? 0 : 1);
+	// Never sort an unbounded string. Decomposition can itself expand a mark.
+	if (end - start <= limit) {
+		const ordered = text.normalize("NFD");
+		if ([...ordered].length <= limit) {
+			const composed = ordered.normalize("NFC");
+			if (composed === text || canRender(font, composed)) return composed;
+			// A font can have a partial composition such as u with tilde,
+			// while lacking the form with a second accent.
+			const partial = composeSupported(font, ordered);
+			return canRender(font, partial) ? partial : text;
+		}
+	}
+	let ordered = "";
+	for (const c of text) {
+		const part = c.normalize("NFD");
+		ordered += part === c || canRender(font, part) ? part : c;
+	}
+	return composeSupported(font, ordered);
+}
+
+function composeSupported(font: Font, ordered: string): string {
+	let base = "",
+		marks = "";
+	let previousClass = 0;
+	for (const mark of ordered) {
+		if (!base) {
+			base = mark;
+			continue;
+		}
+		const cls = getCombiningClass(mark.codePointAt(0)!);
+		if (cls > previousClass) {
+			const pair = (base + mark).normalize("NFC");
+			const cp = pair.codePointAt(0)!;
+			// NFC can reorder the accents inside the starter. Only accept a
+			// direct composition, preserving the established order.
+			if (
+				pair === String.fromCodePoint(cp) &&
+				pair.normalize("NFD") === base.normalize("NFD") + mark &&
+				font.glyphId(cp)
+			) {
+				base = pair;
+				continue;
 			}
 		}
-		return base + marks;
+		marks += mark;
+		previousClass = cls;
 	}
-	const composed = text.normalize("NFC");
-	if (composed === text || canRender(font, composed)) return composed;
-	const decomposed = text.normalize("NFD");
-	return canRender(font, decomposed) ? decomposed : text;
+	return base + marks;
 }
 
 // Normalize one cluster at a time so composition never shifts later source
@@ -1894,6 +1912,12 @@ function getCachedGlyphClass(
 	return cls;
 }
 
+// A child mark may be positioned before another lookup moves its parent.
+// Allocate the links only when a stack actually forms. Zero means no parent.
+interface MarkAttachments {
+	parents?: Int32Array;
+}
+
 function applyGpos(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
 	// Build buffer digest for fast lookup skipping
 	const bufferDigest = SetDigest.forBuffer(buffer.length);
@@ -1919,6 +1943,7 @@ function applyGpos(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
 		glyphClassCache = _emptyGlyphClassCache;
 	}
 
+	const attachments: MarkAttachments | undefined = hasMarks ? {} : undefined;
 	const lookups = plan.gposLookups;
 	for (let i = 0; i < lookups.length; i++) {
 		const entry = lookups[i]!;
@@ -1933,7 +1958,23 @@ function applyGpos(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
 			glyphClassCache,
 			baseIndexArray,
 			hasMarks,
+			-1,
+			0,
+			attachments,
 		);
+	}
+	const parents = attachments?.parents;
+	if (parents) {
+		// Each parent precedes its child. A single forward pass resolves
+		// chains of any depth without recursion.
+		for (let i = 1; i < len; i++) {
+			const parent = parents[i]! - 1;
+			if (parent < 0) continue;
+			const pos = buffer.positions[i]!;
+			const anchor = buffer.positions[parent]!;
+			pos.xOffset += anchor.xOffset;
+			pos.yOffset += anchor.yOffset;
+		}
 	}
 }
 
@@ -1951,6 +1992,7 @@ function applyGposLookup(
 	hasMarks: boolean,
 	target = -1,
 	depth = 0,
+	attachments?: MarkAttachments,
 ): void {
 	// Nested contextual rules may reference themselves.
 	if (depth > 8) return;
@@ -1975,6 +2017,7 @@ function applyGposLookup(
 				baseIndexArray,
 				plan.direction,
 				target,
+				attachments,
 			);
 			break;
 		case GposLookupType.MarkToLigature:
@@ -1988,12 +2031,20 @@ function applyGposLookup(
 				baseIndexArray,
 				target,
 				plan.direction,
+				attachments,
 			);
 			break;
 		case GposLookupType.MarkToMark:
 			// Skip mark-to-mark if no marks in buffer
 			if (!hasMarks) break;
-			applyMarkMarkPosLookup(font, buffer, lookup, glyphClassCache, target);
+			applyMarkMarkPosLookup(
+				font,
+				buffer,
+				lookup,
+				glyphClassCache,
+				target,
+				attachments,
+			);
 			break;
 		case GposLookupType.Context:
 			applyContextPosLookup(
@@ -2006,6 +2057,7 @@ function applyGposLookup(
 				hasMarks,
 				target,
 				depth,
+				attachments,
 			);
 			break;
 		case GposLookupType.ChainingContext:
@@ -2019,6 +2071,7 @@ function applyGposLookup(
 				hasMarks,
 				target,
 				depth,
+				attachments,
 			);
 			break;
 		// Extension (type 9) is unwrapped during parsing - no runtime case needed
@@ -2432,6 +2485,7 @@ function applyMarkBasePosLookup(
 	baseIndexArray: Int16Array | Int32Array,
 	direction: "ltr" | "rtl",
 	target = -1,
+	attachments?: MarkAttachments,
 ): void {
 	const props = lookupProps(lookup);
 	const digest = lookup.digest;
@@ -2485,6 +2539,7 @@ function applyMarkBasePosLookup(
 			if (!markPos || !basePos) continue;
 
 			// In LTR output the pen has already advanced past the base.
+			if (attachments?.parents) attachments.parents[i] = 0;
 			markPos.xOffset =
 				baseAnchor.xCoordinate -
 				markAnchor.xCoordinate +
@@ -2510,6 +2565,7 @@ function applyMarkLigaturePosLookup(
 	baseIndexArray: Int16Array | Int32Array,
 	target = -1,
 	direction: "ltr" | "rtl" = "ltr",
+	attachments?: MarkAttachments,
 ): void {
 	const props = lookupProps(lookup);
 	const digest = lookup.digest;
@@ -2572,6 +2628,7 @@ function applyMarkLigaturePosLookup(
 			const ligPos = positions[ligIndex];
 			if (!markPos || !ligPos) continue;
 
+			if (attachments?.parents) attachments.parents[i] = 0;
 			markPos.xOffset =
 				ligAnchor.xCoordinate -
 				markAnchor.xCoordinate +
@@ -2593,6 +2650,7 @@ function applyMarkMarkPosLookup(
 	lookup: MarkMarkPosLookup,
 	glyphClassCache: GlyphClassCache,
 	target = -1,
+	attachments?: MarkAttachments,
 ): void {
 	const props = lookupProps(lookup);
 	const digest = lookup.digest;
@@ -2668,10 +2726,15 @@ function applyMarkMarkPosLookup(
 			const mark2Pos = positions[mark2Index];
 			if (!mark1Pos || !mark2Pos) continue;
 
-			mark1Pos.xOffset =
-				mark2Anchor.xCoordinate - mark1Anchor.xCoordinate + mark2Pos.xOffset;
-			mark1Pos.yOffset =
-				mark2Anchor.yCoordinate - mark1Anchor.yCoordinate + mark2Pos.yOffset;
+			mark1Pos.xOffset = mark2Anchor.xCoordinate - mark1Anchor.xCoordinate;
+			mark1Pos.yOffset = mark2Anchor.yCoordinate - mark1Anchor.yCoordinate;
+			if (attachments) {
+				attachments.parents ??= new Int32Array(infos.length);
+				attachments.parents[i] = mark2Index + 1;
+			} else {
+				mark1Pos.xOffset += mark2Pos.xOffset;
+				mark1Pos.yOffset += mark2Pos.yOffset;
+			}
 
 			break;
 		}
@@ -2690,6 +2753,7 @@ function applyContextPosLookup(
 	hasMarks: boolean,
 	target = -1,
 	depth = 0,
+	attachments?: MarkAttachments,
 ): void {
 	const props = lookupProps(lookup);
 	const infos = buffer.infos;
@@ -2749,6 +2813,7 @@ function applyContextPosLookup(
 					hasMarks,
 					props,
 					depth,
+					attachments,
 				);
 				break;
 			}
@@ -2766,6 +2831,7 @@ function applyChainingContextPosLookup(
 	hasMarks: boolean,
 	target = -1,
 	depth = 0,
+	attachments?: MarkAttachments,
 ): void {
 	const props = lookupProps(lookup);
 	const infos = buffer.infos;
@@ -2828,6 +2894,7 @@ function applyChainingContextPosLookup(
 					hasMarks,
 					props,
 					depth,
+					attachments,
 				);
 				break;
 			}
@@ -3090,6 +3157,7 @@ function applyNestedPosLookups(
 	hasMarks: boolean,
 	parentFlag = 0,
 	depth = 0,
+	attachments?: MarkAttachments,
 ): void {
 	// A sequence index counts matched input glyphs, excluding skipped marks.
 	for (const record of lookupRecords) {
@@ -3120,6 +3188,7 @@ function applyNestedPosLookups(
 			hasMarks,
 			pos,
 			depth + 1,
+			attachments,
 		);
 	}
 }

@@ -134,3 +134,22 @@ test.skipIf(!(await Bun.file(khmer).exists()))(
 		]);
 	},
 );
+
+test.skipIf(!(await Bun.file(path).exists()))(
+	"a mark follows its parent when a later lookup moves the stack",
+	async () => {
+		const font = await Font.fromFile(path);
+		const out = shape(
+			font,
+			new UnicodeBuffer().addCodepoints([105, 0x36b, 0x362, 0x364]),
+			{ script: "latn" },
+		);
+		expect(out.infos.map((g) => g.glyphId)).toEqual([1768, 2918, 2908, 2753]);
+		expect(out.positions.map((p) => [p.xOffset, p.yOffset])).toEqual([
+			[0, 0],
+			[-129, 0],
+			[-113, 298],
+			[184, 918],
+		]);
+	},
+);
