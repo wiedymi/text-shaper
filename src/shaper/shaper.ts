@@ -279,61 +279,6 @@ function buildNextNonSkipArray(skip: SkipMarkers, length: number): Int32Array {
 	return next;
 }
 
-/**
- * Pre-computed base glyph index array for O(1) mark-to-base lookup.
- * baseIndex[i] = index of the base/ligature glyph for mark at position i, or -1.
- * Also returns whether any marks were found in the buffer.
- */
-/**
- * Quick check if buffer contains any mark glyphs.
- * This is O(n) but exits early on first mark found.
- */
-function hasAnyMarks(buffer: GlyphBuffer, font: Font): boolean {
-	if (!font.gdef) return false;
-	const classes = classesForFont(font);
-	const infos = buffer.infos;
-	const len = buffer.length;
-	for (let i = 0; i < len; i++) {
-		const info = infos[i];
-		if (!info) continue;
-		const cls = getCachedGlyphClass(font, info.glyphId, classes);
-		if (cls === GlyphClass.Mark) return true;
-	}
-	return false;
-}
-
-/**
- * Build base index array for mark positioning.
- * Only called when hasMarks is true.
- */
-function buildBaseIndexArray(
-	buffer: GlyphBuffer,
-	glyphClassCache: GlyphClassCache,
-	font: Font,
-): Int32Array {
-	const baseIndex = new Int32Array(buffer.infos.length);
-	baseIndex.fill(-1);
-
-	let lastBaseIndex = -1;
-
-	for (let i = 0; i < buffer.infos.length; i++) {
-		const info = buffer.infos[i];
-		if (!info) continue;
-
-		const cls = getCachedGlyphClass(font, info.glyphId, glyphClassCache);
-
-		if (cls === GlyphClass.Base || cls === 0 || cls === GlyphClass.Ligature) {
-			// This is a base or ligature, update the last base
-			lastBaseIndex = i;
-		} else if (cls === GlyphClass.Mark) {
-			// This is a mark, point to the last base
-			baseIndex[i] = lastBaseIndex;
-		}
-	}
-
-	return baseIndex;
-}
-
 // Reusable GlyphBuffer pool for shapeInto
 const _glyphBufferPool: GlyphBuffer[] = [];
 const MAX_POOL_SIZE = 8;
@@ -535,7 +480,7 @@ function normalizeCluster(
 	// Never sort an unbounded string. Decomposition can itself expand a mark.
 	if (end - start <= limit) {
 		const ordered = text.normalize("NFD");
-		if ([...ordered].length <= limit) {
+		if (ordered.length <= limit || [...ordered].length <= limit) {
 			const composed = ordered.normalize("NFC");
 			if (composed === text || canRender(font, composed)) return composed;
 			// A font can have a partial composition such as u with tilde,
@@ -1055,12 +1000,12 @@ function applySingleSubstLookup(
 	}
 
 	// WITH SKIP: Need to check each glyph
-	const skip = precomputeSkipMarkers(font, buffer, lookupProps(lookup));
+	const props = lookupProps(lookup);
 	for (let i = 0; i < len; i++) {
-		if (skip[i]) continue;
 		const info = infos[i]!;
 		// Fast digest check before expensive Coverage lookup
 		if (!maySubstitute(info, digest, featureMask)) continue;
+		if (shouldSkipGlyph(font, info.glyphId, props)) continue;
 		const replacement = applySingleSubst(lookup, info.glyphId);
 		if (replacement !== null) {
 			info.glyphId = replacement;
@@ -1193,11 +1138,7 @@ function applyLigatureSubstLookup(
 ): void {
 	const infos = buffer.infos;
 	const len = infos.length;
-	const skip =
-		lookup.flag && font.gdef
-			? precomputeSkipMarkers(font, buffer, lookupProps(lookup))
-			: null;
-
+	const props = lookupProps(lookup);
 	// Match only components required by a covered ligature. Keep indices as
 	// numbers so that a long paragraph cannot wrap a 16-bit scratch index.
 	nextGlyph: for (
@@ -1206,7 +1147,11 @@ function applyLigatureSubstLookup(
 		i++
 	) {
 		const info = infos[i];
-		if (!info || skip?.[i] || !maySubstitute(info, lookup.digest, featureMask))
+		if (
+			!info ||
+			!maySubstitute(info, lookup.digest, featureMask) ||
+			(props && shouldSkipGlyph(font, info.glyphId, props))
+		)
 			continue;
 		for (const subtable of lookup.subtables) {
 			const index = subtable.coverage.get(info.glyphId);
@@ -1217,7 +1162,12 @@ function applyLigatureSubstLookup(
 			nextLigature: for (const ligature of set.ligatures) {
 				let end = i + 1;
 				for (const id of ligature.componentGlyphIds) {
-					while (end < len && (skip?.[end] || buffer.isDeleted(end))) end++;
+					while (
+						end < len &&
+						(buffer.isDeleted(end) ||
+							(props && shouldSkipGlyph(font, infos[end]!.glyphId, props)))
+					)
+						end++;
 					if (end >= len || infos[end]?.glyphId !== id) continue nextLigature;
 					end++;
 				}
@@ -1240,7 +1190,7 @@ function applyLigatureSubstLookup(
 				let component = 0;
 				for (let j = i + 1; j < end; j++) {
 					if (buffer.isDeleted(j)) continue;
-					if (skip?.[j]) {
+					if (props && shouldSkipGlyph(font, infos[j]!.glyphId, props)) {
 						buffer.ligatureComponents ??= new Map();
 						buffer.ligatureComponents.set(infos[j]!, component);
 						continue;
@@ -1276,20 +1226,14 @@ function applyContextSubstLookup(
 
 	const digest = lookup.digest;
 
-	// Pre-compute skip markers only if needed
-	let skip: Uint8Array | null = null;
-	if (props !== 0 && font.gdef !== null) {
-		skip = precomputeSkipMarkers(font, buffer, props);
-	}
-
 	// Context substitution - matches input sequence and applies nested lookups
 	const subtables = lookup.subtables;
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
 		if (!info || buffer.isDeleted(i)) continue;
-		if (skip?.[i]) continue;
 		// Fast digest check before expensive Coverage lookup
 		if (!maySubstitute(info, digest, featureMask)) continue;
+		if (props && shouldSkipGlyph(font, info.glyphId, props)) continue;
 
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
@@ -1307,10 +1251,9 @@ function applyContextSubstLookup(
 
 			if (lookupRecords) {
 				const before = infos.length;
-				applyNestedLookups(font, buffer, i, lookupRecords, plan, added, skip);
+				applyNestedLookups(font, buffer, i, lookupRecords, plan, added, props);
 				if (infos.length > before) {
 					i += infos.length - before;
-					if (skip) skip = precomputeSkipMarkers(font, buffer, props);
 				}
 				break;
 			}
@@ -1364,27 +1307,20 @@ function applyChainingContextSubstLookup(
 
 	const digest = lookup.digest;
 
-	// Pre-compute skip markers only if needed
-	let skip: Uint8Array | null = null;
-	if (props !== 0 && font.gdef !== null) {
-		skip = precomputeSkipMarkers(font, buffer, props);
-	}
-
 	const indexMap = candidates(lookup);
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
 		if (
 			!info ||
 			!maySubstitute(info, digest, featureMask) ||
-			skip?.[i] ||
+			(props && shouldSkipGlyph(font, info.glyphId, props)) ||
 			buffer.isDeleted(i)
 		)
 			continue;
 
-		const subtables =
-			indexMap && !(skip && shouldSkipGlyph(font, info.glyphId, props))
-				? applicable(indexMap, lookup, info.glyphId)
-				: lookup.subtables;
+		const subtables = indexMap
+			? applicable(indexMap, lookup, info.glyphId)
+			: lookup.subtables;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			let lookupRecords: SequenceLookupRecord[] | null = null;
@@ -1401,10 +1337,9 @@ function applyChainingContextSubstLookup(
 
 			if (lookupRecords) {
 				const before = infos.length;
-				applyNestedLookups(font, buffer, i, lookupRecords, plan, added, skip);
+				applyNestedLookups(font, buffer, i, lookupRecords, plan, added, props);
 				if (infos.length > before) {
 					i += infos.length - before;
-					if (skip) skip = precomputeSkipMarkers(font, buffer, props);
 				}
 				break;
 			}
@@ -1811,7 +1746,7 @@ function applyNestedLookups(
 	lookupRecords: Array<{ sequenceIndex: number; lookupListIndex: number }>,
 	plan: ShapePlan,
 	added?: SetDigest,
-	skip?: Uint8Array | null,
+	parentProps = 0,
 ): void {
 	for (const record of lookupRecords) {
 		const lookup = plan.gsubLookupMap.get(record.lookupListIndex)?.lookup;
@@ -1819,7 +1754,12 @@ function applyNestedLookups(
 		for (let n = 0; n < record.sequenceIndex && pos < buffer.length; n++) {
 			do {
 				pos++;
-			} while (skip?.[pos] || buffer.isDeleted(pos));
+			} while (
+				pos < buffer.length &&
+				(buffer.isDeleted(pos) ||
+					(parentProps &&
+						shouldSkipGlyph(font, buffer.infos[pos]!.glyphId, parentProps)))
+			);
 		}
 		const info = buffer.infos[pos];
 		if (
@@ -1915,38 +1855,50 @@ function getCachedGlyphClass(
 // A child mark may be positioned before another lookup moves its parent.
 // Allocate the links only when a stack actually forms. Zero means no parent.
 interface MarkAttachments {
+	indices: number[];
 	parents?: Int32Array;
 }
 
 function applyGpos(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
-	// Build buffer digest for fast lookup skipping
-	const bufferDigest = SetDigest.forBuffer(buffer.length);
+	// Index bases while building the lookup digest. Allocate only when
+	// the first mark appears. A non-mark always has a negative base index.
 	const infos = buffer.infos;
-	const len = buffer.length;
+	const len = infos.length;
+	const bufferDigest = SetDigest.forBuffer(len);
+	const gdef = font.gdef;
+	const glyphClassCache = gdef ? classesForFont(font) : _emptyGlyphClassCache;
+	let baseIndexArray = _emptyBaseIndex;
+	let lastBase = -1,
+		lastMark = -2;
+	let attachments: MarkAttachments | undefined;
 	for (let i = 0; i < len; i++) {
-		bufferDigest.add(infos[i]!.glyphId);
+		const id = infos[i]!.glyphId;
+		bufferDigest.add(id);
+		if (!gdef) continue;
+		const cls = glyphClassCache[id]
+			? glyphClassCache[id]! - 1
+			: getCachedGlyphClass(font, id, glyphClassCache);
+		if (cls === GlyphClass.Mark) {
+			if (lastMark < 0) baseIndexArray = new Int32Array(len).fill(-1);
+			baseIndexArray[i] = lastBase;
+			if (lastMark === i - 1) {
+				attachments ??= { indices: [] };
+				attachments.indices.push(i);
+			}
+			lastMark = i;
+		} else if (
+			cls === 0 ||
+			cls === GlyphClass.Base ||
+			cls === GlyphClass.Ligature
+		)
+			lastBase = i;
 	}
-
-	// Quick check for marks - avoid expensive base index build for simple Latin text
-	const hasMarks = hasAnyMarks(buffer, font);
-
-	// Only build base index and glyph class cache if we have marks
-	// This saves ~0.4μs per call for simple Latin text
-	let baseIndexArray: Int16Array | Int32Array;
-	let glyphClassCache: GlyphClassCache;
-	if (hasMarks) {
-		glyphClassCache = classesForFont(font);
-		baseIndexArray = buildBaseIndexArray(buffer, glyphClassCache, font);
-	} else {
-		// Provide empty placeholders - these won't be used since hasMarks is false
-		baseIndexArray = _emptyBaseIndex;
-		glyphClassCache = _emptyGlyphClassCache;
-	}
-
-	const attachments: MarkAttachments | undefined = hasMarks ? {} : undefined;
+	const hasMarks = lastMark >= 0;
 	const lookups = plan.gposLookups;
 	for (let i = 0; i < lookups.length; i++) {
 		const entry = lookups[i]!;
+		if (!attachments && entry.lookup.type === GposLookupType.MarkToMark)
+			continue;
 		// Skip entire lookup if no glyph in buffer could match
 		if (!bufferDigest.mayIntersect(entry.lookup.digest)) continue;
 
@@ -1967,7 +1919,7 @@ function applyGpos(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
 	if (parents) {
 		// Each parent precedes its child. A single forward pass resolves
 		// chains of any depth without recursion.
-		for (let i = 1; i < len; i++) {
+		for (const i of attachments!.indices) {
 			const parent = parents[i]! - 1;
 			if (parent < 0) continue;
 			const pos = buffer.positions[i]!;
@@ -1980,7 +1932,7 @@ function applyGpos(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
 
 // Empty placeholders for non-mark text to avoid allocation
 const _emptyBaseIndex = new Int32Array(0);
-const _emptyGlyphClassCache: GlyphClassCache = new Uint8Array();
+const _emptyGlyphClassCache = new Uint8Array();
 
 function applyGposLookup(
 	font: Font,
@@ -2013,7 +1965,6 @@ function applyGposLookup(
 				font,
 				buffer,
 				lookup,
-				glyphClassCache,
 				baseIndexArray,
 				plan.direction,
 				target,
@@ -2481,7 +2432,6 @@ function applyMarkBasePosLookup(
 	font: Font,
 	buffer: GlyphBuffer,
 	lookup: MarkBasePosLookup,
-	glyphClassCache: GlyphClassCache,
 	baseIndexArray: Int16Array | Int32Array,
 	direction: "ltr" | "rtl",
 	target = -1,
@@ -2505,12 +2455,7 @@ function applyMarkBasePosLookup(
 		// Fast digest check before expensive glyph class lookup
 		if (!digest.mayHave(markInfo.glyphId)) continue;
 
-		// Must be a mark glyph
-		if (
-			getCachedGlyphClass(font, markInfo.glyphId, glyphClassCache) !==
-				GlyphClass.Mark ||
-			(props && font.gdef && skipMark(font.gdef, markInfo.glyphId, props))
-		)
+		if (props && font.gdef && skipMark(font.gdef, markInfo.glyphId, props))
 			continue;
 
 		const baseInfo = infos[baseIndex];
@@ -2585,11 +2530,7 @@ function applyMarkLigaturePosLookup(
 		// Fast digest check before expensive glyph class lookup
 		if (!digest.mayHave(markInfo.glyphId)) continue;
 
-		if (
-			getCachedGlyphClass(font, markInfo.glyphId, glyphClassCache) !==
-				GlyphClass.Mark ||
-			(props && font.gdef && skipMark(font.gdef, markInfo.glyphId, props))
-		)
+		if (props && font.gdef && skipMark(font.gdef, markInfo.glyphId, props))
 			continue;
 
 		const ligInfo = infos[ligIndex];
@@ -2658,8 +2599,12 @@ function applyMarkMarkPosLookup(
 	const positions = buffer.positions;
 	const subtables = lookup.subtables;
 
-	const end = target < 0 ? infos.length : target + 1;
-	for (let i = target < 0 ? 0 : target; i < end; i++) {
+	// Only an adjacent pair of marks can start a stack. The index was
+	// built once while classifying glyphs, independently of lookup filters.
+	const indices = target < 0 ? attachments?.indices : undefined;
+	const end = target < 0 ? (indices?.length ?? infos.length) : target + 1;
+	for (let n = target < 0 ? 0 : target; n < end; n++) {
+		const i = indices ? indices[n]! : n;
 		const mark1Info = infos[i];
 		if (!mark1Info) continue;
 
@@ -2667,8 +2612,9 @@ function applyMarkMarkPosLookup(
 		if (!digest.mayHave(mark1Info.glyphId)) continue;
 
 		if (
-			getCachedGlyphClass(font, mark1Info.glyphId, glyphClassCache) !==
-				GlyphClass.Mark ||
+			(!indices &&
+				getCachedGlyphClass(font, mark1Info.glyphId, glyphClassCache) !==
+					GlyphClass.Mark) ||
 			(props && font.gdef && skipMark(font.gdef, mark1Info.glyphId, props))
 		)
 			continue;
@@ -2680,8 +2626,9 @@ function applyMarkMarkPosLookup(
 			const prev = infos[mark2Index];
 			if (
 				!prev ||
-				getCachedGlyphClass(font, prev.glyphId, glyphClassCache) !==
-					GlyphClass.Mark
+				((!indices || mark2Index !== i - 1) &&
+					getCachedGlyphClass(font, prev.glyphId, glyphClassCache) !==
+						GlyphClass.Mark)
 			) {
 				mark2Index = -1;
 				break;
@@ -2761,19 +2708,13 @@ function applyContextPosLookup(
 	const digest = lookup.digest;
 	const subtables = lookup.subtables;
 
-	// Pre-compute skip markers only if needed
-	let skip: Uint8Array | null = null;
-	if (target < 0 && props !== 0 && font.gdef !== null) {
-		skip = precomputeSkipMarkers(font, buffer, props);
-	}
-
 	const end = target < 0 ? infos.length : target + 1;
 	for (let i = target < 0 ? 0 : target; i < end; i++) {
 		const info = infos[i];
 		if (!info) continue;
-		if (skip?.[i]) continue;
 		// Fast digest check before expensive Coverage lookup
 		if (!digest.mayHave(info.glyphId)) continue;
+		if (props && shouldSkipGlyph(font, info.glyphId, props)) continue;
 
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
@@ -2839,19 +2780,13 @@ function applyChainingContextPosLookup(
 	const digest = lookup.digest;
 	const indexMap = target < 0 ? candidates(lookup) : null;
 
-	// Pre-compute skip markers only if needed
-	let skip: Uint8Array | null = null;
-	if (target < 0 && props !== 0 && font.gdef !== null) {
-		skip = precomputeSkipMarkers(font, buffer, props);
-	}
-
 	const end = target < 0 ? infos.length : target + 1;
 	for (let i = target < 0 ? 0 : target; i < end; i++) {
 		const info = infos[i];
 		if (!info) continue;
-		if (skip?.[i]) continue;
 		// Fast digest check before expensive Coverage lookup
 		if (!digest.mayHave(info.glyphId)) continue;
+		if (props && shouldSkipGlyph(font, info.glyphId, props)) continue;
 
 		const subtables = indexMap
 			? applicable(indexMap, lookup, info.glyphId)

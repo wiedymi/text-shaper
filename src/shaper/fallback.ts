@@ -19,7 +19,9 @@ function hasAnyMarks(infos: GlyphInfo[]): boolean {
 			if (cp >= 0x0300 && cp < 0x0370) return true; // Latin combining
 			continue;
 		}
-		if (cp >= 0x309b) {
+		if (cp >= 0x1e00) {
+			if (cp >= 0x302a && cp < 0x3030) return true; // Hangul combining
+			if (cp >= 0x3099 && cp < 0x309b) return true; // Kana voicing
 			if (cp >= 0xfe20 && cp < 0xfe30) return true; // Combining Half Marks
 			continue;
 		}
@@ -41,8 +43,6 @@ function hasAnyMarks(infos: GlyphInfo[]): boolean {
 		if (cp >= 0x1037 && cp < 0x103b) return true; // Myanmar marks
 		if (cp >= 0x1ab0 && cp < 0x1b00) return true; // Combining Extended
 		if (cp >= 0x1dc0 && cp < 0x1e00) return true; // Combining Supplement
-		if (cp >= 0x302a && cp < 0x3030) return true; // Hangul combining
-		if (cp >= 0x3099 && cp < 0x309b) return true; // Kana voicing
 	}
 	return false;
 }

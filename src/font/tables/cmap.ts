@@ -215,9 +215,12 @@ function cacheLookup(search: (cp: number) => GlyphId | undefined) {
 	const keys = new Uint32Array(512),
 		values = new Uint32Array(512);
 	return (cp: number): GlyphId | undefined => {
-		if (!Number.isInteger(cp) || cp > 0x10ffff) return search(cp);
 		const slot = cp & 511;
-		if (keys[slot] === cp) return values[slot] ? values[slot]! - 1 : undefined;
+		if (keys[slot] === cp) {
+			const stored = values[slot]!;
+			return stored === 0 ? undefined : stored - 1;
+		}
+		if (!Number.isInteger(cp) || cp > 0x10ffff) return search(cp);
 		const glyph = search(cp);
 		if (glyph === undefined || glyph < 0xffffffff) {
 			keys[slot] = cp;
