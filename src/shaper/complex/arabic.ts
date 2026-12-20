@@ -420,13 +420,17 @@ function resolveJoining(infos: GlyphInfo[], actions?: JoiningAction[]): void {
 	let canJoinNext = false;
 	let joinedBefore = false;
 	const n = infos.length;
-	for (let i = 0; i < n; i++) {
+	// A non-joining prefix cannot affect the first letter.
+	let i = 0;
+	if (actions) {
+		while (i < n && infos[i]!.codepoint < ARABIC_START) i++;
+	} else {
+		while (i < n && infos[i]!.codepoint < ARABIC_START)
+			infos[i++]!.mask &= 0xfffffff0;
+	}
+	for (; i < n; i++) {
 		const info = infos[i]!;
 		if (!actions) info.mask &= 0xfffffff0;
-		if (info.codepoint < ARABIC_START) {
-			canJoinNext = false;
-			continue;
-		}
 		const type = getJoiningTypeNumeric(info.codepoint);
 		if (type === JT_NON_JOINING) {
 			canJoinNext = false;
