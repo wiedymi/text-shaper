@@ -414,7 +414,21 @@ function reconstructGlyfLoca(
 	const glyphIdx = { value: 0 };
 	const compositeIdx = { value: 0 };
 	const bboxIdx = { value: 0 };
-	const instructionIdx = { value: 0 };
+	let instructionOffset = 0;
+
+	// WOFF2 section 5.1 uses the same pair of streams for both glyph types.
+	function readInstructions(): Uint8Array {
+		const length = read255UInt16(glyphStream, glyphIdx);
+		if (glyphIdx.value > glyphStream.length) {
+			throw new Error("Truncated WOFF2 instruction length");
+		}
+		const start = instructionOffset;
+		instructionOffset += length;
+		if (instructionOffset > instructionStream.length) {
+			throw new Error("Truncated WOFF2 instruction stream");
+		}
+		return instructionStream.subarray(start, instructionOffset);
+	}
 
 	// First pass: calculate glyf size
 	const glyphOffsets: number[] = [0];
@@ -448,8 +462,7 @@ function reconstructGlyfLoca(
 				glyphIdx,
 				bboxData,
 				bboxIdx,
-				instructionStream,
-				instructionIdx,
+				readInstructions,
 				hasBbox,
 			);
 			glyphParts.push(glyphData);
@@ -462,8 +475,7 @@ function reconstructGlyfLoca(
 				compositeIdx,
 				bboxData,
 				bboxIdx,
-				instructionStream,
-				instructionIdx,
+				readInstructions,
 				hasBbox,
 			);
 			glyphParts.push(glyphData);
@@ -507,8 +519,7 @@ function reconstructSimpleGlyph(
 	glyphIdx: { value: number },
 	bboxStream: Uint8Array,
 	bboxIdx: { value: number },
-	instructionStream: Uint8Array,
-	instructionIdx: { value: number },
+	readInstructions: () => Uint8Array,
 	hasBbox: boolean,
 ): Uint8Array {
 	// Read endpoints
@@ -553,13 +564,8 @@ function reconstructSimpleGlyph(
 		}
 	}
 
-	// Read instructions - length is read from glyphStream using 255UInt16 encoding
-	const instructionLength = read255UInt16(glyphStream, glyphIdx);
-	const instructions = instructionStream.slice(
-		instructionIdx.value,
-		instructionIdx.value + instructionLength,
-	);
-	instructionIdx.value += instructionLength;
+	const instructions = readInstructions();
+	const instructionLength = instructions.length;
 
 	// Encode glyph in TrueType format
 	// Convert absolute coords to deltas and encode
@@ -668,8 +674,7 @@ function reconstructCompositeGlyph(
 	compositeIdx: { value: number },
 	bboxStream: Uint8Array,
 	bboxIdx: { value: number },
-	instructionStream: Uint8Array,
-	instructionIdx: { value: number },
+	readInstructions: () => Uint8Array,
 	hasBbox: boolean,
 ): Uint8Array {
 	const parts: number[] = [];
@@ -738,16 +743,14 @@ function reconstructCompositeGlyph(
 		if (flags & 0x0100) hasInstructions = true;
 	}
 
-	// Instructions
-	if (hasInstructions) {
-		const instrLen = read255UInt16(instructionStream, instructionIdx);
-		parts.push((instrLen >> 8) & 0xff, instrLen & 0xff);
-		for (let i = 0; i < instrLen; i++) {
-			parts.push(instructionStream[instructionIdx.value++]);
-		}
-	}
+	if (!hasInstructions) return Uint8Array.from(parts);
 
-	return new Uint8Array(parts);
+	const instructions = readInstructions();
+	const data = new Uint8Array(parts.length + 2 + instructions.length);
+	data.set(parts);
+	writeUint16BE(data, parts.length, instructions.length);
+	data.set(instructions, parts.length + 2);
+	return data;
 }
 
 /** Convert WOFF2 to SFNT */
