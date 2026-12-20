@@ -207,7 +207,7 @@ export function preprocessKhmer(
 		const orphan =
 			insertCircle &&
 			cp >= 0x17b6 &&
-			cp <= 0x17c5 &&
+			(cp <= 0x17d3 || cp === 0x17dd) &&
 			previous !== 0x25cc &&
 			(previous < 0x1780 || previous > 0x17d2);
 		if (split || orphan) {

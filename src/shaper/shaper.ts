@@ -408,6 +408,26 @@ function fallbackKerningEnabled(features: ShapeFeature[]): boolean {
 	return true;
 }
 
+// A run can start inside a syllable, even without BeginningOfText.
+// An ordinary combining mark needs a base only at the start of the text.
+function needsDottedCircle(buffer: UnicodeBuffer, script: string): boolean {
+	const first = buffer.codepoints[0];
+	if (
+		first === undefined ||
+		first < 0x300 ||
+		first > 0x10ffff ||
+		buffer.flags & BufferFlags.DoNotInsertDottedCircle
+	)
+		return false;
+	const beginning =
+		buffer.flags & BufferFlags.BeginningOfText && !buffer.preContext.length;
+	if (!beginning && !isIndic(first) && !isMyanmar(first)) return false;
+	return (
+		markCached(first) &&
+		(!!beginning || getScriptTag(getScript(first)) === script)
+	);
+}
+
 function shapeBuffer(
 	fontLike: FontLike,
 	buffer: UnicodeBuffer,
@@ -477,6 +497,18 @@ function shapeBuffer(
 			!!font.glyphId(0x25cc),
 			!!font.glyphId(0x17c1),
 		);
+	// Khmer handles orphan marks before splitting vowels. Avoid inserting a
+	// second base when preprocessing has already supplied one.
+	if (
+		input.codepoints[0] === buffer.codepoints[0] &&
+		needsDottedCircle(buffer, script) &&
+		font.glyphId(0x25cc)
+	) {
+		input = {
+			codepoints: [0x25cc, ...input.codepoints],
+			clusters: [input.clusters[0]!, ...input.clusters],
+		};
+	}
 	// The pooled initializer owns its loop, so keep the full check for reused buffers.
 	let mayHaveSelectors = reuse;
 	if (reuse) {

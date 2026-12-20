@@ -267,7 +267,7 @@ export function reorderMyanmar(infos: GlyphInfo[]): void {
 		}
 		const cat = getMyanmarCategory(info.codepoint);
 
-		if (cat !== MyanmarCategory.Consonant) {
+		if (cat !== MyanmarCategory.Consonant && info.codepoint !== 0x25cc) {
 			i++;
 			continue;
 		}
