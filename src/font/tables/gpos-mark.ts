@@ -109,6 +109,7 @@ export interface MarkMarkPosSubtable {
 // Parsing functions
 
 export function parseAnchor(reader: Reader): Anchor {
+	reader.ensureRemaining(6);
 	const format = reader.uint16();
 	const xCoordinate = reader.int16();
 	const yCoordinate = reader.int16();
@@ -116,8 +117,10 @@ export function parseAnchor(reader: Reader): Anchor {
 	const anchor: Anchor = { xCoordinate, yCoordinate };
 
 	if (format === 2) {
+		reader.ensureRemaining(2);
 		anchor.anchorPoint = reader.uint16();
 	} else if (format === 3) {
+		reader.ensureRemaining(4);
 		anchor.xDeviceOffset = reader.uint16();
 		anchor.yDeviceOffset = reader.uint16();
 	}
@@ -131,27 +134,36 @@ export function parseAnchorAt(reader: Reader, offset: number): Anchor | null {
 }
 
 export function parseMarkArray(reader: Reader): MarkArray {
+	reader.ensureRemaining(2);
 	const markCount = reader.uint16();
-	const markRecords: MarkRecord[] = [];
-
-	const recordData: Array<{ markClass: uint16; anchorOffset: uint16 }> = [];
+	reader.ensureRemaining(markCount * 4);
+	const markRecords: MarkRecord[] = new Array(markCount);
 	for (let i = 0; i < markCount; i++) {
-		recordData.push({
-			markClass: reader.uint16(),
-			anchorOffset: reader.uint16(),
-		});
+		const markClass = reader.uint16();
+		const markAnchor = parseAnchor(reader.sliceFrom(reader.offset16()));
+		markRecords[i] = { markClass, markAnchor };
 	}
-
-	for (let i = 0; i < recordData.length; i++) {
-		const data = recordData[i]!;
-		const markAnchor = parseAnchor(reader.sliceFrom(data.anchorOffset));
-		markRecords.push({
-			markClass: data.markClass,
-			markAnchor,
-		});
-	}
-
 	return { markRecords };
+}
+
+// Each row contains one offset per mark class. Offsets are relative
+// to the array, so reading an anchor need not advance the row cursor.
+function parseAnchorRows<T>(
+	reader: Reader,
+	classes: number,
+	record: (anchors: (Anchor | null)[]) => T,
+): T[] {
+	reader.ensureRemaining(2);
+	const count = reader.uint16();
+	reader.ensureRemaining(count * classes * 2);
+	const rows: T[] = new Array(count);
+	for (let i = 0; i < count; i++) {
+		const anchors: (Anchor | null)[] = new Array(classes);
+		for (let j = 0; j < classes; j++)
+			anchors[j] = parseAnchorAt(reader, reader.offset16());
+		rows[i] = record(anchors);
+	}
+	return rows;
 }
 
 export function parseCursivePos(
@@ -163,32 +175,22 @@ export function parseCursivePos(
 	for (let i = 0; i < subtableOffsets.length; i++) {
 		const offset = subtableOffsets[i]!;
 		const r = reader.sliceFrom(offset);
+		r.ensureRemaining(2);
 		const format = r.uint16();
 
 		if (format === 1) {
+			r.ensureRemaining(4);
 			const coverageOffset = r.offset16();
 			const entryExitCount = r.uint16();
 
-			const entryExitData: Array<{ entryOffset: uint16; exitOffset: uint16 }> =
-				[];
-			for (let j = 0; j < entryExitCount; j++) {
-				entryExitData.push({
-					entryOffset: r.uint16(),
-					exitOffset: r.uint16(),
-				});
-			}
-
+			r.ensureRemaining(entryExitCount * 4);
 			const coverage = parseCoverageAt(r, coverageOffset);
-			const entryExitRecords: EntryExitRecord[] = [];
-
-			for (let j = 0; j < entryExitData.length; j++) {
-				const data = entryExitData[j]!;
-				entryExitRecords.push({
-					entryAnchor: parseAnchorAt(r, data.entryOffset),
-					exitAnchor: parseAnchorAt(r, data.exitOffset),
-				});
+			const entryExitRecords: EntryExitRecord[] = new Array(entryExitCount);
+			for (let j = 0; j < entryExitCount; j++) {
+				const entryAnchor = parseAnchorAt(r, r.offset16());
+				const exitAnchor = parseAnchorAt(r, r.offset16());
+				entryExitRecords[j] = { entryAnchor, exitAnchor };
 			}
-
 			subtables.push({ coverage, entryExitRecords });
 		}
 	}
@@ -205,9 +207,11 @@ export function parseMarkBasePos(
 	for (let i = 0; i < subtableOffsets.length; i++) {
 		const offset = subtableOffsets[i]!;
 		const r = reader.sliceFrom(offset);
+		r.ensureRemaining(2);
 		const format = r.uint16();
 
 		if (format === 1) {
+			r.ensureRemaining(10);
 			const markCoverageOffset = r.offset16();
 			const baseCoverageOffset = r.offset16();
 			const markClassCount = r.uint16();
@@ -218,31 +222,11 @@ export function parseMarkBasePos(
 			const baseCoverage = parseCoverageAt(r, baseCoverageOffset);
 			const markArray = parseMarkArray(r.sliceFrom(markArrayOffset));
 
-			// Parse base array
-			const baseArrayReader = r.sliceFrom(baseArrayOffset);
-			const baseCount = baseArrayReader.uint16();
-			const baseArray: BaseRecord[] = [];
-
-			// Read anchor offsets first
-			const baseRecordData: Array<uint16[]> = [];
-			for (let j = 0; j < baseCount; j++) {
-				const anchorOffsets: uint16[] = [];
-				for (let k = 0; k < markClassCount; k++) {
-					anchorOffsets.push(baseArrayReader.uint16());
-				}
-				baseRecordData.push(anchorOffsets);
-			}
-
-			// Parse anchors
-			for (let j = 0; j < baseRecordData.length; j++) {
-				const anchorOffsets = baseRecordData[j]!;
-				const baseAnchors: (Anchor | null)[] = [];
-				for (let k = 0; k < anchorOffsets.length; k++) {
-					const anchorOffset = anchorOffsets[k]!;
-					baseAnchors.push(parseAnchorAt(baseArrayReader, anchorOffset));
-				}
-				baseArray.push({ baseAnchors });
-			}
+			const baseArray = parseAnchorRows(
+				r.sliceFrom(baseArrayOffset),
+				markClassCount,
+				(baseAnchors) => ({ baseAnchors }),
+			);
 
 			subtables.push({
 				markCoverage,
@@ -266,9 +250,11 @@ export function parseMarkLigaturePos(
 	for (let i = 0; i < subtableOffsets.length; i++) {
 		const offset = subtableOffsets[i]!;
 		const r = reader.sliceFrom(offset);
+		r.ensureRemaining(2);
 		const format = r.uint16();
 
 		if (format === 1) {
+			r.ensureRemaining(10);
 			const markCoverageOffset = r.offset16();
 			const ligatureCoverageOffset = r.offset16();
 			const markClassCount = r.uint16();
@@ -281,38 +267,18 @@ export function parseMarkLigaturePos(
 
 			// Parse ligature array
 			const ligArrayReader = r.sliceFrom(ligatureArrayOffset);
+			ligArrayReader.ensureRemaining(2);
 			const ligatureCount = ligArrayReader.uint16();
-			const ligatureAttachOffsets = ligArrayReader.uint16Array(ligatureCount);
-
-			const ligatureArray: LigatureAttach[] = [];
-			for (let j = 0; j < ligatureAttachOffsets.length; j++) {
-				const ligAttachOffset = ligatureAttachOffsets[j]!;
-				const ligAttachReader = ligArrayReader.sliceFrom(ligAttachOffset);
-				const componentCount = ligAttachReader.uint16();
-
-				const componentRecords: ComponentRecord[] = [];
-				// Read all anchor offsets first
-				const componentData: Array<uint16[]> = [];
-				for (let k = 0; k < componentCount; k++) {
-					const anchorOffsets: uint16[] = [];
-					for (let l = 0; l < markClassCount; l++) {
-						anchorOffsets.push(ligAttachReader.uint16());
-					}
-					componentData.push(anchorOffsets);
-				}
-
-				// Parse anchors
-				for (let k = 0; k < componentData.length; k++) {
-					const anchorOffsets = componentData[k]!;
-					const ligatureAnchors: (Anchor | null)[] = [];
-					for (let l = 0; l < anchorOffsets.length; l++) {
-						const anchorOffset = anchorOffsets[l]!;
-						ligatureAnchors.push(parseAnchorAt(ligAttachReader, anchorOffset));
-					}
-					componentRecords.push({ ligatureAnchors });
-				}
-
-				ligatureArray.push({ componentRecords });
+			ligArrayReader.ensureRemaining(ligatureCount * 2);
+			const ligatureArray: LigatureAttach[] = new Array(ligatureCount);
+			for (let j = 0; j < ligatureCount; j++) {
+				const attachment = ligArrayReader.sliceFrom(ligArrayReader.offset16());
+				const componentRecords = parseAnchorRows(
+					attachment,
+					markClassCount,
+					(ligatureAnchors) => ({ ligatureAnchors }),
+				);
+				ligatureArray[j] = { componentRecords };
 			}
 
 			subtables.push({
@@ -337,9 +303,11 @@ export function parseMarkMarkPos(
 	for (let i = 0; i < subtableOffsets.length; i++) {
 		const offset = subtableOffsets[i]!;
 		const r = reader.sliceFrom(offset);
+		r.ensureRemaining(2);
 		const format = r.uint16();
 
 		if (format === 1) {
+			r.ensureRemaining(10);
 			const mark1CoverageOffset = r.offset16();
 			const mark2CoverageOffset = r.offset16();
 			const markClassCount = r.uint16();
@@ -350,31 +318,11 @@ export function parseMarkMarkPos(
 			const mark2Coverage = parseCoverageAt(r, mark2CoverageOffset);
 			const mark1Array = parseMarkArray(r.sliceFrom(mark1ArrayOffset));
 
-			// Parse mark2 array
-			const mark2ArrayReader = r.sliceFrom(mark2ArrayOffset);
-			const mark2Count = mark2ArrayReader.uint16();
-			const mark2Array: Mark2Record[] = [];
-
-			// Read anchor offsets
-			const mark2Data: Array<uint16[]> = [];
-			for (let j = 0; j < mark2Count; j++) {
-				const anchorOffsets: uint16[] = [];
-				for (let k = 0; k < markClassCount; k++) {
-					anchorOffsets.push(mark2ArrayReader.uint16());
-				}
-				mark2Data.push(anchorOffsets);
-			}
-
-			// Parse anchors
-			for (let j = 0; j < mark2Data.length; j++) {
-				const anchorOffsets = mark2Data[j]!;
-				const mark2Anchors: (Anchor | null)[] = [];
-				for (let k = 0; k < anchorOffsets.length; k++) {
-					const anchorOffset = anchorOffsets[k]!;
-					mark2Anchors.push(parseAnchorAt(mark2ArrayReader, anchorOffset));
-				}
-				mark2Array.push({ mark2Anchors });
-			}
+			const mark2Array = parseAnchorRows(
+				r.sliceFrom(mark2ArrayOffset),
+				markClassCount,
+				(mark2Anchors) => ({ mark2Anchors }),
+			);
 
 			subtables.push({
 				mark1Coverage,

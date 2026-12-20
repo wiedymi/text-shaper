@@ -1,3 +1,11 @@
+import {
+	parseMarkBasePos,
+	parseMarkLigaturePos,
+	parseMarkMarkPos,
+	parseMarkArray,
+	parseAnchor,
+	parseCursivePos,
+} from "../../../src/font/tables/gpos-mark.ts";
 import { expect, test } from "bun:test";
 import { Reader } from "../../../src/font/binary/reader.ts";
 import { __testing } from "../../../src/font/tables/gpos.ts";
@@ -35,4 +43,44 @@ test("device offsets in pair records stay relative to the pair set", () => {
 		},
 		value2: {},
 	});
+});
+
+test("mark anchors and arrays stay within the declared table", () => {
+	// The backing buffer contains the rest of each truncated record.
+	expect(() => parseMarkArray(words([1, 0, 6, 1, 25, 45], 10))).toThrow();
+	expect(() => parseMarkArray(words([1, 0, 6, 1, 25, 45], 4))).toThrow();
+	expect(() => parseAnchor(words([2, 25, 45, 1], 6))).toThrow();
+	expect(() => parseAnchor(words([3, 25, 45, 8, 10], 8))).toThrow();
+	expect(() =>
+		parseCursivePos(words([1, 10, 1, 0, 0, 1, 1, 12], 8), [0]),
+	).toThrow();
+});
+
+test("anchor matrices keep null cells and reject a truncated final row", () => {
+	// Header, two coverage tables, a mark array, then two rows of two offsets.
+	const data = [
+		1, 12, 18, 2, 24, 36, 1, 1, 5, 1, 1, 6, 1, 0, 6, 1, 10, -10, 2, 0, 10, 10,
+		0, 1, 25, -25,
+	];
+	for (const parse of [parseMarkBasePos, parseMarkMarkPos]) {
+		expect(() => parse(words(data, 44), [0])).toThrow();
+	}
+	const anchor = { xCoordinate: 25, yCoordinate: -25 };
+	expect(parseMarkBasePos(words(data), [0])[0]!.baseArray).toEqual([
+		{ baseAnchors: [null, anchor] },
+		{ baseAnchors: [anchor, null] },
+	]);
+	expect(parseMarkMarkPos(words(data), [0])[0]!.mark2Array).toEqual([
+		{ mark2Anchors: [null, anchor] },
+		{ mark2Anchors: [anchor, null] },
+	]);
+	const ligature = [...data.slice(0, 18), 1, 4, ...data.slice(18)];
+	expect(
+		parseMarkLigaturePos(words(ligature), [0])[0]!.ligatureArray[0]!
+			.componentRecords,
+	).toEqual([
+		{ ligatureAnchors: [null, anchor] },
+		{ ligatureAnchors: [anchor, null] },
+	]);
+	expect(() => parseMarkLigaturePos(words(ligature, 48), [0])).toThrow();
 });
