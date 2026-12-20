@@ -186,22 +186,11 @@ export function applyFallbackKerning(
 		if (class1 === GlyphClass.Mark || class2 === GlyphClass.Mark) continue;
 
 		// Get kerning from kern table
-		const kernValue = getKernValueFromTable(font, info1.glyphId, info2.glyphId);
+		const kernValue = getKernValue(kern, info1.glyphId, info2.glyphId);
 		if (kernValue !== 0) {
 			pos1.xAdvance += kernValue;
 		}
 	}
-}
-
-function getKernValueFromTable(
-	font: Font,
-	left: GlyphId,
-	right: GlyphId,
-): number {
-	const kern = font.kern;
-	if (!kern) return 0;
-
-	return getKernValue(kern, left, right);
 }
 
 /**

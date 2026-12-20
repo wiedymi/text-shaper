@@ -397,6 +397,17 @@ export function shapeInto(
 	shapeBuffer(fontLike, buffer, glyphBuffer, options, true);
 }
 
+const kernTag = tag("kern");
+
+function fallbackKerningEnabled(features: ShapeFeature[]): boolean {
+	// Match the shape plan's last-setting-wins rule for duplicate features.
+	for (let i = features.length - 1; i >= 0; i--) {
+		const feature = features[i]!;
+		if (feature.tag === kernTag) return feature.enabled;
+	}
+	return true;
+}
+
 function shapeBuffer(
 	fontLike: FontLike,
 	buffer: UnicodeBuffer,
@@ -433,18 +444,6 @@ function shapeBuffer(
 	const direction =
 		options.direction ?? (buffer.direction === Direction.RTL ? "rtl" : "ltr");
 	const features = options.features ?? [];
-	let kernEnabled = true;
-	if (features.length) {
-		const kernTag = tag("kern");
-		for (let i = 0; i < features.length; i++) {
-			const feat = features[i]!;
-			if (feat.tag === kernTag) {
-				kernEnabled = feat.enabled;
-				break;
-			}
-		}
-	}
-
 	// Get axis coordinates from face for feature variations
 	const axisCoords =
 		face.normalizedCoords.length > 0 ? face.normalizedCoords : null;
@@ -458,8 +457,7 @@ function shapeBuffer(
 		axisCoords,
 	);
 
-	// Reset and reuse buffer
-	glyphBuffer.reset();
+	if (reuse) glyphBuffer.reset();
 	glyphBuffer.direction = options.direction
 		? direction === "rtl"
 			? Direction.RTL
@@ -570,8 +568,7 @@ function shapeBuffer(
 	if (hasGpos) {
 		applyGpos(font, glyphBuffer, plan);
 	} else {
-		// Fallback kerning using kern table
-		if (kernEnabled) {
+		if (fallbackKerningEnabled(features)) {
 			applyFallbackKerning(font, glyphBuffer.infos, glyphBuffer.positions);
 		}
 		// Fallback mark positioning using combining classes
@@ -1827,6 +1824,20 @@ function applyGposLookup(
 	}
 }
 
+// With no marks, a lookup can still exclude base glyphs and ligatures.
+function needsPositionFilter(
+	font: Font,
+	flag: number,
+	hasMarks: boolean,
+): boolean {
+	return (
+		flag !== 0 &&
+		(hasMarks ||
+			!!(flag & (LookupFlag.IgnoreBaseGlyphs | LookupFlag.IgnoreLigatures))) &&
+		font.gdef !== null
+	);
+}
+
 function applySinglePosLookup(
 	font: Font,
 	buffer: GlyphBuffer,
@@ -1840,10 +1851,9 @@ function applySinglePosLookup(
 	const digest = lookup.digest;
 	const subtables = lookup.subtables;
 
-	// FAST PATH: No skip checking needed (no flags, no GDEF, or no marks in buffer)
-	// IgnoreMarks (0x10) is useless if there are no marks
+	// The parent lookup already checked a nested target.
 	const needsSkip =
-		target < 0 && hasMarks && lookup.flag !== 0 && font.gdef !== null;
+		target < 0 && needsPositionFilter(font, lookup.flag, hasMarks);
 
 	// Optimized fast path: single subtable format 1 (common case)
 	if (subtables.length === 1 && !needsSkip) {
@@ -1949,10 +1959,9 @@ function applyPairPosLookup(
 		return;
 	}
 
-	// FAST PATH: No skip checking needed (no flags, no GDEF, or no marks to skip)
-	// This handles simple Latin text - O(n) with zero allocation
+	// Join controls never participate in adjacent-pair positioning.
 	const needsSkip =
-		(hasMarks && lookup.flag !== 0 && font.gdef !== null) ||
+		needsPositionFilter(font, lookup.flag, hasMarks) ||
 		infos.some(
 			(info) => info.codepoint === 0x200d || info.codepoint === 0x200c,
 		);
@@ -2112,28 +2121,25 @@ function applyPairPosLookup(
 		return;
 	}
 
-	// OPTIMIZED PATH: With skip markers - O(n) with precomputed arrays
-	// Used for complex text with marks that need to be skipped
+	// Pair consecutive eligible glyphs in order, without a second index array.
 	const skip = precomputeSkipMarkers(font, buffer, lookup.flag);
-	for (let i = 0; i < len; i++) {
-		const cp = infos[i]!.codepoint;
-		if (cp === 0x200c || cp === 0x200d) skip[i] = 1;
-	}
-	const nextNonSkip = buildNextNonSkipArray(skip, len);
-
-	for (let i = 0; i < len - 1; i++) {
-		if (skip[i]) continue;
-
-		const j = nextNonSkip[i];
-		if (j < 0) break;
-
-		const info1 = infos[i]!;
-		// Fast digest check before expensive Coverage lookup
-		if (!digest.mayHave(info1.glyphId)) continue;
-		const info2 = infos[j]!;
-		const pos1 = positions[i]!;
-		const pos2 = positions[j]!;
-		applyKerningDirect(lookup, info1.glyphId, info2.glyphId, pos1, pos2);
+	let left = -1;
+	for (let right = 0; right < len; right++) {
+		const info = infos[right]!;
+		if (skip[right] || info.codepoint === 0x200c || info.codepoint === 0x200d)
+			continue;
+		if (left >= 0) {
+			const glyphId = infos[left]!.glyphId;
+			if (digest.mayHave(glyphId))
+				applyKerningDirect(
+					lookup,
+					glyphId,
+					info.glyphId,
+					positions[left]!,
+					positions[right]!,
+				);
+		}
+		left = right;
 	}
 }
 
@@ -2195,8 +2201,7 @@ function applyCursivePosLookup(
 		return;
 	}
 
-	// FAST PATH: No skip checking needed (no flags, no GDEF, or no marks)
-	const needsSkip = hasMarks && lookup.flag !== 0 && font.gdef !== null;
+	const needsSkip = needsPositionFilter(font, lookup.flag, hasMarks);
 	if (!needsSkip) {
 		for (let i = 0; i < len - 1; i++) {
 			applyCursive(i, i + 1);
