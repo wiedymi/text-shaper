@@ -793,3 +793,9 @@ describe("unicode normalization", () => {
 		});
 	});
 });
+
+test("distinguish below marks and the dot above right in Latin combining marks", () => {
+	for (const cp of [0x347, 0x348, 0x349, 0x34d, 0x34e])
+		expect(getCombiningClass(cp)).toBe(220);
+	expect(getCombiningClass(0x358)).toBe(232);
+});

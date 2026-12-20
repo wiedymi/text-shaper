@@ -76,6 +76,7 @@ import {
 	tag,
 } from "../types.ts";
 import { getMirror } from "../unicode/bidi.ts";
+import { getCombiningClass } from "../unicode/normalize.ts";
 import { getScript, getScriptTag, type Script } from "../unicode/script.ts";
 import { isArabic, setupArabicMasks } from "./complex/arabic.ts";
 import {
@@ -513,6 +514,99 @@ function insertDottedCircles(
 	return result ?? input;
 }
 
+function isCombiningMark(cp: number): boolean {
+	return cp >= 0x300 && cp <= 0x10ffff && markCached(cp);
+}
+
+// HarfBuzz bounds canonical sorting at 32 decomposed marks. Beyond that
+// limit each scalar still decomposes, but the marks stay in source order.
+const maxCombiningMarks = 32;
+function normalizeCluster(
+	font: Font,
+	codepoints: number[],
+	start: number,
+	end: number,
+): string {
+	let text = "";
+	for (let i = start; i < end; i++)
+		text += String.fromCodePoint(codepoints[i]!);
+	const baseLength = isCombiningMark(codepoints[start]!) ? 0 : 1;
+	const limit = maxCombiningMarks + baseLength;
+	if (end - start > limit || [...text.normalize("NFD")].length > limit) {
+		let base = "",
+			marks = "";
+		let previousClass = 0;
+		for (const c of text) {
+			const part = c.normalize("NFD");
+			for (const mark of part === c || canRender(font, part) ? part : c) {
+				const cls = getCombiningClass(mark.codePointAt(0)!);
+				if (!base) {
+					base = mark;
+					continue;
+				}
+				if (cls > previousClass) {
+					const pair = (base + mark).normalize("NFC");
+					const cp = pair.codePointAt(0)!;
+					if (pair === String.fromCodePoint(cp) && font.glyphId(cp)) {
+						base = pair;
+						continue;
+					}
+				}
+				marks += mark;
+				previousClass = cls;
+			}
+		}
+		return base + marks;
+	}
+	const composed = text.normalize("NFC");
+	if (composed === text || canRender(font, composed)) return composed;
+	const decomposed = text.normalize("NFD");
+	return canRender(font, decomposed) ? decomposed : text;
+}
+
+// Normalize one cluster at a time so composition never shifts later source
+// indices. Keep the input arrays for the common case without combining marks.
+function normalizeLatin(
+	font: Font,
+	buffer: UnicodeBuffer,
+): Pick<UnicodeBuffer, "codepoints" | "clusters"> {
+	const { codepoints, clusters } = buffer;
+	let first = 0;
+	while (first < codepoints.length && !isCombiningMark(codepoints[first]!))
+		first++;
+	if (first === codepoints.length) return buffer;
+	const start = Math.max(0, first - 1);
+	const result = {
+		codepoints: codepoints.slice(0, start),
+		clusters: clusters.slice(0, start),
+	};
+	for (let i = start; i < codepoints.length; ) {
+		const cp = codepoints[i]!;
+		let end = i + 1;
+		if (cp >= 0 && cp <= 0x10ffff) {
+			while (end < codepoints.length && isCombiningMark(codepoints[end]!))
+				end++;
+		}
+		if (end === i + 1) {
+			result.codepoints.push(cp);
+			result.clusters.push(clusters[i]!);
+		} else {
+			for (const char of normalizeCluster(font, codepoints, i, end)) {
+				result.codepoints.push(char.codePointAt(0)!);
+				result.clusters.push(clusters[i]!);
+			}
+		}
+		i = end;
+	}
+	return result;
+}
+
+function canRender(font: Font, text: string): boolean {
+	for (const char of text)
+		if (!font.glyphId(char.codePointAt(0)!)) return false;
+	return true;
+}
+
 function shapeBuffer(
 	fontLike: FontLike,
 	buffer: UnicodeBuffer,
@@ -582,6 +676,15 @@ function shapeBuffer(
 			!!font.glyphId(0x25cc),
 			!!font.glyphId(0x17c1),
 		);
+	else if (
+		buffer.clusterLevel === ClusterLevel.MonotoneGraphemes &&
+		(script === "latn" ||
+			script === "Zyyy" ||
+			script === "Zinh" ||
+			script === "Zzzz" ||
+			script === "DFLT")
+	)
+		input = normalizeLatin(font, buffer);
 	const indic = isIndicScript(script);
 	if (indic || script === "mymr" || buffer.flags & BufferFlags.BeginningOfText)
 		input = insertDottedCircles(font, buffer, script, indic, input);
@@ -644,7 +747,7 @@ function shapeBuffer(
 					input !== buffer &&
 					input.clusters[i] === input.clusters[i - 1]) ||
 				cp === 0x200d ||
-				(cp >= 0x300 && cp <= 0x10ffff && markCached(cp))
+				isCombiningMark(cp)
 			)
 				info.cluster = infos[i - 1]!.cluster;
 		}

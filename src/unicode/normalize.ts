@@ -294,11 +294,14 @@ function getLatinCcc(cp: number): number {
 	if (cp >= 0x0339 && cp <= 0x033c) return 220; // Below
 	if (cp >= 0x033d && cp <= 0x0344) return 230; // Above
 	if (cp === 0x0345) return 240; // Iota subscript
-	if (cp >= 0x0346 && cp <= 0x034e) return 230; // Above
+	if (cp === 0x0346 || (cp >= 0x034a && cp <= 0x034c)) return 230; // Above
+	if ((cp >= 0x0347 && cp <= 0x0349) || cp === 0x034d || cp === 0x034e)
+		return 220; // Below
 	if (cp === 0x034f) return 0; // CGJ
 	if (cp >= 0x0350 && cp <= 0x0352) return 230; // Above
 	if (cp >= 0x0353 && cp <= 0x0356) return 220; // Below
-	if (cp >= 0x0357 && cp <= 0x0358) return 230; // Above
+	if (cp === 0x0357) return 230; // Above
+	if (cp === 0x0358) return 232; // Above right
 	if (cp >= 0x0359 && cp <= 0x035a) return 220; // Below
 	if (cp >= 0x035b && cp <= 0x035b) return 230; // Above
 	if (cp >= 0x035c && cp <= 0x035c) return 233; // Double below
