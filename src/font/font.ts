@@ -1,7 +1,7 @@
 import type { GlyphId, TableRecord, Tag } from "../types.ts";
 import { Tags, tagToString } from "../types.ts";
 import { Reader } from "./binary/reader.ts";
-import { isTtc, type TtcHeader, parseTtcHeader } from "./ttc.ts";
+import { isTtc, parseTtcHeader, type TtcHeader } from "./ttc.ts";
 import { woff2ToSfnt } from "./woff2.ts";
 
 // WOFF/WOFF2 magic numbers
@@ -66,6 +66,7 @@ import {
 	parsePrep,
 } from "./tables/hinting.ts";
 import {
+	checkedHmtxLength,
 	getAdvanceWidth,
 	getLeftSideBearing,
 	type HmtxTable,
@@ -191,6 +192,8 @@ export class Font {
 	private _head: HeadTable | null = null;
 	private _maxp: MaxpTable | null = null;
 	private _hhea: HheaTable | null = null;
+	// Keep metrics in their compact on-disk layout until the public table is requested.
+	private _packedHmtx: { data: DataView; count: number } | null = null;
 	private _hmtx: HmtxTable | null = null;
 	private _cmap: CmapTable | null = null;
 	private _gdef: GdefTable | null | undefined = undefined;
@@ -389,13 +392,18 @@ export class Font {
 
 	get hmtx(): HmtxTable {
 		if (!this._hmtx) {
-			const reader = this.getTableReader(Tags.hmtx);
+			const packed = this._packedHmtx;
+			const reader = packed
+				? new Reader(packed.data)
+				: this.getTableReader(Tags.hmtx);
 			if (!reader) throw new Error("Missing required 'hmtx' table");
-			this._hmtx = parseHmtx(
-				reader,
-				this.hhea.numberOfHMetrics,
-				this.numGlyphs,
-			);
+			const count = packed?.count ?? this.hhea.numberOfHMetrics;
+			// Each glyph has a bearing, but only the first count glyphs have a width.
+			const total = packed
+				? packed.data.byteLength / 2 - count
+				: this.numGlyphs;
+			this._hmtx = parseHmtx(reader, count, total);
+			this._packedHmtx = null;
 		}
 		return this._hmtx;
 	}
@@ -852,11 +860,37 @@ export class Font {
 
 	/** Get advance width for a glyph */
 	advanceWidth(glyphId: GlyphId): number {
+		if (!this._hmtx && glyphId >= 0 && Number.isInteger(glyphId)) {
+			const packed = this._packedHmtx ?? this.readPackedHmtx();
+			if (packed)
+				return packed.data.getUint16(Math.min(glyphId, packed.count - 1) * 4);
+		}
 		return getAdvanceWidth(this.hmtx, glyphId);
+	}
+
+	/** Snapshot all bearings as well as widths, just as parseHmtx would. */
+	private readPackedHmtx() {
+		const reader = this.getTableReader(Tags.hmtx);
+		if (!reader) return null;
+		const count = this.hhea.numberOfHMetrics;
+		if (!count) return null;
+		const length = checkedHmtxLength(reader, count, this.numGlyphs);
+		const bytes = reader.bytes(length).slice();
+		this._packedHmtx = { data: new DataView(bytes.buffer), count };
+		return this._packedHmtx;
 	}
 
 	/** Get left side bearing for a glyph */
 	leftSideBearing(glyphId: GlyphId): number {
+		if (!this._hmtx && glyphId >= 0 && Number.isInteger(glyphId)) {
+			const packed = this._packedHmtx ?? this.readPackedHmtx();
+			if (packed) {
+				const { data, count } = packed;
+				if (glyphId < count) return data.getInt16(glyphId * 4 + 2);
+				const offset = 2 * (count + glyphId);
+				return offset < data.byteLength ? data.getInt16(offset) : 0;
+			}
+		}
 		return getLeftSideBearing(this.hmtx, glyphId);
 	}
 
