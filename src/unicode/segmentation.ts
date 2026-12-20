@@ -76,7 +76,8 @@ export function getGraphemeBreakProperty(cp: number): GraphemeBreakProperty {
 	if (cp === 0xfeff) return GraphemeBreakProperty.Control; // BOM
 	if (cp >= 0xfff0 && cp <= 0xfffb) return GraphemeBreakProperty.Control;
 
-	// ZWJ
+	// ZWNJ extends the preceding cluster but prevents a conjunct.
+	if (cp === 0x200c) return GraphemeBreakProperty.Extend;
 	if (cp === 0x200d) return GraphemeBreakProperty.ZWJ;
 
 	// Regional Indicator
@@ -636,6 +637,43 @@ export interface GraphemeBoundaries {
 	properties: GraphemeBreakProperty[];
 }
 
+// Unicode 17.0 DerivedCoreProperties.txt, Indic_Conjunct_Break.
+// https://www.unicode.org/Public/17.0.0/ucd/DerivedCoreProperties.txt
+const conjunctLinkers = new Set([
+	0x094d, 0x09cd, 0x0acd, 0x0b4d, 0x0c4d, 0x0d4d, 0x1039, 0x17d2, 0x1a60,
+	0x1b44, 0x1bab, 0xa9c0, 0xaaf6, 0x10a3f, 0x11133, 0x113d0, 0x1193e, 0x11a47,
+	0x11a99, 0x11f42,
+]);
+const conjunctConsonants =
+	/[\u{0915}-\u{0939}\u{0958}-\u{095F}\u{0978}-\u{097F}\u{0995}-\u{09A8}\u{09AA}-\u{09B0}\u{09B2}\u{09B6}-\u{09B9}\u{09DC}-\u{09DD}\u{09DF}\u{09F0}-\u{09F1}\u{0A95}-\u{0AA8}\u{0AAA}-\u{0AB0}\u{0AB2}-\u{0AB3}\u{0AB5}-\u{0AB9}\u{0AF9}\u{0B15}-\u{0B28}\u{0B2A}-\u{0B30}\u{0B32}-\u{0B33}\u{0B35}-\u{0B39}\u{0B5C}-\u{0B5D}\u{0B5F}\u{0B71}\u{0C15}-\u{0C28}\u{0C2A}-\u{0C39}\u{0C58}-\u{0C5A}\u{0D15}-\u{0D3A}\u{1000}-\u{102A}\u{103F}\u{1050}-\u{1055}\u{105A}-\u{105D}\u{1061}\u{1065}-\u{1066}\u{106E}-\u{1070}\u{1075}-\u{1081}\u{108E}\u{1780}-\u{17B3}\u{1A20}-\u{1A54}\u{1B0B}-\u{1B0C}\u{1B13}-\u{1B33}\u{1B45}-\u{1B4C}\u{1B83}-\u{1BA0}\u{1BAE}-\u{1BAF}\u{1BBB}-\u{1BBD}\u{A989}-\u{A98B}\u{A98F}-\u{A9B2}\u{A9E0}-\u{A9E4}\u{A9E7}-\u{A9EF}\u{A9FA}-\u{A9FE}\u{AA60}-\u{AA6F}\u{AA71}-\u{AA73}\u{AA7A}\u{AA7E}-\u{AA7F}\u{AAE0}-\u{AAEA}\u{ABC0}-\u{ABDA}\u{10A00}\u{10A10}-\u{10A13}\u{10A15}-\u{10A17}\u{10A19}-\u{10A35}\u{11103}-\u{11126}\u{11144}\u{11147}\u{11380}-\u{11389}\u{1138B}\u{1138E}\u{11390}-\u{113B5}\u{11900}-\u{11906}\u{11909}\u{1190C}-\u{11913}\u{11915}-\u{11916}\u{11918}-\u{1192F}\u{11A00}\u{11A0B}-\u{11A32}\u{11A50}\u{11A5C}-\u{11A83}\u{11F04}-\u{11F10}\u{11F12}-\u{11F33}]/u;
+
+function continuesConjunct(
+	points: number[],
+	properties: GraphemeBreakProperty[],
+	i: number,
+): boolean {
+	if (
+		points[i]! < 0x900 ||
+		points[i]! > 0x10ffff ||
+		!conjunctConsonants.test(String.fromCodePoint(points[i]!))
+	)
+		return false;
+	let linked = false;
+	for (let j = i - 1; j >= 0; j--) {
+		const cp = points[j]!;
+		if (conjunctLinkers.has(cp)) linked = true;
+		else if (cp === 0x200c) return false;
+		else if (cp !== 0x200d && properties[j] !== GraphemeBreakProperty.Extend)
+			return (
+				linked &&
+				cp >= 0x900 &&
+				cp <= 0x10ffff &&
+				conjunctConsonants.test(String.fromCodePoint(cp))
+			);
+	}
+	return false;
+}
+
 /**
  * Find grapheme cluster boundaries in codepoints
  * @param codepoints Array of Unicode codepoints
@@ -659,7 +697,8 @@ export function findGraphemeBoundaries(
 	// (implicitly handled)
 
 	// The loop starts at the second codepoint, so seed the state from the first.
-	let riCount = properties[0] === GraphemeBreakProperty.Regional_Indicator ? 1 : 0;
+	let riCount =
+		properties[0] === GraphemeBreakProperty.Regional_Indicator ? 1 : 0;
 	let afterPictographic =
 		properties[0] === GraphemeBreakProperty.Extended_Pictographic;
 	let afterPictographicZwj = false;
@@ -731,6 +770,15 @@ export function findGraphemeBoundaries(
 		}
 		// GB9b: Do not break after Prepend characters
 		else if (prev === GraphemeBreakProperty.Prepend) {
+			shouldBreak = false;
+		}
+		// GB9c: A linker joins Indic consonants across intervening marks.
+		else if (
+			(prev === GraphemeBreakProperty.Extend ||
+				prev === GraphemeBreakProperty.ZWJ ||
+				prev === GraphemeBreakProperty.SpacingMark) &&
+			continuesConjunct(codepoints, properties, i)
+		) {
 			shouldBreak = false;
 		}
 		// GB11: Extended_Pictographic Extend* ZWJ × Extended_Pictographic

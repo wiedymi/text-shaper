@@ -487,9 +487,9 @@ describe("myanmar shaper", () => {
 				makeInfo(0x1031), // ေ
 			];
 			reorderMyanmar(infos);
-			// Both should be before base
-			expect(infos[0]!.codepoint).toBe(0x103c);
-			expect(infos[1]!.codepoint).toBe(0x1031);
+			// The pre-base vowel precedes medial ra.
+			expect(infos[0]!.codepoint).toBe(0x1031);
+			expect(infos[1]!.codepoint).toBe(0x103c);
 			expect(infos[2]!.codepoint).toBe(0x1000);
 		});
 

@@ -301,7 +301,12 @@ function parseSyllable(infos: GlyphInfo[], start: number): Syllable {
 		if (info1 && info2) {
 			const cat1 = getIndicCategory(info1.codepoint ?? 0);
 			const cat2 = getIndicCategory(info2.codepoint ?? 0);
-			if (cat1 === IndicCategory.Ra && cat2 === IndicCategory.H) {
+			const next = getIndicCategory(infos[pos + 2]?.codepoint ?? 0);
+			if (
+				cat1 === IndicCategory.Ra &&
+				cat2 === IndicCategory.H &&
+				(next === IndicCategory.C || next === IndicCategory.Ra)
+			) {
 				hasReph = true;
 				pos += 2;
 			}
@@ -340,19 +345,12 @@ function parseSyllable(infos: GlyphInfo[], start: number): Syllable {
 					getIndicCategory(hInfo.codepoint ?? 0) === IndicCategory.H
 				) {
 					pos++;
-					// After halant, might have ZWJ/ZWNJ or another consonant
-					if (pos < n) {
-						const afterH = infos[pos];
-						if (afterH) {
-							const nextCat = getIndicCategory(afterH.codepoint ?? 0);
-							if (
-								nextCat === IndicCategory.ZWJ ||
-								nextCat === IndicCategory.ZWNJ
-							) {
-								pos++;
-							}
-						}
+					// ZWNJ ends a conjunct. ZWJ requests a half form.
+					if (infos[pos]?.codepoint === 0x200c) {
+						pos++;
+						break;
 					}
+					if (infos[pos]?.codepoint === 0x200d) pos++;
 					continue; // Look for more consonants
 				}
 			}
@@ -546,9 +544,10 @@ export function getMatraPosition(cp: number): MatraPosition {
 /**
  * Set up masks and syllable indices for Indic shaping
  */
-export function setupIndicMasks(infos: GlyphInfo[]): void {
-	const syllables = findSyllables(infos);
-
+export function setupIndicMasks(
+	infos: GlyphInfo[],
+	syllables = findSyllables(infos),
+): void {
 	for (let i = 0; i < syllables.length; i++) {
 		const syllable = syllables[i]!;
 		// Mark syllable boundaries in mask
@@ -556,7 +555,7 @@ export function setupIndicMasks(infos: GlyphInfo[]): void {
 			const info = infos[j];
 			if (info) {
 				// Store syllable index in upper bits
-				info.mask = (info.mask & 0x0000ffff) | ((i & 0xffff) << 16);
+				info.mask = (i & 0xffff) << 16;
 
 				const cat = getIndicCategory(info.codepoint);
 
@@ -579,7 +578,11 @@ export function setupIndicMasks(infos: GlyphInfo[]): void {
 
 				// Consonant handling
 				if (cat === IndicCategory.C || cat === IndicCategory.Ra) {
-					if (j < syllable.baseConsonant) {
+					if (
+						j < syllable.baseConsonant ||
+						(infos[j + 1]?.codepoint === 0x94d &&
+							infos[j + 2]?.codepoint === 0x200d)
+					) {
 						// Pre-base consonant
 						info.mask |= IndicFeatureMask.half | IndicFeatureMask.cjct;
 					} else if (j > syllable.baseConsonant) {
@@ -630,11 +633,22 @@ export function setupIndicMasks(infos: GlyphInfo[]): void {
  * - Moving pre-base matras before the base consonant
  * - Moving reph to its final position
  */
-export function reorderIndic(infos: GlyphInfo[]): void {
-	const syllables = findSyllables(infos);
-
+export function reorderIndic(
+	infos: GlyphInfo[],
+	mergeClusters = false,
+	syllables = findSyllables(infos),
+): void {
 	for (let i = 0; i < syllables.length; i++) {
 		const syllable = syllables[i]!;
+		if (
+			mergeClusters &&
+			(syllable.hasReph ||
+				infos[syllable.baseConsonant + 1]?.codepoint === 0x93f)
+		) {
+			const cluster = infos[syllable.start]!.cluster;
+			for (let j = syllable.start + 1; j < syllable.end; j++)
+				infos[j]!.cluster = cluster;
+		}
 		reorderSyllable(infos, syllable);
 	}
 }

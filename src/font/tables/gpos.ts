@@ -807,6 +807,13 @@ export function getKerning(
 	return null;
 }
 
+function adjustPosition(position: GlyphPosition, value: ValueRecord): void {
+	if (value.xPlacement) position.xOffset += value.xPlacement;
+	if (value.yPlacement) position.yOffset += value.yPlacement;
+	if (value.xAdvance) position.xAdvance += value.xAdvance;
+	if (value.yAdvance) position.yAdvance += value.yAdvance;
+}
+
 /**
  * Apply kerning directly to positions, avoiding object allocation.
  * Returns true if kerning was applied, false otherwise.
@@ -829,10 +836,8 @@ export function applyKerningDirect(
 
 			const record = findPairValueRecord(pairSet.pairValueRecords, secondGlyph);
 			if (record) {
-				const xAdv1 = record.value1.xAdvance;
-				const xAdv2 = record.value2.xAdvance;
-				if (xAdv1) pos1.xAdvance += xAdv1;
-				if (xAdv2) pos2.xAdvance += xAdv2;
+				adjustPosition(pos1, record.value1);
+				adjustPosition(pos2, record.value2);
 				return true;
 			}
 		} else if (subtable.format === 2) {
@@ -847,10 +852,8 @@ export function applyKerningDirect(
 			if (class2 >= class2Records.length) continue;
 
 			const class2Record = class2Records[class2]!;
-			const xAdv1 = class2Record.value1.xAdvance;
-			const xAdv2 = class2Record.value2.xAdvance;
-			if (xAdv1) pos1.xAdvance += xAdv1;
-			if (xAdv2) pos2.xAdvance += xAdv2;
+			adjustPosition(pos1, class2Record.value1);
+			adjustPosition(pos2, class2Record.value2);
 			return true;
 		}
 	}

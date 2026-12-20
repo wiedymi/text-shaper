@@ -1070,8 +1070,11 @@ describe("GPOS cursive and mark attachment", () => {
 	test("applies cursive attachment", () => {
 		// Arabic text with cursive attachment
 		const buffer = new UnicodeBuffer().addStr("\u0633\u0644\u0627\u0645");
-		const result = shape(arialUnicode, buffer, { script: "arab" });
-		expect(result.length).toBe(4);
+		const result = shape(arialUnicode, buffer, { script: "arab", direction: "rtl" });
+		// hb-shape on Arial Unicode combines lam and alef.
+		expect(result.infos.map(info => info.glyphId)).toEqual(
+			[0x0645, 0xfefc, 0xfeb3].map(cp => arialUnicode.glyphId(cp)),
+		);
 
 		// Check that positions are adjusted
 		for (const { position } of result) {
@@ -1920,8 +1923,9 @@ describe("exhaustive GSUB/GPOS coverage with Arial Unicode", () => {
 
 		test("applies context pos format 3", () => {
 			const buffer = new UnicodeBuffer().addStr("\u0633\u0644\u0627\u0645");
-			const result = shape(arialUnicode, buffer, { script: "arab" });
-			expect(result.length).toBe(4);
+			const result = shape(arialUnicode, buffer, { script: "arab", direction: "rtl" });
+			// hb-shape on Arial Unicode combines lam and alef.
+			expect(result.infos.map(info => info.cluster)).toEqual([3, 1, 0]);
 		});
 
 		test("applies chaining context pos format 1", () => {
@@ -2694,8 +2698,13 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 		test("cursive with exit and entry anchors", () => {
 			// Lines 1196-1243 - cursive attachment logic
 			const buffer = new UnicodeBuffer().addStr("\u0633\u0644\u0627\u0645");
-			const result = shape(arialUnicode, buffer, { script: "arab" });
-			expect(result.length).toBe(4);
+			const result = shape(arialUnicode, buffer, { script: "arab", direction: "rtl" });
+			// hb-shape on Arial Unicode combines lam and alef.
+			expect(result.positions.map(pos => pos.xAdvance)).toEqual(
+				[0x0645, 0xfefc, 0xfeb3].map(cp =>
+					arialUnicode.advanceWidth(arialUnicode.glyphId(cp)),
+				),
+			);
 
 			// Check yOffset adjustments
 			for (const { position } of result) {

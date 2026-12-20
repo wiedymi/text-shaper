@@ -285,12 +285,34 @@ export function reorderMyanmar(infos: GlyphInfo[]): void {
 			continue;
 		}
 
+		let j = i + 1;
+		// Kinzi (nga + asat + virama) follows the base in visual order.
+		if (
+			(info.codepoint === 0x1004 ||
+				info.codepoint === 0x101b ||
+				info.codepoint === 0x105a) &&
+			infos[i + 1]?.codepoint === 0x103a &&
+			infos[i + 2]?.codepoint === 0x1039 &&
+			infos[i + 3] &&
+			getMyanmarCategory(infos[i + 3]!.codepoint) === MyanmarCategory.Consonant
+		) {
+			const consonant = infos[i + 3]!;
+			const cluster = consonant.cluster;
+			for (
+				let k = i + 3;
+				k < infos.length && infos[k]!.cluster === cluster;
+				k++
+			)
+				infos[k]!.cluster = info.cluster;
+			infos.copyWithin(i + 1, i, i + 3);
+			infos[i] = consonant;
+			j += 3;
+		}
 		// Found base consonant
 		const base = i;
 		const preBase: GlyphInfo[] = [];
 
 		// Collect pre-base elements that follow base
-		let j = i + 1;
 		while (j < infos.length) {
 			const jInfo = infos[j];
 			if (!jInfo) {
@@ -299,9 +321,19 @@ export function reorderMyanmar(infos: GlyphInfo[]): void {
 			}
 			const jCat = getMyanmarCategory(jInfo.codepoint);
 
+			// Above-base anusvara precedes below-base vowels.
+			if (
+				jInfo.codepoint === 0x1036 &&
+				j > base + 1 &&
+				(infos[j - 1]!.codepoint === 0x102f ||
+					infos[j - 1]!.codepoint === 0x1030)
+			) {
+				infos[j] = infos[j - 1]!;
+				infos[j - 1] = jInfo;
+			}
 			// Pre-base vowel (ေ)
 			if (jInfo.codepoint === 0x1031) {
-				preBase.push(jInfo);
+				preBase.unshift(jInfo);
 				infos.splice(j, 1);
 				continue;
 			}

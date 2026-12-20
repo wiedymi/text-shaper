@@ -1,4 +1,5 @@
-import { ClusterLevel, type GlyphInfo } from "../../types.ts";
+import type { UnicodeBuffer } from "../../buffer/unicode-buffer.ts";
+import { BufferFlags, ClusterLevel, type GlyphInfo } from "../../types.ts";
 
 /**
  * Khmer shaper
@@ -187,7 +188,57 @@ export function setupKhmerMasks(infos: GlyphInfo[]): void {
 	}
 }
 
+/** Khmer split vowels use the original glyph for the second part. */
+export function preprocessKhmer(
+	buffer: UnicodeBuffer,
+	hasDottedCircle = true,
+	hasPrebaseVowel = true,
+) {
+	const { codepoints, clusters } = buffer;
+	const insertCircle =
+		hasDottedCircle && !(buffer.flags & BufferFlags.DoNotInsertDottedCircle);
+	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
+	for (let i = 0; i < codepoints.length; i++) {
+		const cp = codepoints[i]!;
+		const split =
+			hasPrebaseVowel &&
+			((cp >= 0x17be && cp <= 0x17c0) || cp === 0x17c4 || cp === 0x17c5);
+		const previous = codepoints[i - 1] ?? 0;
+		const orphan =
+			insertCircle &&
+			cp >= 0x17b6 &&
+			cp <= 0x17c5 &&
+			previous !== 0x25cc &&
+			(previous < 0x1780 || previous > 0x17d2);
+		if (split || orphan) {
+			result ??= {
+				codepoints: codepoints.slice(0, i),
+				clusters: clusters.slice(0, i),
+			};
+			if (orphan) {
+				result.codepoints.push(0x25cc);
+				// The inserted base inherits the orphan mark's grapheme cluster.
+				result.clusters.push(
+					buffer.clusterLevel === ClusterLevel.MonotoneGraphemes && i > 0
+						? clusters[i - 1]!
+						: clusters[i]!,
+				);
+			}
+			if (split) {
+				result.codepoints.push(0x17c1);
+				result.clusters.push(clusters[i]!);
+			}
+		}
+		if (result) {
+			result.codepoints.push(cp);
+			result.clusters.push(clusters[i]!);
+		}
+	}
+	return result ?? buffer;
+}
+
 function isKhmerBase(cp: number): boolean {
+	if (cp === 0x25cc) return true;
 	const category = getKhmerCategory(cp);
 	return (
 		category === KhmerCategory.Consonant ||
@@ -213,6 +264,13 @@ export function reorderKhmer(
 			if (!next || !isKhmerBase(next.codepoint)) break;
 			if (clusterLevel === ClusterLevel.MonotoneGraphemes) {
 				coeng.cluster = base.cluster;
+				const cluster = next.cluster;
+				for (
+					let j = i + 1;
+					j < infos.length && infos[j]!.cluster === cluster;
+					j++
+				)
+					infos[j]!.cluster = base.cluster;
 			}
 			if (next.codepoint === 0x179a) {
 				// The pref lookup expects COENG RO before the base.
@@ -226,12 +284,21 @@ export function reorderKhmer(
 			i += 2;
 		}
 
+		if (infos[i]?.codepoint === 0x17c9 || infos[i]?.codepoint === 0x17ca) i++;
 		const vowel = infos[i];
 		if (vowel && vowel.codepoint >= 0x17c1 && vowel.codepoint <= 0x17c3) {
 			infos.copyWithin(start + 1, start, i);
 			infos[start] = vowel;
 			if (clusterLevel !== ClusterLevel.Characters) {
+				const cluster = vowel.cluster;
 				for (let j = start; j <= i; j++) infos[j]!.cluster = base.cluster;
+				// Include the second half of a split vowel.
+				for (
+					let j = i + 1;
+					j < infos.length && infos[j]!.cluster === cluster;
+					j++
+				)
+					infos[j]!.cluster = base.cluster;
 			}
 			i++;
 		}

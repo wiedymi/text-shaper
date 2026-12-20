@@ -477,7 +477,7 @@ describe("morx table", () => {
 							for (const [glyphId, replacement] of nonContextual.lookupTable
 								.mapping) {
 								const result = applyNonContextual(nonContextual, glyphId);
-								expect(result).toBe(replacement);
+								expect(result).toBe(replacement === 0 ? null : replacement);
 							}
 						}
 					}

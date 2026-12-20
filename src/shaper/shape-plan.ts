@@ -15,6 +15,7 @@ import { tag, tagToString } from "../types.ts";
 import { getArabicFeatures } from "./complex/arabic.ts";
 import { getEthiopicFeatures, usesEthiopic } from "./complex/ethiopic.ts";
 import { getGeorgianFeatures, usesGeorgian } from "./complex/georgian.ts";
+import { IndicFeatureMask } from "./complex/indic.ts";
 import { getMongolianFeatures, usesMongolian } from "./complex/mongolian.ts";
 import { getSyriacFeatures, usesSyriac } from "./complex/syriac.ts";
 import { getTibetanFeatures, usesTibetan } from "./complex/tibetan.ts";
@@ -35,6 +36,8 @@ export interface ShapeFeature {
 export interface LookupEntry<T> {
 	index: number;
 	lookup: T;
+	/** Required script feature bits. Omitted for unconditional lookups. */
+	featureMask?: number;
 }
 
 /** Collected lookups for shaping */
@@ -252,8 +255,12 @@ function createShapePlanInternal(
 	// COENG pairs can form pre-, below- or post-base glyphs. Select
 	// contextual forms and attachment lookups before applying user overrides.
 	if (script === "khmr") {
+		enabledFeatures.delete(tag("liga"));
 		for (const feature of [
 			"pref",
+			"abvf",
+			"abvs",
+			"abvm",
 			"blwf",
 			"pstf",
 			"pres",
@@ -267,6 +274,35 @@ function createShapePlanInternal(
 		}
 	}
 
+	if (script === "thai" || script === "lao ") enabledFeatures.add(tag("dist"));
+	if (script === "deva" || script === "mymr") {
+		enabledFeatures.delete(tag("liga"));
+		for (const feature of [
+			"rphf",
+			"pref",
+			"blwf",
+			"pstf",
+			"pres",
+			"abvs",
+			"blws",
+			"psts",
+			"dist",
+			"abvm",
+			"blwm",
+		])
+			enabledFeatures.add(tag(feature));
+		if (script === "deva")
+			for (const feature of [
+				"nukt",
+				"akhn",
+				"rkrf",
+				"half",
+				"vatu",
+				"cjct",
+				"haln",
+			])
+				enabledFeatures.add(tag(feature));
+	}
 	// Apply user features
 	for (let i = 0; i < userFeatures.length; i++) {
 		const feat = userFeatures[i]!;
@@ -284,6 +320,7 @@ function createShapePlanInternal(
 		languageTag,
 		enabledFeatures,
 		axisCoords,
+		script === "deva" || script === "mymr" ? indicStages : undefined,
 	) as LookupEntry<AnyGsubLookup>[];
 
 	// Collect GPOS lookups (with feature variations support)
@@ -311,20 +348,67 @@ function createShapePlanInternal(
 	};
 }
 
+// Low four bits assigned by setupArabicMasks.
+const joiningForms = new Map([
+	[tag("isol"), 1],
+	[tag("fina"), 2],
+	[tag("medi"), 4],
+	[tag("init"), 8],
+]);
+
+const indicForms = new Map([
+	[tag("half"), IndicFeatureMask.half],
+	[tag("rphf"), IndicFeatureMask.rphf],
+]);
+
+// Basic shaping features run in script order. Presentation features
+// share a final stage and run in font lookup order.
+const indicStages = [
+	"locl",
+	"ccmp",
+	"nukt",
+	"akhn",
+	"rphf",
+	"rkrf",
+	"pref",
+	"blwf",
+	"half",
+	"abvf",
+	"pstf",
+	"vatu",
+	"cjct",
+].map((f) => tag(f));
 function collectLookups<T extends { lookups: unknown[] }>(
 	table: T | null,
 	scriptTag: Tag,
 	languageTag: Tag | null,
 	enabledFeatures: Set<Tag>,
 	axisCoords: number[] | null,
-): Array<{ index: number; lookup: unknown }> {
+	stages?: Tag[],
+): LookupEntry<unknown>[] {
 	if (!table) return [];
 
 	const gsub = table as unknown as GsubTable | GposTable;
-	const lookupIndices = new Set<number>();
+	// Zero means unconditional. A lookup can belong to more than one feature.
+	const lookupIndices = new Map<number, number>();
+	const forms =
+		scriptTag === tag("deva")
+			? indicForms
+			: scriptTag === tag("arab")
+				? joiningForms
+				: undefined;
+	const order = stages ? new Map<number, number>() : undefined;
 
 	// Find script
-	let script = findScript(gsub.scriptList, scriptTag);
+	const modernTag =
+		scriptTag === tag("deva")
+			? tag("dev2")
+			: scriptTag === tag("mymr")
+				? tag("mym2")
+				: null;
+	let script =
+		(modernTag && findScript(gsub.scriptList, modernTag)) ||
+		findScript(gsub.scriptList, scriptTag);
 	if (!script) {
 		// Try DFLT script
 		script = findScript(gsub.scriptList, tag("DFLT"));
@@ -370,7 +454,7 @@ function collectLookups<T extends { lookups: unknown[] }>(
 			);
 			const lookups = substitutedLookups ?? feature.feature.lookupListIndices;
 			for (let i = 0; i < lookups.length; i++) {
-				lookupIndices.add(lookups[i]!);
+				lookupIndices.set(lookups[i]!, 0);
 			}
 		}
 	}
@@ -387,21 +471,38 @@ function collectLookups<T extends { lookups: unknown[] }>(
 			const substitutedLookups = featureSubstitutions.get(featureIndex);
 			const lookups =
 				substitutedLookups ?? featureRecord.feature.lookupListIndices;
-			for (let i = 0; i < lookups.length; i++) {
-				lookupIndices.add(lookups[i]!);
+			const mask = forms?.get(featureRecord.featureTag) ?? 0;
+			for (const index of lookups) {
+				if (stages && order) {
+					const stage = stages.indexOf(featureRecord.featureTag);
+					if (stage >= 0)
+						order.set(index, Math.min(stage, order.get(index) ?? Infinity));
+				}
+				const previous = lookupIndices.get(index);
+				lookupIndices.set(
+					index,
+					previous === 0 || mask === 0 ? 0 : (previous ?? 0) | mask,
+				);
 			}
 		}
 	}
 
 	// Convert to sorted array with lookup objects
-	const result: Array<{ index: number; lookup: unknown }> = [];
-	const sortedIndices = [...lookupIndices].sort((a, b) => a - b);
+	const result: LookupEntry<unknown>[] = [];
+	const sortedIndices = [...lookupIndices.keys()].sort(
+		(a, b) =>
+			(order?.get(a) ?? indicStages.length) -
+				(order?.get(b) ?? indicStages.length) || a - b,
+	);
 
 	for (let i = 0; i < sortedIndices.length; i++) {
 		const index = sortedIndices[i]!;
 		const lookup = gsub.lookups[index];
 		if (lookup) {
-			result.push({ index, lookup });
+			const featureMask = lookupIndices.get(index);
+			result.push(
+				featureMask ? { index, lookup, featureMask } : { index, lookup },
+			);
 		}
 	}
 

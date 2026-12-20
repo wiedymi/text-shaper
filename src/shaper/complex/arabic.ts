@@ -548,6 +548,9 @@ export function setupArabicMasks(infos: GlyphInfo[]): void {
 		const cp = info.codepoint ?? 0;
 		const type = getJoiningTypeNumeric(cp);
 
+		// Glyph buffers start with every bit set. Transparent marks and
+		// non-joining characters must not receive positional letter forms.
+		info.mask &= 0xfffffff0;
 		// Skip non-Arabic characters
 		if (type === JT_NON_JOINING || type === JT_TRANSPARENT) {
 			continue;
@@ -615,8 +618,6 @@ export function setupArabicMasks(infos: GlyphInfo[]): void {
 		}
 		// JoinCausing - no form change, mask stays 0
 
-		if (mask !== 0) {
-			info.mask = (info.mask & 0xfffffff0) | mask;
-		}
+		info.mask |= mask;
 	}
 }

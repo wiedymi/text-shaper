@@ -1,5 +1,6 @@
 import type { Font } from "../font/font.ts";
 import {
+	ClusterLevel,
 	Direction,
 	type GlyphId,
 	type GlyphInfo,
@@ -14,6 +15,9 @@ export class GlyphBuffer {
 	/** Direction used during shaping */
 	direction: Direction = Direction.LTR;
 
+	/** Controls how substitutions merge clusters. */
+	clusterLevel = ClusterLevel.MonotoneGraphemes;
+
 	/** Script used during shaping */
 	script: string = "Zyyy";
 
@@ -26,6 +30,9 @@ export class GlyphBuffer {
 	/** Glyph position array */
 	positions: GlyphPosition[] = [];
 
+	/** Component that preceded a mark skipped by a ligature lookup. */
+	ligatureComponents?: Map<GlyphInfo, number>;
+
 	/** Deleted glyph markers for deferred removal */
 	private _deleted: Uint8Array | null = null;
 
@@ -36,16 +43,9 @@ export class GlyphBuffer {
 	private _infoPool: GlyphInfo[] = [];
 	/** Pre-allocated position pool for reuse */
 	private _posPool: GlyphPosition[] = [];
-	/** Pre-allocated capacity hint */
-	private _capacity = 0;
-
-	/** Create buffer with pre-allocated capacity (lazy object creation) */
-	static withCapacity(capacity: number): GlyphBuffer {
-		const buffer = new GlyphBuffer();
-		// Pre-allocate arrays but NOT the objects inside them
-		// Objects are created lazily in initFromCodepointsWithFont
-		buffer._capacity = capacity;
-		return buffer;
+	/** Retain the capacity hint API. Actual allocation is lazy at initialization. */
+	static withCapacity(_capacity: number): GlyphBuffer {
+		return new GlyphBuffer();
 	}
 
 	/** Number of glyphs */
@@ -55,6 +55,8 @@ export class GlyphBuffer {
 
 	/** Reset buffer for reuse - reuses existing object pool */
 	reset(): void {
+		this.ligatureComponents = undefined;
+		this.clusterLevel = ClusterLevel.MonotoneGraphemes;
 		this.infos.length = 0;
 		this.positions.length = 0;
 		this._deleted = null;

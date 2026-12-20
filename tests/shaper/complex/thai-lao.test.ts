@@ -262,7 +262,7 @@ describe("shaper/complex/thai-lao", () => {
 			expect(cluster0).not.toBe(cluster2);
 		});
 
-		test("marks leading vowels for reordering", () => {
+		test("identifies leading vowels", () => {
 			const infos = [makeInfo(0x0e40)]; // Sara E (leading vowel)
 			setupThaiLaoMasks(infos);
 			expect(infos[0].mask & 0x100).toBe(0x100);
@@ -313,29 +313,17 @@ describe("shaper/complex/thai-lao", () => {
 			expect(infos[1].codepoint).toBe(original[1]);
 		});
 
-		test("moves leading vowel before following consonant", () => {
-			// The reorder function looks for leading vowel followed by consonant
-			// and swaps them so consonant comes first in logical order
-			const infos = [
-				makeInfo(0x0e40), // Sara E (leading vowel)
-				makeInfo(0x0e01), // Ko Kai (consonant)
-			];
+		test("preserves leading vowels between consonants", () => {
+			const infos = [makeInfo(0x0e01), makeInfo(0x0e40), makeInfo(0x0e02)];
 			reorderThaiLao(infos);
-			// After reordering: consonant comes first, then vowel
-			expect(infos[0].codepoint).toBe(0x0e01);
-			expect(infos[1].codepoint).toBe(0x0e40);
+			expect(infos.map((i) => i.codepoint)).toEqual([0x0e01, 0x0e40, 0x0e02]);
 		});
-
-		test("complex case: consonant then leading vowel then consonant", () => {
-			const infos = [
-				makeInfo(0x0e01), // Consonant 1
-				makeInfo(0x0e40), // Leading vowel
-				makeInfo(0x0e02), // Consonant 2
-			];
+		test("moves decomposed Sara Am before a tone", () => {
+			const infos = [0xe19, 0xe49, 0xe4d, 0xe32].map((cp) => makeInfo(cp));
 			reorderThaiLao(infos);
-			// Leading vowel at index 1 should move before consonant 2 at index 2
-			expect(infos[1].codepoint).toBe(0x0e02); // Consonant moved to position 1
-			expect(infos[2].codepoint).toBe(0x0e40); // Vowel moved to position 2
+			expect(infos.map((i) => i.codepoint)).toEqual([
+				0xe19, 0xe4d, 0xe49, 0xe32,
+			]);
 		});
 
 		test("does not move leading vowel if no consonant follows", () => {
@@ -362,11 +350,10 @@ describe("shaper/complex/thai-lao", () => {
 
 		test("Thai word: เก (e + ko)", () => {
 			// In Unicode: 0x0e40 (Sara E) 0x0e01 (Ko Kai)
-			// The function reorders to put consonant first
 			const infos = [makeInfo(0x0e40), makeInfo(0x0e01)];
 			reorderThaiLao(infos);
-			expect(infos[0].codepoint).toBe(0x0e01); // Consonant first
-			expect(infos[1].codepoint).toBe(0x0e40); // Vowel second
+			expect(infos[0].codepoint).toBe(0x0e40);
+			expect(infos[1].codepoint).toBe(0x0e01);
 		});
 
 		test("preserves cluster info during reordering", () => {
@@ -375,8 +362,8 @@ describe("shaper/complex/thai-lao", () => {
 				makeInfo(0x0e01, 1), // Consonant
 			];
 			reorderThaiLao(infos);
-			expect(infos[0].cluster).toBeDefined();
-			expect(infos[1].cluster).toBeDefined();
+			expect(infos[0].cluster).toBe(0);
+			expect(infos[1].cluster).toBe(1);
 		});
 
 		test("Lao leading vowel reordering", () => {
@@ -385,9 +372,8 @@ describe("shaper/complex/thai-lao", () => {
 				makeInfo(0x0e81), // Lao Ko (consonant)
 			];
 			reorderThaiLao(infos);
-			// Consonant moves before vowel
-			expect(infos[0].codepoint).toBe(0x0e81);
-			expect(infos[1].codepoint).toBe(0x0ec0);
+			expect(infos[0].codepoint).toBe(0x0ec0);
+			expect(infos[1].codepoint).toBe(0x0e81);
 		});
 
 		test("handles null entries in array", () => {
@@ -411,10 +397,9 @@ describe("shaper/complex/thai-lao", () => {
 			];
 			// @ts-expect-error - testing null handling
 			reorderThaiLao(infos);
-			// Should skip the null and find the consonant
-			expect(infos[0]?.codepoint).toBe(0x0e01);
+			expect(infos[0]?.codepoint).toBe(0x0e40);
 			expect(infos[1]).toBe(null);
-			expect(infos[2]?.codepoint).toBe(0x0e40);
+			expect(infos[2]?.codepoint).toBe(0x0e01);
 		});
 	});
 

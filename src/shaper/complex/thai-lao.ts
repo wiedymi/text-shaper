@@ -1,3 +1,4 @@
+import type { UnicodeBuffer } from "../../buffer/unicode-buffer.ts";
 import type { GlyphInfo } from "../../types.ts";
 
 /**
@@ -111,19 +112,12 @@ export function getThaiLaoCategory(cp: number): ThaiLaoCategory {
 	return ThaiLaoCategory.Other;
 }
 
-/**
- * Set up masks for Thai/Lao shaping
- *
- * Thai/Lao require:
- * 1. Reordering of pre-base vowels (they appear before consonant visually but after in Unicode)
- * 2. Proper stacking of above/below vowels and tone marks
- */
+/** Mark syllable boundaries and leading vowels for Thai and Lao. */
 export function setupThaiLaoMasks(infos: GlyphInfo[]): void {
 	// Group characters into syllable-like clusters
 	// Each cluster starts with a consonant
 
 	let clusterIndex = 0;
-	let _consonantIndex = -1;
 
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
@@ -134,7 +128,6 @@ export function setupThaiLaoMasks(infos: GlyphInfo[]): void {
 		// Consonants start new clusters
 		if (cat === ThaiLaoCategory.Consonant) {
 			clusterIndex++;
-			_consonantIndex = i;
 		}
 
 		// Store cluster info in mask
@@ -143,55 +136,52 @@ export function setupThaiLaoMasks(infos: GlyphInfo[]): void {
 		info.mask = (info.mask & 0xffffff00) | (cat & 0xff);
 		info.mask = (info.mask & 0x0000ffff) | ((clusterIndex & 0xffff) << 16);
 
-		// Mark leading vowels for reordering
+		// Mark vowels that are already in pre-base position.
 		if (cat === ThaiLaoCategory.LeadingVowel) {
-			// These need to be moved before the consonant during shaping
-			// The GSUB pref feature handles this
 			info.mask |= 0x100; // Mark for pre-base processing
 		}
 	}
 }
 
-/**
- * Reorder Thai/Lao clusters
- * Leading vowels (Sara E, Sara Ae, Sara O, Sara Ai Mai Muan, Sara Ai Mai Malai)
- * are stored after consonant in Unicode but displayed before
- */
+// SARA AM decomposes into a mark and a spacing vowel before GSUB.
+export function preprocessThaiLao(buffer: UnicodeBuffer) {
+	const { codepoints, clusters } = buffer;
+	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
+	for (let i = 0; i < codepoints.length; i++) {
+		const cp = codepoints[i]!;
+		if (cp === 0xe33 || cp === 0xeb3) {
+			result ??= {
+				codepoints: codepoints.slice(0, i),
+				clusters: clusters.slice(0, i),
+			};
+			result.codepoints.push(cp + 0x1a, cp - 1);
+			result.clusters.push(clusters[i]!, clusters[i]!);
+		} else if (result) {
+			result.codepoints.push(cp);
+			result.clusters.push(clusters[i]!);
+		}
+	}
+	return result ?? buffer;
+}
+
+// Leading vowels are already in visual order. Only the decomposed
+// nikhahit moves before preceding tone marks.
 export function reorderThaiLao(infos: GlyphInfo[]): void {
-	let i = 0;
-	while (i < infos.length) {
+	for (let i = 1; i < infos.length; i++) {
 		const info = infos[i];
-		if (!info) {
-			i++;
+		if (
+			!info ||
+			(info.codepoint !== 0xe4d && info.codepoint !== 0xecd) ||
+			infos[i + 1]?.codepoint !== info.codepoint - 0x1b
+		)
 			continue;
-		}
-
-		const cat = getThaiLaoCategory(info.codepoint);
-
-		// If we find a leading vowel, move it before its consonant
-		if (cat === ThaiLaoCategory.LeadingVowel) {
-			// Find the following consonant
-			let j = i + 1;
-			while (j < infos.length) {
-				const nextInfo = infos[j];
-				if (!nextInfo) {
-					j++;
-					continue;
-				}
-				const nextCat = getThaiLaoCategory(nextInfo.codepoint ?? 0);
-				if (nextCat === ThaiLaoCategory.Consonant) {
-					// Swap vowel and consonant
-					const temp = info;
-					infos[i] = nextInfo;
-					infos[j] = temp;
-					break;
-				}
-				if (nextCat !== ThaiLaoCategory.LeadingVowel) {
-					break;
-				}
-				j++;
-			}
-		}
-		i++;
+		let j = i;
+		while (
+			j > 0 &&
+			getThaiLaoCategory(infos[j - 1]!.codepoint) === ThaiLaoCategory.Tone
+		)
+			j--;
+		infos.copyWithin(j + 1, j, i);
+		infos[j] = info;
 	}
 }

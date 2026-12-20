@@ -464,8 +464,8 @@ describe("synthetic VVAR tests", () => {
 		offset = regionListOffset;
 		view.setUint16(offset, axisCount, false); offset += 2;
 		view.setUint16(offset, regionCount, false); offset += 2;
-		// Region 0, Axis 0: startCoord=-1.0, peakCoord=1.0, endCoord=1.0 (F2Dot14)
-		view.setInt16(offset, -16384, false); offset += 2; // startCoord = -1.0
+		// Region 0, Axis 0: startCoord=0.0, peakCoord=1.0, endCoord=1.0 (F2Dot14)
+		view.setInt16(offset, 0, false); offset += 2; // startCoord = 0.0
 		view.setInt16(offset, 16384, false); offset += 2; // peakCoord = 1.0
 		view.setInt16(offset, 16384, false); offset += 2; // endCoord = 1.0
 
@@ -559,17 +559,11 @@ describe("synthetic VVAR tests", () => {
 		const reader = new Reader(new DataView(data));
 		const vvar = parseVvar(reader);
 
-		const deltaAtMinus1 = getAdvanceHeightDelta(vvar, 0, [-1.0]);
-		const deltaAt0 = getAdvanceHeightDelta(vvar, 0, [0]);
-		const deltaAt1 = getAdvanceHeightDelta(vvar, 0, [1.0]);
-
-		// Region has startCoord=-1, peakCoord=1, endCoord=1
-		// At -1 (start), scalar = 0
-		// At 0 (halfway to peak), scalar = 0.5
-		// At 1 (peak), scalar = 1.0
-		expect(deltaAtMinus1).toBe(0);
-		expect(deltaAt0).toBe(50); // 100 * 0.5
-		expect(deltaAt1).toBe(100); // 100 * 1.0
+		// A participating axis with a positive peak cannot cross zero.
+		expect(getAdvanceHeightDelta(vvar, 0, [-1])).toBe(0);
+		expect(getAdvanceHeightDelta(vvar, 0, [0])).toBe(0);
+		expect(getAdvanceHeightDelta(vvar, 0, [0.5])).toBe(50);
+		expect(getAdvanceHeightDelta(vvar, 0, [1])).toBe(100);
 	});
 });
 

@@ -1,0 +1,144 @@
+import { expect, test } from "bun:test";
+import {
+	Direction,
+	Font,
+	GlyphBuffer,
+	shape,
+	UnicodeBuffer,
+} from "../../src/index.ts";
+import { LookupFlag } from "../../src/layout/structures/layout-common.ts";
+import { GsubLookupType } from "../../src/font/tables/gsub.ts";
+import {
+	preprocessKhmer,
+	reorderKhmer,
+} from "../../src/shaper/complex/khmer.ts";
+import { GposLookupType } from "../../src/font/tables/gpos.ts";
+import { Coverage } from "../../src/layout/structures/coverage.ts";
+import { SetDigest } from "../../src/layout/structures/set-digest.ts";
+import { __testing } from "../../src/shaper/shaper.ts";
+import type { ShapePlan } from "../../src/shaper/shape-plan.ts";
+
+test("a nested position adjustment affects only the matched occurrence", () => {
+	const buffer = new GlyphBuffer();
+	buffer.initFromCodepoints([1, 2, 2, 2], [0, 1, 2, 3], (cp) => cp);
+	const digest = new SetDigest();
+	digest.add(2);
+	const lookup = {
+		type: GposLookupType.Single,
+		flag: 0,
+		digest,
+		subtables: [
+			{
+				format: 1,
+				coverage: Coverage.format1(Uint16Array.of(2)),
+				valueFormat: 4,
+				value: { xAdvance: 25 },
+			},
+		],
+	};
+	const plan = {
+		gposLookupMap: new Map([[0, { index: 0, lookup }]]),
+	} as unknown as ShapePlan;
+	__testing.applyNestedPosLookups(
+		{ gdef: null } as Font,
+		buffer,
+		1,
+		[{ sequenceIndex: 1, lookupListIndex: 0 }],
+		plan,
+		new Map(),
+		new Int16Array(4),
+		false,
+	);
+	expect(buffer.positions.map((p) => p.xAdvance)).toEqual([0, 0, 25, 0]);
+
+	// Sequence indices exclude marks skipped by the parent rule.
+	buffer.infos[1].glyphId = 3;
+	const font = {
+		gdef: { glyphClassDef: { get: (id: number) => (id === 3 ? 3 : 1) } },
+	} as unknown as Font;
+	__testing.applyNestedPosLookups(
+		font,
+		buffer,
+		0,
+		[{ sequenceIndex: 1, lookupListIndex: 0 }],
+		plan,
+		new Map(),
+		new Int16Array(4),
+		true,
+		LookupFlag.IgnoreMarks,
+	);
+	expect(buffer.positions.map((p) => p.xAdvance)).toEqual([0, 0, 50, 0]);
+});
+
+test("Arabic joining forms respect buffer direction and per-letter masks", async () => {
+	const font = await Font.fromFile("tests/fixtures/NotoNaskhArabic[wght].ttf");
+	const text = new UnicodeBuffer()
+		.addStr("ببب")
+		.setScript("Arab")
+		.setDirection(Direction.RTL);
+	// hb-shape on the bundled font, including the three combining dots.
+	const out = shape(font, text);
+	expect(out.infos.map((g) => g.glyphId)).toEqual([321, 15, 321, 16, 321, 19]);
+	expect(out.infos.map((g) => g.cluster)).toEqual([2, 2, 1, 1, 0, 0]);
+	expect(out.positions.map((p) => p.xAdvance)).toEqual([
+		0, 817, 0, 292, 0, 275,
+	]);
+	const inferred = new UnicodeBuffer()
+		.addStr("ببب")
+		.setDirection(Direction.RTL);
+	expect(shape(font, inferred).infos.map((g) => g.glyphId)).toEqual(
+		out.infos.map((g) => g.glyphId),
+	);
+	expect(shape(font, text, { direction: "ltr" }).direction).toBe(Direction.LTR);
+});
+
+test("Khmer split vowels keep the original input and cluster", () => {
+	for (const cp of [0x17be, 0x17bf, 0x17c0, 0x17c4, 0x17c5]) {
+		const buffer = new UnicodeBuffer().addStr(String.fromCodePoint(0x1780, cp));
+		const input = preprocessKhmer(buffer);
+		expect(input.codepoints).toEqual([0x1780, 0x17c1, cp]);
+		expect(buffer.codepoints).toEqual([0x1780, cp]);
+		const out = new GlyphBuffer();
+		out.initFromCodepoints(input.codepoints, input.clusters, (c) => c);
+		reorderKhmer(out.infos);
+		expect(out.infos.map((i) => i.codepoint)).toEqual([0x17c1, 0x1780, cp]);
+		expect(out.infos.map((i) => i.cluster)).toEqual([0, 0, 0]);
+	}
+});
+
+test("ligature matching follows the font's component count and preserves long buffer indices", () => {
+	for (const [start, count] of [
+		[0, 17],
+		[65535, 2],
+	]) {
+		const buffer = new GlyphBuffer();
+		const ids = new Uint16Array(start + count).fill(2, start);
+		ids[start] = 1;
+		buffer.initFromCodepoints(ids, ids, (cp) => cp);
+		const digest = new SetDigest();
+		digest.add(1);
+		__testing.applyLigatureSubstLookup({ gdef: null } as Font, buffer, {
+			type: GsubLookupType.Ligature,
+			flag: 0,
+			digest,
+			subtables: [
+				{
+					coverage: Coverage.format1(Uint16Array.of(1)),
+					ligatureSets: [
+						{
+							ligatures: [
+								{
+									ligatureGlyph: 42,
+									componentGlyphIds: Array(count - 1).fill(2),
+								},
+							],
+						},
+					],
+				},
+			],
+		});
+		buffer.compact();
+		expect(buffer.length).toBe(start + 1);
+		expect(buffer.infos[start].glyphId).toBe(42);
+	}
+});
