@@ -75,3 +75,41 @@ test("packed glyph ranges keep sparse boundaries and explicit coverage indices",
 	expect(coverage.get(65535)).toBe(257);
 	expect(coverage.size).toBe(258);
 });
+
+test("coverage counts earlier bits across gaps, full blocks and the last glyph", () => {
+	const first = 65535 - 100;
+	const ranges = [
+		[0, 1],
+		[3, 3],
+		[7, 7],
+		[13, 48],
+		[50, 53],
+		[99, 100],
+	] as const;
+	const words = [2, ranges.length];
+	const glyphs: number[] = [];
+	for (const [start, end] of ranges) {
+		words.push(first + start, first + end, glyphs.length);
+		for (let i = start; i <= end; i++) glyphs.push(first + i);
+	}
+	const view = new DataView(new ArrayBuffer(words.length * 2));
+	words.forEach((word, i) => view.setUint16(2 * i, word));
+	const table = parseCoverage(new Reader(view));
+	expect(table.glyphs()).toEqual(glyphs);
+	for (let g = first - 1; g <= 65536; g++) {
+		const index = glyphs.indexOf(g);
+		expect(table.get(g)).toBe(index < 0 ? null : index);
+	}
+	expect(table.get(first + 2 ** 32)).toBeNull();
+	expect(table.get(first + 0.5)).toBeNull();
+});
+
+test("nonconsecutive coverage indices bypass the bitmap even for a short span", () => {
+	const words = [2, 2, 10, 12, 0, 35, 38, 65535];
+	const view = new DataView(new ArrayBuffer(words.length * 2));
+	words.forEach((word, i) => view.setUint16(2 * i, word));
+	const table = parseCoverage(new Reader(view));
+	expect(table.get(12)).toBe(2);
+	expect(table.get(13)).toBeNull();
+	expect(table.get(38)).toBe(65538);
+});

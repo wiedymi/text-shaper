@@ -33,6 +33,7 @@ export class Coverage {
 		size: number,
 		private readonly first = 0,
 		private readonly indices: Uint8Array | Uint16Array | null = null,
+		private readonly blocks: Uint32Array | null = null,
 	) {
 		this.glyphMap = glyphMap;
 		this.ranges = ranges;
@@ -77,7 +78,7 @@ export class Coverage {
 	/**
 	 * Create Format 2 coverage (ranges)
 	 * @param ranges - Array of range records defining covered glyph ranges
-	 * @returns Coverage with a bounded direct index or binary search
+	 * @returns Coverage with a bounded bitmap index or binary search
 	 */
 	static format2(ranges: RangeRecord[]): Coverage {
 		const words: number[] = [];
@@ -98,17 +99,19 @@ export class Coverage {
 		const size = ranges[last + 2]! + (end - ranges[last]! + 1);
 		const first = ranges[0]!;
 		const span = end - first + 1;
-		// Bound work by the encoded record count, even for a range covering
-		// the entire font. Fall back for nonconsecutive or overlapping records.
+		// Limit the index to 2 KiB and 32 bytes per encoded range. Keep the
+		// binary search for wider spans or nonconsecutive coverage indices.
 		if (
 			count > 1 &&
 			first >= 0 &&
 			end <= 0xffff &&
 			span > 0 &&
-			span <= 4096 &&
-			span <= count * 16
+			span <= 8192 &&
+			span <= count * 128
 		) {
-			const indices = new Uint16Array(span);
+			// Each word stores the number of preceding glyphs in its high half
+			// and a membership bit for each of the next 16 glyph IDs in its low half.
+			const blocks = new Uint32Array(Math.ceil(span / 16));
 			let previous = first - 1,
 				index = 0;
 			for (let i = 0; i < ranges.length; i += 3) {
@@ -124,9 +127,18 @@ export class Coverage {
 				)
 					return new Coverage(null, ranges, null, size);
 				previous = stop;
-				for (let g = start; g <= stop; g++) indices[g - first] = ++index;
+				for (let g = start - first; g <= stop - first; ) {
+					const bit = g & 15;
+					const length = Math.min(16 - bit, stop - first - g + 1);
+					const block = g >>> 4;
+					// Separate ranges can share a block. Keep its original base index.
+					const base = blocks[block] || index << 16;
+					blocks[block] = base | (((1 << length) - 1) << bit);
+					g += length;
+					index += length;
+				}
 			}
-			return new Coverage(null, ranges, null, size, first, indices);
+			return new Coverage(null, ranges, null, size, first, null, blocks);
 		}
 		return new Coverage(null, ranges, null, size);
 	}
@@ -146,6 +158,20 @@ export class Coverage {
 			return this.glyphMap.get(glyphId) ?? null;
 		}
 
+		if (this.blocks) {
+			const offset = glyphId - this.first;
+			if (offset !== offset >>> 0) return null;
+			const word = this.blocks[offset >>> 4]!;
+			const bit = 1 << (offset & 15);
+			if (!(word & bit)) return null;
+			// Count only the set bits before this glyph. Sum pairs, then
+			// nibbles, then bytes to get its index within the block.
+			let x = word & (bit - 1);
+			x -= (x >>> 1) & 0x5555;
+			x = (x & 0x3333) + ((x >>> 2) & 0x3333);
+			x = (x + (x >>> 4)) & 0x0f0f;
+			return (word >>> 16) + ((x + (x >>> 8)) & 31);
+		}
 		// Format 2: Binary search through ranges
 		const ranges = this.ranges!;
 		const offset = findRange(ranges, glyphId);
