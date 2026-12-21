@@ -229,3 +229,45 @@ describe("morx regressions", () => {
 		expect(result.map((info) => info.glyphId)).toEqual([50, 30]);
 	});
 });
+
+test("insertion entries and glyphs stop at the next region even in reverse order", () => {
+	const data = new DataView(new ArrayBuffer(36 + 44));
+	data.setUint16(0, 2);
+	data.setUint32(4, 1);
+	data.setUint32(12, 72);
+	data.setUint32(20, 1);
+	data.setUint32(24, 56);
+	data.setUint32(28, MorxSubtableType.Insertion);
+	// State row last, actions before the single entry. Trailing bytes belong to another table.
+	[4, 20, 36, 28, 24].forEach((v, i) => data.setUint32(36 + i * 4, v));
+	[0, 3, 17, 23, 0, 1, 0, 0xffff, 0, 1, 0, 0].forEach((v, i) =>
+		data.setUint16(56 + i * 2, v),
+	);
+	const table = parseMorx(new Reader(data)).chains[0]!.subtables[0]!;
+	if (table.type !== MorxSubtableType.Insertion)
+		throw new Error("Expected insertion");
+	expect(table.insertionGlyphs).toEqual([17, 23]);
+	expect(table.stateTable.classTable.classArray).toEqual([3]);
+	const [row] = table.stateTable.stateArray;
+	expect(row).toHaveLength(4);
+	expect(row![0]!.flags).toBe(1);
+	expect(row![0]).toBe(row![2]);
+	expect(row![1]!.currentInsertIndex).toBe(0xffff);
+});
+
+test("rearrangement entries above index 255 remain addressable", () => {
+	const data = new DataView(new ArrayBuffer(36 + 28 + 257 * 4));
+	data.setUint16(0, 2);
+	data.setUint32(4, 1);
+	data.setUint32(12, data.byteLength - 8);
+	data.setUint32(20, 1);
+	data.setUint32(24, data.byteLength - 24);
+	data.setUint32(28, MorxSubtableType.Rearrangement);
+	[4, 16, 20, 28].forEach((v, i) => data.setUint32(36 + i * 4, v));
+	data.setUint16(56, 256);
+	data.setUint16(data.byteLength - 2, 0x8000);
+	const table = parseMorx(new Reader(data)).chains[0]!.subtables[0]!;
+	if (table.type !== MorxSubtableType.Rearrangement)
+		throw new Error("Expected rearrangement");
+	expect(table.stateTable.stateArray[0]![0]!.flags).toBe(0x8000);
+});
