@@ -190,23 +190,18 @@ function parseCmapFormat0(reader: Reader): CmapFormat0 {
 	};
 }
 
-// Populate the index on demand. Keep the low code points in dedicated
-// slots so alternating scripts cannot evict ASCII or Latin-1 mappings.
-// The other 512 slots use the low nine bits. Zero means empty for the
-// key and missing for the glyph. Glyph + 1 needs 17 bits to fit 0xffff.
-function cacheLookup(
-	search: (cp: number) => GlyphId | undefined,
-	prefix: number,
-) {
-	const entries = new Uint32Array(512 + prefix);
+// All code points share one on-demand index. The low nine bits select a
+// slot. A zero key means empty. Store glyph + 1 in 17 bits so a missing
+// glyph, glyph zero and glyph 0xffff remain distinct.
+function cacheLookup(search: (cp: number) => GlyphId | undefined) {
+	const entries = new Uint32Array(512);
 	return (cp: number): GlyphId | undefined => {
-		const low = cp & 511;
-		const slot = cp >= 0 && cp < prefix ? low + 512 : low;
+		const slot = cp & 511;
 		const entry = entries[slot]!;
 		// Rebuild the full key so a fractional or oversized input cannot
 		// alias a cached code point. An empty slot decodes to a negative key.
 		const cachedKey = (entry >>> 17) - 1;
-		if (((cachedKey << 9) | low) === cp) {
+		if (((cachedKey << 9) | slot) === cp) {
 			const stored = entry & 0x1ffff;
 			return stored === 0 ? undefined : stored - 1;
 		}
@@ -273,7 +268,7 @@ function parseCmapFormat4(reader: Reader): CmapFormat4 {
 		idDeltas,
 		idRangeOffsets,
 		glyphIdArray,
-		lookup: cacheLookup(binarySearchLookup, 256),
+		lookup: cacheLookup(binarySearchLookup),
 	};
 }
 
@@ -312,7 +307,7 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 		}
 		return undefined;
 	}
-	const lookupPacked = cacheLookup(search, 128);
+	const lookupPacked = cacheLookup(search);
 	return {
 		format: 12,
 		get groups() {
