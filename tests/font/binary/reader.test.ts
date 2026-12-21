@@ -347,3 +347,72 @@ test("invalid counts leave unaligned reads intact", () => {
 	expect(reader.int16Array(2)).toEqual(new Int16Array([-32768, 32767]));
 	expect(reader.remaining).toBe(0);
 });
+
+test("scalar reads stop at the end of a nested table without advancing", () => {
+	const bytes = createBuffer(0, 1, 2, 3, 4, 5, 6, 7);
+	for (const [method, width] of [
+		["uint8", 1],
+		["int8", 1],
+		["uint16", 2],
+		["int16", 2],
+		["uint24", 3],
+		["uint32", 4],
+		["int32", 4],
+	] as const) {
+		const reader = new Reader(new DataView(bytes, 1)).slice(1, width - 1);
+		expect(() => reader[method]()).toThrow();
+		expect(reader.offset).toBe(0);
+	}
+});
+
+test("nested slices cannot escape the parent and failed probes restore position", () => {
+	const reader = new Reader(createBuffer(1, 2, 3, 4, 5, 6), 1, 3);
+	expect(() => reader.slice(1, 3).uint24()).toThrow();
+	expect(() => reader.sliceFrom(-1).uint8()).toThrow();
+	expect(() =>
+		reader.peek(() => {
+			reader.uint16();
+			return reader.uint16();
+		}),
+	).toThrow();
+	expect(reader.offset).toBe(0);
+	expect(() => reader.readAt(2, (r) => r.uint16())).toThrow();
+	expect(reader.offset).toBe(0);
+	expect(() => reader.readAt(-1, (r) => r.uint16Array(1))).toThrow();
+	expect(reader.offset).toBe(0);
+});
+
+test("signed and unsigned arrays agree with big-endian reads at odd offsets", () => {
+	const bytes = createBuffer(
+		7,
+		0xff,
+		0xff,
+		0xff,
+		0xff,
+		0x80,
+		0,
+		0,
+		0,
+		0x7f,
+		0xff,
+		0xff,
+		0xff,
+	);
+	const reader = new Reader(new DataView(bytes, 1));
+	expect([...reader.uint32Array(3)]).toEqual([
+		0xffffffff, 0x80000000, 0x7fffffff,
+	]);
+	reader.seek(0);
+	expect(reader.int32()).toBe(-1);
+	expect(reader.int32()).toBe(-2147483648);
+	expect(reader.uint32()).toBe(2147483647);
+	reader.seek(0);
+	expect([...reader.int16Array(6)]).toEqual([-1, -1, -32768, 0, 32767, -1]);
+});
+
+test("list reads check bounds and preserve all unsigned values", () => {
+	const r = new Reader(createBuffer(7, 0, 1, 0x80, 0, 0xff, 0xff), 1, 6);
+	expect(() => r.uint16List(4)).toThrow();
+	expect(r.uint16List(3)).toEqual([1, 32768, 65535]);
+	expect(r.remaining).toBe(0);
+});

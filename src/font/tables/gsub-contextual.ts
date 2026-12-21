@@ -168,9 +168,7 @@ function parseContextFormat1(reader: Reader): ContextSubstFormat1 {
 			const ruleReader = rsReader.sliceFrom(ruleOffset);
 			const glyphCount = ruleReader.uint16();
 			const lookupCount = ruleReader.uint16();
-			const typedArr = ruleReader.uint16Array(glyphCount - 1);
-			const inputSequence = new Array(typedArr.length);
-			for (let k = 0; k < typedArr.length; k++) inputSequence[k] = typedArr[k];
+			const inputSequence = ruleReader.uint16List(glyphCount - 1);
 			const lookupRecords = parseLookupRecords(ruleReader, lookupCount);
 
 			rules.push({ glyphCount, inputSequence, lookupRecords });
@@ -209,9 +207,7 @@ function parseContextFormat2(reader: Reader): ContextSubstFormat2 {
 			const ruleReader = crsReader.sliceFrom(ruleOffset);
 			const glyphCount = ruleReader.uint16();
 			const lookupCount = ruleReader.uint16();
-			const typedArr = ruleReader.uint16Array(glyphCount - 1);
-			const inputClasses = new Array(typedArr.length);
-			for (let k = 0; k < typedArr.length; k++) inputClasses[k] = typedArr[k];
+			const inputClasses = ruleReader.uint16List(glyphCount - 1);
 			const lookupRecords = parseLookupRecords(ruleReader, lookupCount);
 
 			rules.push({ glyphCount, inputClasses, lookupRecords });
@@ -294,22 +290,13 @@ function parseChainingFormat1(reader: Reader): ChainingContextFormat1 {
 			const ruleReader = crsReader.sliceFrom(ruleOffset);
 
 			const backtrackCount = ruleReader.uint16();
-			const backtrackTyped = ruleReader.uint16Array(backtrackCount);
-			const backtrackSequence = new Array(backtrackTyped.length);
-			for (let k = 0; k < backtrackTyped.length; k++)
-				backtrackSequence[k] = backtrackTyped[k];
+			const backtrackSequence = ruleReader.uint16List(backtrackCount);
 
 			const inputCount = ruleReader.uint16();
-			const inputTyped = ruleReader.uint16Array(inputCount - 1);
-			const inputSequence = new Array(inputTyped.length);
-			for (let k = 0; k < inputTyped.length; k++)
-				inputSequence[k] = inputTyped[k];
+			const inputSequence = ruleReader.uint16List(inputCount - 1);
 
 			const lookaheadCount = ruleReader.uint16();
-			const lookaheadTyped = ruleReader.uint16Array(lookaheadCount);
-			const lookaheadSequence = new Array(lookaheadTyped.length);
-			for (let k = 0; k < lookaheadTyped.length; k++)
-				lookaheadSequence[k] = lookaheadTyped[k];
+			const lookaheadSequence = ruleReader.uint16List(lookaheadCount);
 
 			const lookupCount = ruleReader.uint16();
 			const lookupRecords = parseLookupRecords(ruleReader, lookupCount);
@@ -360,22 +347,13 @@ function parseChainingFormat2(reader: Reader): ChainingContextFormat2 {
 			const ruleReader = ccrsReader.sliceFrom(ruleOffset);
 
 			const backtrackCount = ruleReader.uint16();
-			const backtrackTyped = ruleReader.uint16Array(backtrackCount);
-			const backtrackClasses = new Array(backtrackTyped.length);
-			for (let k = 0; k < backtrackTyped.length; k++)
-				backtrackClasses[k] = backtrackTyped[k];
+			const backtrackClasses = ruleReader.uint16List(backtrackCount);
 
 			const inputCount = ruleReader.uint16();
-			const inputTyped = ruleReader.uint16Array(inputCount - 1);
-			const inputClasses = new Array(inputTyped.length);
-			for (let k = 0; k < inputTyped.length; k++)
-				inputClasses[k] = inputTyped[k];
+			const inputClasses = ruleReader.uint16List(inputCount - 1);
 
 			const lookaheadCount = ruleReader.uint16();
-			const lookaheadTyped = ruleReader.uint16Array(lookaheadCount);
-			const lookaheadClasses = new Array(lookaheadTyped.length);
-			for (let k = 0; k < lookaheadTyped.length; k++)
-				lookaheadClasses[k] = lookaheadTyped[k];
+			const lookaheadClasses = ruleReader.uint16List(lookaheadCount);
 
 			const lookupCount = ruleReader.uint16();
 			const lookupRecords = parseLookupRecords(ruleReader, lookupCount);

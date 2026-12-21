@@ -195,3 +195,23 @@ test("kerning preserves explicit zero pairs, signed advances and edits", () => {
 		expect(advance(7)).toBe(0);
 	}
 });
+
+test("pair set edits and replacements override decoded kerning rows", () => {
+	const lookup = __testing.parseGposLookup(
+		words([
+			2, 0, 1, 8, 1, 14, 4, 0, 2, 22, 28, 1, 2, 5, 6, 1, 7, -19, 1, 9, 42,
+		]),
+	);
+	if (lookup?.type !== GposLookupType.Pair)
+		throw new Error("expected pair lookup");
+	const table = lookup.subtables[0];
+	if (table?.format !== 1) throw new Error("expected explicit kerning pairs");
+	expect(getKerning(lookup, 6, 9)?.xAdvance1).toBe(42);
+	expect(getKerning(lookup, 5, 7)?.xAdvance1).toBe(-19);
+	const rows = table.pairSets;
+	expect(rows).toBe(table.pairSets);
+	rows[1]!.pairValueRecords[0]!.value1.xAdvance = 13;
+	expect(getKerning(lookup, 6, 9)?.xAdvance1).toBe(13);
+	table.pairSets = [];
+	expect(getKerning(lookup, 5, 7)).toBeNull();
+});

@@ -224,11 +224,11 @@ export function parseCoverage(reader: Reader): Coverage {
 }
 
 /**
- * Parse Coverage from offset (creates sub-reader)
+ * Parse Coverage at a table-relative offset and restore the cursor.
  * @param reader - Binary reader positioned at parent table
- * @param offset - Offset from reader's current position to coverage table
+ * @param offset - Offset from the start of the parent table
  * @returns Parsed coverage instance
  */
 export function parseCoverageAt(reader: Reader, offset: number): Coverage {
-	return parseCoverage(reader.sliceFrom(offset));
+	return reader.readAt(offset, parseCoverage);
 }

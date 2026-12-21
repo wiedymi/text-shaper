@@ -179,12 +179,12 @@ export function parseClassDef(reader: Reader): ClassDef {
 /**
  * Parse ClassDef from offset, or return empty if offset is 0
  * @param reader - Binary reader positioned at parent table
- * @param offset - Offset from reader's current position to class definition table
+ * @param offset - Offset from the start of the parent table
  * @returns Parsed ClassDef instance, or empty ClassDef if offset is 0
  */
 export function parseClassDefAt(reader: Reader, offset: number): ClassDef {
 	if (offset === 0) {
 		return EMPTY_CLASS_DEF;
 	}
-	return parseClassDef(reader.sliceFrom(offset));
+	return reader.readAt(offset, parseClassDef);
 }

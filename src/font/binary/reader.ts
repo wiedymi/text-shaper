@@ -18,16 +18,26 @@ import type {
 export class Reader {
 	private readonly data: DataView;
 	private readonly start: number;
-	private readonly end: number;
 	private pos: number;
 
 	constructor(buffer: ArrayBuffer | DataView, offset = 0, length?: number) {
-		// DataView accessors take offsets relative to the view. Only bytes()
-		// needs the underlying ArrayBuffer offset.
-		this.data = buffer instanceof DataView ? buffer : new DataView(buffer);
+		// The view ends at the table boundary. Slices that end there share it.
+		// Keep positions relative to the supplied DataView, even at odd offsets.
+		const view = buffer instanceof DataView ? buffer : new DataView(buffer);
+		if (!Number.isInteger(offset) || offset < 0 || offset > view.byteLength)
+			throw new RangeError("Invalid reader offset");
+		if (length === undefined) this.data = view;
+		else {
+			const end = offset + length;
+			if (!Number.isInteger(length) || length < 0 || end > view.byteLength)
+				throw new RangeError("Invalid font table length");
+			this.data =
+				end === view.byteLength
+					? view
+					: new DataView(view.buffer, view.byteOffset, end);
+		}
 		this.start = offset;
-		this.end = length === undefined ? this.data.byteLength : offset + length;
-		this.pos = this.start;
+		this.pos = offset;
 	}
 
 	/** Current read position relative to start */
@@ -37,82 +47,81 @@ export class Reader {
 
 	/** Bytes remaining to read */
 	get remaining(): number {
-		return this.end - this.pos;
+		return this.data.byteLength - this.pos;
 	}
 
 	/** Total length of this reader's view */
 	get length(): number {
-		return this.end - this.start;
+		return this.data.byteLength - this.start;
 	}
 
 	/** Seek to absolute offset (relative to this reader's start) */
 	seek(offset: number): void {
+		if (!Number.isSafeInteger(offset) || offset < 0)
+			throw new RangeError("Invalid reader offset");
 		this.pos = this.start + offset;
 	}
 
 	/** Skip bytes */
 	skip(bytes: number): void {
-		this.pos += bytes;
+		this.seek(this.offset + bytes);
 	}
 
 	/** Create a sub-reader (zero-copy slice) */
 	slice(offset: number, length: number): Reader {
+		if (offset < 0) throw new RangeError("Slice outside font table");
 		return new Reader(this.data, this.start + offset, length);
 	}
 
-	/** Create a sub-reader from current position */
+	/** Create a sub-reader from a table-relative offset. */
 	sliceFrom(offset: number): Reader {
-		return new Reader(
-			this.data,
-			this.start + offset,
-			this.end - this.start - offset,
-		);
+		if (offset < 0) throw new RangeError("Slice outside font table");
+		return new Reader(this.data, this.start + offset);
 	}
 
 	/** Peek at a value without advancing position */
 	peek<T>(fn: () => T): T {
 		const savedPos = this.pos;
-		const result = fn();
-		this.pos = savedPos;
-		return result;
+		try {
+			return fn();
+		} finally {
+			this.pos = savedPos;
+		}
 	}
 
 	// Primitive readers (big-endian)
 
+	// Check the whole value before advancing, including on failed probes.
+	private take(width: number): number {
+		const start = this.pos;
+		if (start + width > this.data.byteLength)
+			throw new RangeError("Read outside font table");
+		this.pos = start + width;
+		return start;
+	}
+
 	uint8(): uint8 {
-		const value = this.data.getUint8(this.pos);
-		this.pos += 1;
-		return value;
+		return this.data.getUint8(this.take(1));
 	}
 
 	int8(): number {
-		const value = this.data.getInt8(this.pos);
-		this.pos += 1;
-		return value;
+		return this.data.getInt8(this.take(1));
 	}
 
 	uint16(): uint16 {
-		const value = this.data.getUint16(this.pos, false);
-		this.pos += 2;
-		return value;
+		return this.data.getUint16(this.take(2));
 	}
 
 	int16(): int16 {
-		const value = this.data.getInt16(this.pos, false);
-		this.pos += 2;
-		return value;
+		return this.data.getInt16(this.take(2));
 	}
 
 	uint32(): uint32 {
-		const value = this.data.getUint32(this.pos, false);
-		this.pos += 4;
-		return value;
+		return this.data.getUint32(this.take(4));
 	}
 
 	int32(): int32 {
-		const value = this.data.getInt32(this.pos, false);
-		this.pos += 4;
-		return value;
+		return this.data.getInt32(this.take(4));
 	}
 
 	// OpenType-specific types
@@ -172,11 +181,8 @@ export class Reader {
 
 	/** 24-bit unsigned integer */
 	uint24(): number {
-		const b0 = this.data.getUint8(this.pos);
-		const b1 = this.data.getUint8(this.pos + 1);
-		const b2 = this.data.getUint8(this.pos + 2);
-		this.pos += 3;
-		return (b0 << 16) | (b1 << 8) | b2;
+		const start = this.take(3);
+		return (this.data.getUint16(start) << 8) | this.data.getUint8(start + 2);
 	}
 
 	// Array readers
@@ -189,6 +195,17 @@ export class Reader {
 
 	uint8Array(count: number): Uint8Array {
 		return this.bytes(count).slice();
+	}
+
+	// OpenType feature and lookup indices use writable number arrays.
+	uint16List(count: number): number[] {
+		this.checkArrayCount(count, 2);
+		const values = new Array<number>(count);
+		const data = this.data,
+			start = this.pos;
+		for (let i = 0; i < count; i++) values[i] = data.getUint16(start + 2 * i);
+		this.pos += count * 2;
+		return values;
 	}
 
 	uint16Array(count: number): Uint16Array {
@@ -282,9 +299,11 @@ export class Reader {
 	/** Read value at specific offset without moving position */
 	readAt<T>(offset: number, fn: (reader: Reader) => T): T {
 		const savedPos = this.pos;
-		this.pos = this.start + offset;
-		const result = fn(this);
-		this.pos = savedPos;
-		return result;
+		this.seek(offset);
+		try {
+			return fn(this);
+		} finally {
+			this.pos = savedPos;
+		}
 	}
 }

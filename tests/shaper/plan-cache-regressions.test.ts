@@ -55,3 +55,15 @@ test("nearby coordinates on opposite sides of a condition use distinct plans", (
 		}
 	}
 });
+
+test("feature overrides do not leak into the next font or script", () => {
+	for (const script of ["latn", "arab", "deva", "khmr", "mymr", "thai"]) {
+		const defaultLiga = !["deva", "khmr", "mymr"].includes(script);
+		const changed = createShapePlan(fixture(), script, null, "ltr", [
+			feature("liga", !defaultLiga),
+		]);
+		const fresh = createShapePlan(fixture(), script, null, "ltr");
+		expect(changed.gsubLookups).toHaveLength(Number(!defaultLiga));
+		expect(fresh.gsubLookups).toHaveLength(Number(defaultLiga));
+	}
+});

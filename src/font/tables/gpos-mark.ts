@@ -134,7 +134,7 @@ export function parseAnchor(reader: Reader): Anchor {
 
 export function parseAnchorAt(reader: Reader, offset: number): Anchor | null {
 	if (offset === 0) return null;
-	return parseAnchor(reader.sliceFrom(offset));
+	return reader.readAt(offset, parseAnchor);
 }
 
 export function parseMarkArray(reader: Reader): MarkArray {
@@ -144,7 +144,7 @@ export function parseMarkArray(reader: Reader): MarkArray {
 	const markRecords: MarkRecord[] = new Array(markCount);
 	for (let i = 0; i < markCount; i++) {
 		const markClass = reader.uint16();
-		const markAnchor = parseAnchor(reader.sliceFrom(reader.offset16()));
+		const markAnchor = reader.readAt(reader.offset16(), parseAnchor);
 		markRecords[i] = { markClass, markAnchor };
 	}
 	return { markRecords };

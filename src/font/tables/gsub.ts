@@ -5,7 +5,6 @@ import {
 import {
 	type FeatureList,
 	parseLayoutTable,
-	readUint16List,
 	type ScriptList,
 } from "../../layout/structures/layout-common.ts";
 import {
@@ -217,7 +216,7 @@ function parseSingleSubst(
 		} else if (format === 2) {
 			const coverageOffset = r.offset16();
 			const glyphCount = r.uint16();
-			const substituteGlyphIds = readUint16List(r, glyphCount);
+			const substituteGlyphIds = r.uint16List(glyphCount);
 			const coverage = parseCoverageAt(r, coverageOffset);
 			subtables.push({ format: 2, coverage, substituteGlyphIds });
 		}
@@ -249,7 +248,7 @@ function parseMultipleSubst(
 				const seqOffset = sequenceOffsets[j]!;
 				const seqReader = r.sliceFrom(seqOffset);
 				const glyphCount = seqReader.uint16();
-				const seq = readUint16List(seqReader, glyphCount);
+				const seq = seqReader.uint16List(glyphCount);
 				sequences.push(seq);
 			}
 
@@ -283,7 +282,7 @@ function parseAlternateSubst(
 				const altOffset = alternateSetOffsets[j]!;
 				const altReader = r.sliceFrom(altOffset);
 				const glyphCount = altReader.uint16();
-				const alts = readUint16List(altReader, glyphCount);
+				const alts = altReader.uint16List(glyphCount);
 				alternateSets.push(alts);
 			}
 
@@ -325,10 +324,7 @@ function parseLigatureSubst(
 					const ligReader = setReader.sliceFrom(ligOffset);
 					const ligatureGlyph = ligReader.uint16();
 					const componentCount = ligReader.uint16();
-					const componentGlyphIds = readUint16List(
-						ligReader,
-						componentCount - 1,
-					);
+					const componentGlyphIds = ligReader.uint16List(componentCount - 1);
 					ligatures.push({ ligatureGlyph, componentGlyphIds });
 				}
 
@@ -363,7 +359,7 @@ function parseReverseChainingSingleSubst(
 			const lookaheadCoverageOffsets = r.uint16Array(lookaheadCount);
 
 			const glyphCount = r.uint16();
-			const substituteGlyphIds = readUint16List(r, glyphCount);
+			const substituteGlyphIds = r.uint16List(glyphCount);
 
 			const coverage = parseCoverageAt(r, coverageOffset);
 

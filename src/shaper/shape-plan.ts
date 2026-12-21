@@ -92,61 +92,103 @@ function buildLookupMap<T>(
 	return lookupMap;
 }
 
-/** Baseline GSUB features (always enabled) */
-const DEFAULT_GSUB_FEATURES = [
-	"ccmp", // Glyph composition/decomposition
-	"locl", // Localized forms
-	"rlig", // Required ligatures
-	"rclt", // Required contextual alternates
-	"calt", // Contextual alternates
-	"liga", // Standard ligatures
+// Plans only query these sets. A caller's overrides get their own copy.
+const commonFeatures = [
+	"ccmp",
+	"locl",
+	"rlig",
+	"rclt",
+	"calt",
+	"liga",
+	"kern",
+	"mark",
+	"mkmk",
 ];
-
-/** Default GPOS features (always enabled) */
-const DEFAULT_GPOS_FEATURES = [
-	"kern", // Kerning
-	"mark", // Mark positioning
-	"mkmk", // Mark-to-mark positioning
+function featureSet(extra: string[], ligatures = true): ReadonlySet<Tag> {
+	const features = new Set(
+		[...commonFeatures, ...extra].map((name) => tag(name)),
+	);
+	if (!ligatures) features.delete(tag("liga"));
+	return features;
+}
+const defaults = featureSet([]);
+const syriac = featureSet(getSyriacFeatures());
+const arabic = featureSet(getArabicFeatures());
+const mongolian = featureSet(getMongolianFeatures());
+const tibetan = featureSet(getTibetanFeatures());
+const ethiopic = featureSet(getEthiopicFeatures());
+const georgian = featureSet(getGeorgianFeatures());
+const thaiLao = featureSet(["dist"]);
+const khmer = featureSet(
+	[
+		"pref",
+		"abvf",
+		"abvs",
+		"abvm",
+		"blwf",
+		"pstf",
+		"pres",
+		"blws",
+		"psts",
+		"clig",
+		"dist",
+		"blwm",
+	],
+	false,
+);
+const basicIndic = [
+	"rphf",
+	"pref",
+	"blwf",
+	"pstf",
+	"pres",
+	"abvs",
+	"blws",
+	"psts",
+	"dist",
+	"abvm",
+	"blwm",
 ];
-
-/** Script-specific default GSUB features */
-function getDefaultGsubFeatures(script: string): string[] {
-	const features = new Set<string>(DEFAULT_GSUB_FEATURES);
-	const scriptTag = script.padEnd(4, " ");
-	const scriptLower = scriptTag.toLowerCase();
-
-	if (usesSyriac(scriptTag)) {
-		for (const feature of getSyriacFeatures()) {
-			features.add(feature);
-		}
-	} else if (
-		scriptLower === "arab" ||
-		scriptLower === "mand" ||
-		scriptLower === "nko " ||
-		scriptLower === "nkoo"
-	) {
-		for (const feature of getArabicFeatures()) {
-			features.add(feature);
-		}
-	} else if (usesMongolian(scriptTag)) {
-		for (const feature of getMongolianFeatures()) {
-			features.add(feature);
-		}
-	} else if (usesTibetan(scriptTag)) {
-		for (const feature of getTibetanFeatures()) {
-			features.add(feature);
-		}
-	} else if (usesEthiopic(scriptTag)) {
-		for (const feature of getEthiopicFeatures()) {
-			features.add(feature);
-		}
-	} else if (usesGeorgian(scriptTag)) {
-		for (const feature of getGeorgianFeatures()) {
-			features.add(feature);
-		}
+const myanmar = featureSet(basicIndic, false);
+const devanagari = featureSet(
+	[...basicIndic, "nukt", "akhn", "rkrf", "half", "vatu", "cjct", "haln"],
+	false,
+);
+function defaultFeatures(script: string): ReadonlySet<Tag> {
+	switch (script) {
+		case "deva":
+			return devanagari;
+		case "khmr":
+			return khmer;
+		case "mymr":
+			return myanmar;
+		case "thai":
+		case "lao ":
+			return thaiLao;
 	}
+	const scriptTag = script.padEnd(4, " ");
+	if (usesSyriac(scriptTag)) return syriac;
+	switch (scriptTag.toLowerCase()) {
+		case "arab":
+		case "mand":
+		case "nko ":
+		case "nkoo":
+			return arabic;
+	}
+	if (usesMongolian(scriptTag)) return mongolian;
+	if (usesTibetan(scriptTag)) return tibetan;
+	if (usesEthiopic(scriptTag)) return ethiopic;
+	if (usesGeorgian(scriptTag)) return georgian;
+	return defaults;
+}
 
-	return [...features];
+function withOverrides(base: ReadonlySet<Tag>, overrides: ShapeFeature[]) {
+	const enabled = new Set(base);
+	for (const feature of overrides) {
+		if (feature.enabled) enabled.add(feature.tag);
+		else enabled.delete(feature.tag);
+	}
+	return enabled;
 }
 
 /** Generate cache key for shape plan */
@@ -259,78 +301,10 @@ function createShapePlanInternal(
 	const scriptTag = tag(script.padEnd(4, " "));
 	const languageTag = language ? tag(language.padEnd(4, " ")) : null;
 
-	// Collect enabled features
-	const enabledFeatures = new Set<Tag>();
-
-	// Add default features
-	const gsubDefaults = getDefaultGsubFeatures(script);
-	for (let i = 0; i < gsubDefaults.length; i++) {
-		enabledFeatures.add(tag(gsubDefaults[i]!));
-	}
-	for (let i = 0; i < DEFAULT_GPOS_FEATURES.length; i++) {
-		enabledFeatures.add(tag(DEFAULT_GPOS_FEATURES[i]!));
-	}
-
-	// COENG pairs can form pre-, below- or post-base glyphs. Select
-	// contextual forms and attachment lookups before applying user overrides.
-	if (script === "khmr") {
-		enabledFeatures.delete(tag("liga"));
-		for (const feature of [
-			"pref",
-			"abvf",
-			"abvs",
-			"abvm",
-			"blwf",
-			"pstf",
-			"pres",
-			"blws",
-			"psts",
-			"clig",
-			"dist",
-			"blwm",
-		]) {
-			enabledFeatures.add(tag(feature));
-		}
-	}
-
-	if (script === "thai" || script === "lao ") enabledFeatures.add(tag("dist"));
-	if (script === "deva" || script === "mymr") {
-		enabledFeatures.delete(tag("liga"));
-		for (const feature of [
-			"rphf",
-			"pref",
-			"blwf",
-			"pstf",
-			"pres",
-			"abvs",
-			"blws",
-			"psts",
-			"dist",
-			"abvm",
-			"blwm",
-		])
-			enabledFeatures.add(tag(feature));
-		if (script === "deva")
-			for (const feature of [
-				"nukt",
-				"akhn",
-				"rkrf",
-				"half",
-				"vatu",
-				"cjct",
-				"haln",
-			])
-				enabledFeatures.add(tag(feature));
-	}
-	// Apply user features
-	for (let i = 0; i < userFeatures.length; i++) {
-		const feat = userFeatures[i]!;
-		if (feat.enabled) {
-			enabledFeatures.add(feat.tag);
-		} else {
-			enabledFeatures.delete(feat.tag);
-		}
-	}
+	const base = defaultFeatures(script);
+	const enabledFeatures = userFeatures.length
+		? withOverrides(base, userFeatures)
+		: base;
 
 	// Collect GSUB lookups (with feature variations support)
 	const gsubLookups = collectLookups(
@@ -416,7 +390,7 @@ function collectLookups<T extends { lookups: unknown[] }>(
 	table: T | null,
 	scriptTag: Tag,
 	languageTag: Tag | null,
-	enabledFeatures: Set<Tag>,
+	enabledFeatures: ReadonlySet<Tag>,
 	axisCoords: number[] | null,
 	stages?: Tag[],
 ): LookupEntry<unknown>[] {
@@ -433,7 +407,6 @@ function collectLookups<T extends { lookups: unknown[] }>(
 				: scriptTag === tag("arab")
 					? joiningForms
 					: undefined;
-	const order = stages ? new Map<number, number>() : undefined;
 
 	// Find script
 	const modernTag =
@@ -468,8 +441,9 @@ function collectLookups<T extends { lookups: unknown[] }>(
 			: null;
 
 	// Build a map of feature indices to their substituted lookup lists
-	const featureSubstitutions = new Map<uint16, uint16[]>();
+	let featureSubstitutions: Map<uint16, uint16[]> | undefined;
 	if (matchingVariation) {
+		featureSubstitutions = new Map();
 		const subs = matchingVariation.featureTableSubstitution.substitutions;
 		for (let i = 0; i < subs.length; i++) {
 			const subst = subs[i]!;
@@ -480,6 +454,10 @@ function collectLookups<T extends { lookups: unknown[] }>(
 		}
 	}
 
+	const indexed = layoutLookups<unknown>(gsub);
+	// Stage numbers start at one. Zero sorts after all ordered stages.
+	// Use one byte per lookup in the font, including unsupported lookups.
+	const order = stages ? new Uint8Array(indexed.length) : undefined;
 	let joiners: Map<number, JoinerPolicy> | undefined;
 	// Process required lookups with the same joiner policy and stage ordering.
 	const featureIndices = langSys.featureIndices;
@@ -491,7 +469,7 @@ function collectLookups<T extends { lookups: unknown[] }>(
 
 		if (f < 0 || enabledFeatures.has(featureRecord.featureTag)) {
 			// Check if this feature has a substitution
-			const substitutedLookups = featureSubstitutions.get(featureIndex);
+			const substitutedLookups = featureSubstitutions?.get(featureIndex);
 			const lookups =
 				substitutedLookups ?? featureRecord.feature.lookupListIndices;
 			const mask = f < 0 ? 0 : (forms?.get(featureRecord.featureTag) ?? 0);
@@ -504,16 +482,15 @@ function collectLookups<T extends { lookups: unknown[] }>(
 							feature === tag("rlig")
 						? JoinerPolicy.Skip
 						: undefined;
+			const stage = stages?.indexOf(feature) ?? -1;
 			for (const index of lookups) {
+				if (index >= indexed.length) continue;
 				if (policy !== undefined) {
 					joiners ??= new Map();
 					joiners.set(index, policy);
 				}
-				if (stages && order) {
-					const stage = stages.indexOf(featureRecord.featureTag);
-					if (stage >= 0)
-						order.set(index, Math.min(stage, order.get(index) ?? Infinity));
-				}
+				if (order && stage >= 0 && (!order[index] || stage + 1 < order[index]!))
+					order[index] = stage + 1;
 				const previous = lookupIndices.get(index);
 				lookupIndices.set(
 					index,
@@ -525,13 +502,13 @@ function collectLookups<T extends { lookups: unknown[] }>(
 
 	// Convert to sorted array with lookup objects
 	const result: LookupEntry<unknown>[] = [];
-	const indexed = layoutLookups<unknown>(gsub);
-	const sortedIndices = [...lookupIndices.keys()].sort(
-		(a, b) =>
-			(order?.get(a) ?? indicStages.length) -
-				(order?.get(b) ?? indicStages.length) || a - b,
+	const sortedIndices = [...lookupIndices.keys()];
+	const last = (stages?.length ?? 0) + 1;
+	sortedIndices.sort(
+		order
+			? (a, b) => (order[a] || last) - (order[b] || last) || a - b
+			: (a, b) => a - b,
 	);
-
 	for (let i = 0; i < sortedIndices.length; i++) {
 		const index = sortedIndices[i]!;
 		const lookup = indexed.get(index);

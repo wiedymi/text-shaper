@@ -364,6 +364,7 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 	const stride =
 		2 + valueRecordSize(valueFormat1) + valueRecordSize(valueFormat2);
 	const pairSets: PairSet[] = new Array(pairSetCount);
+	const advancesOnly = valueFormat1 === ValueFormat.XAdvance && !valueFormat2;
 
 	for (let i = 0; i < pairSetOffsets.length; i++) {
 		const pairSetOffset = pairSetOffsets[i]!;
@@ -376,9 +377,13 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 
 		for (let j = 0; j < pairValueCount; j++) {
 			const secondGlyph = r.uint16();
-			const value1 = parseValueRecord(r, valueFormat1);
-			const value2 = parseValueRecord(r, valueFormat2);
-			pairValueRecords[j] = { secondGlyph, value1, value2 };
+			pairValueRecords[j] = advancesOnly
+				? { secondGlyph, value1: { xAdvance: r.int16() }, value2: {} }
+				: {
+						secondGlyph,
+						value1: parseValueRecord(r, valueFormat1),
+						value2: parseValueRecord(r, valueFormat2),
+					};
 		}
 
 		pairSets[i] = { pairValueRecords };

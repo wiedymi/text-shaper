@@ -83,78 +83,37 @@ export function getMarkAttachmentType(lookupFlag: uint16): number {
 /** Parse ScriptList */
 export function parseScriptList(reader: Reader): ScriptList {
 	const scriptCount = reader.uint16();
-	const scriptRecords: Array<{ tag: Tag; offset: uint16 }> = [];
-
+	reader.ensureRemaining(scriptCount * 6);
+	const scripts: ScriptRecord[] = new Array(scriptCount);
 	for (let i = 0; i < scriptCount; i++) {
-		scriptRecords.push({
-			tag: reader.tag(),
-			offset: reader.offset16(),
-		});
+		const scriptTag = reader.tag();
+		const script = parseScript(reader.sliceFrom(reader.offset16()));
+		scripts[i] = { scriptTag, script };
 	}
-
-	const scripts: ScriptRecord[] = [];
-	for (let i = 0; i < scriptRecords.length; i++) {
-		const record = scriptRecords[i]!;
-		const scriptReader = reader.sliceFrom(record.offset);
-		const script = parseScript(scriptReader);
-		scripts.push({
-			scriptTag: record.tag,
-			script,
-		});
-	}
-
 	return { scripts };
 }
 
 function parseScript(reader: Reader): Script {
 	const defaultLangSysOffset = reader.offset16();
-	const langSysCount = reader.uint16();
-
-	const langSysRecords: Array<{ tag: Tag; offset: uint16 }> = [];
-	for (let i = 0; i < langSysCount; i++) {
-		langSysRecords.push({
-			tag: reader.tag(),
-			offset: reader.offset16(),
-		});
+	const count = reader.uint16();
+	reader.ensureRemaining(count * 6);
+	const defaultLangSys = defaultLangSysOffset
+		? reader.readAt(defaultLangSysOffset, parseLangSys)
+		: null;
+	const langSysRecords: LangSysRecord[] = new Array(count);
+	for (let i = 0; i < count; i++) {
+		const langSysTag = reader.tag();
+		const langSys = reader.readAt(reader.offset16(), parseLangSys);
+		langSysRecords[i] = { langSysTag, langSys };
 	}
-
-	// Parse default language system
-	let defaultLangSys: LangSys | null = null;
-	if (defaultLangSysOffset !== 0) {
-		defaultLangSys = parseLangSys(reader.sliceFrom(defaultLangSysOffset));
-	}
-
-	// Parse language system records
-	const parsedLangSysRecords: LangSysRecord[] = [];
-	for (let i = 0; i < langSysRecords.length; i++) {
-		const record = langSysRecords[i]!;
-		const langSys = parseLangSys(reader.sliceFrom(record.offset));
-		parsedLangSysRecords.push({
-			langSysTag: record.tag,
-			langSys,
-		});
-	}
-
-	return {
-		defaultLangSys,
-		langSysRecords: parsedLangSysRecords,
-	};
-}
-
-// Feature indices, offsets and glyph sequences are plain arrays in the
-// parsed tables. Read into their final storage after checking the full span.
-export function readUint16List(reader: Reader, count: number): uint16[] {
-	reader.ensureRemaining(count * 2);
-	const values = new Array<uint16>(count);
-	for (let i = 0; i < count; i++) values[i] = reader.uint16();
-	return values;
+	return { defaultLangSys, langSysRecords };
 }
 
 function parseLangSys(reader: Reader): LangSys {
 	const _lookupOrderOffset = reader.offset16(); // Reserved, always 0
 	const requiredFeatureIndex = reader.uint16();
 	const featureIndexCount = reader.uint16();
-	const featureIndices = readUint16List(reader, featureIndexCount);
+	const featureIndices = reader.uint16List(featureIndexCount);
 
 	return {
 		requiredFeatureIndex,
@@ -165,33 +124,20 @@ function parseLangSys(reader: Reader): LangSys {
 /** Parse FeatureList */
 export function parseFeatureList(reader: Reader): FeatureList {
 	const featureCount = reader.uint16();
-	const featureRecords: Array<{ tag: Tag; offset: uint16 }> = [];
-
+	reader.ensureRemaining(featureCount * 6);
+	const features: FeatureRecord[] = new Array(featureCount);
 	for (let i = 0; i < featureCount; i++) {
-		featureRecords.push({
-			tag: reader.tag(),
-			offset: reader.offset16(),
-		});
+		const featureTag = reader.tag();
+		const feature = reader.readAt(reader.offset16(), parseFeature);
+		features[i] = { featureTag, feature };
 	}
-
-	const features: FeatureRecord[] = [];
-	for (let i = 0; i < featureRecords.length; i++) {
-		const record = featureRecords[i]!;
-		const featureReader = reader.sliceFrom(record.offset);
-		const feature = parseFeature(featureReader);
-		features.push({
-			featureTag: record.tag,
-			feature,
-		});
-	}
-
 	return { features };
 }
 
 export function parseFeature(reader: Reader): Feature {
 	const featureParamsOffset = reader.offset16();
 	const lookupIndexCount = reader.uint16();
-	const lookupListIndices = readUint16List(reader, lookupIndexCount);
+	const lookupListIndices = reader.uint16List(lookupIndexCount);
 
 	return {
 		featureParamsOffset,
@@ -219,7 +165,7 @@ export function parseLookupHeader(reader: Reader): LookupHeader {
 	const lookupType = reader.uint16();
 	const lookupFlag = reader.uint16();
 	const subtableCount = reader.uint16();
-	const subtableOffsets = readUint16List(reader, subtableCount);
+	const subtableOffsets = reader.uint16List(subtableCount);
 
 	let markFilteringSet: uint16 | undefined;
 	if (lookupFlag & LookupFlag.UseMarkFilteringSet) {
@@ -326,7 +272,7 @@ export function parseLayoutTable<T>(
 	const scriptList = parseScriptList(reader.sliceFrom(scriptOffset));
 	const featureList = parseFeatureList(reader.sliceFrom(featureOffset));
 	const list = reader.sliceFrom(lookupOffset);
-	const offsets = readUint16List(list, list.uint16());
+	const offsets = list.uint16List(list.uint16());
 	for (const offset of offsets) {
 		// Every lookup has a type, flags and subtable count.
 		if (offset + 6 > list.length)
