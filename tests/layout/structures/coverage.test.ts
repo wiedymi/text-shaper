@@ -275,3 +275,26 @@ describe("Coverage", () => {
 		});
 	});
 });
+
+test("format 1 keeps coverage indices and gaps across the byte index limit", () => {
+	for (const count of [2, 127, 128, 255, 256]) {
+		for (const span of [Math.min(4096, count * 32), Math.min(4096, count * 32) + 1]) {
+			const ids = Array.from({ length: count }, (_, i) =>
+				0xffff - span + 1 + Math.floor(i * (span - 1) / (count - 1)),
+			);
+			const reader = new Reader(createBuffer(
+				0, 1, count >>> 8, count & 255,
+				...ids.flatMap(id => [id >>> 8, id & 255]),
+			));
+			const coverage = parseCoverage(reader);
+			expect(coverage.glyphs()).toEqual(ids);
+			for (const [index, id] of ids.entries()) {
+				expect(coverage.get(id)).toBe(index);
+				expect(coverage.covers(id)).toBe(true);
+				expect(coverage.get(id - 1)).toBeNull();
+				expect(coverage.covers(id - 1)).toBe(false);
+			}
+			expect(coverage.get(0x10000)).toBeNull();
+		}
+	}
+});

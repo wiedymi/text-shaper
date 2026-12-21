@@ -1,25 +1,6 @@
 import type { GlyphId, TableRecord, Tag } from "../types.ts";
 import { Tags, tagToString } from "../types.ts";
 import { Reader } from "./binary/reader.ts";
-import { isTtc, parseTtcHeader, type TtcHeader } from "./ttc.ts";
-import { woff2ToSfnt } from "./woff2.ts";
-
-// WOFF/WOFF2 magic numbers
-const WOFF_MAGIC = 0x774f4646; // 'wOFF'
-const WOFF2_MAGIC = 0x774f4632; // 'wOF2'
-
-/** Check if buffer is WOFF2 format */
-function isWoff2(buffer: ArrayBuffer): boolean {
-	const view = new DataView(buffer);
-	return view.getUint32(0, false) === WOFF2_MAGIC;
-}
-
-/** Check if buffer is WOFF format */
-function isWoff(buffer: ArrayBuffer): boolean {
-	const view = new DataView(buffer);
-	return view.getUint32(0, false) === WOFF_MAGIC;
-}
-
 import { type AvarTable, parseAvar } from "./tables/avar.ts";
 import { type BaseTable, parseBase } from "./tables/base.ts";
 import {
@@ -102,6 +83,12 @@ import { parseVhea, type VheaTable } from "./tables/vhea.ts";
 import { parseVmtx, type VmtxTable } from "./tables/vmtx.ts";
 import { parseVorg, type VorgTable } from "./tables/vorg.ts";
 import { parseVvar, type VvarTable } from "./tables/vvar.ts";
+import { isTtc, parseTtcHeader, TTCF_MAGIC, type TtcHeader } from "./ttc.ts";
+import { woff2ToSfnt } from "./woff2.ts";
+
+// WOFF/WOFF2 magic numbers
+const WOFF_MAGIC = 0x774f4646; // 'wOFF'
+const WOFF2_MAGIC = 0x774f4632; // 'wOF2'
 
 /** Font loading options */
 export interface FontLoadOptions {
@@ -260,17 +247,7 @@ export class Font {
 
 	/** Load font from ArrayBuffer (sync - WOFF2 requires async loading) */
 	static load(buffer: ArrayBuffer, options?: FontLoadOptions): Font {
-		if (isWoff2(buffer)) {
-			throw new Error(
-				"WOFF2 requires async loading. Use Font.loadAsync() instead.",
-			);
-		}
-		if (isWoff(buffer)) {
-			throw new Error(
-				"WOFF format is not supported. Please use TTF, OTF, or WOFF2.",
-			);
-		}
-		return Font.loadFromBuffer(buffer, options);
+		return Font.loadFromView(new DataView(buffer), options);
 	}
 
 	/** Load font from ArrayBuffer with WOFF2 support (async) */
@@ -278,14 +255,10 @@ export class Font {
 		buffer: ArrayBuffer,
 		options?: FontLoadOptions,
 	): Promise<Font> {
-		if (isWoff2(buffer)) {
-			buffer = await woff2ToSfnt(buffer);
-		} else if (isWoff(buffer)) {
-			throw new Error(
-				"WOFF format is not supported. Please use TTF, OTF, or WOFF2.",
-			);
-		}
-		return Font.loadFromBuffer(buffer, options);
+		let view = new DataView(buffer);
+		if (view.getUint32(0) === WOFF2_MAGIC)
+			view = new DataView(await woff2ToSfnt(buffer));
+		return Font.loadFromView(view, options);
 	}
 
 	/** Load font from URL (works in browser and Bun, supports WOFF2) */
@@ -319,16 +292,23 @@ export class Font {
 		);
 	}
 
-	private static loadFromBuffer(
-		buffer: ArrayBuffer,
+	private static loadFromView(
+		view: DataView<ArrayBuffer>,
 		options?: FontLoadOptions,
 	): Font {
-		if (isTtc(buffer)) {
-			return Font.loadFromTtc(buffer, options);
-		}
-		const reader = new Reader(buffer);
-		const directory = parseFontDirectory(reader);
-		return new Font(reader, directory, options);
+		const signature = view.getUint32(0);
+		if (signature === TTCF_MAGIC) return Font.loadFromTtc(view.buffer, options);
+		if (signature === WOFF2_MAGIC)
+			throw new Error(
+				"WOFF2 requires async loading. Use Font.loadAsync() instead.",
+			);
+		if (signature === WOFF_MAGIC)
+			throw new Error(
+				"WOFF format is not supported. Please use TTF, OTF, or WOFF2.",
+			);
+
+		const reader = new Reader(view);
+		return new Font(reader, parseFontDirectory(reader), options);
 	}
 
 	private static loadFromTtc(

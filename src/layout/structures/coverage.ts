@@ -71,13 +71,14 @@ export class Coverage {
 	static format1(glyphArray: Uint16Array): Coverage {
 		// Reserve zero for gaps. A 16-bit index can store up to 65,535
 		// entries with this encoding. Bound each index to 8 KiB and at
-		// most 16 bytes per glyph for byte indices or 32 for word indices.
+		// most 32 bytes per glyph. Word indices start at 256 glyphs, so the
+		// 4,096-slot limit already bounds them to 16 slots per glyph.
 		const size = glyphArray.length;
 		if (size === 1) return Coverage[singleGlyph](glyphArray[0]!, glyphArray);
 		if (size && size <= 0xffff) {
 			const first = glyphArray[0]!;
 			const span = glyphArray[size - 1]! - first + 1;
-			if (span > 0 && span <= 4096 && span <= size * 16) {
+			if (span > 0 && span <= 4096 && span <= size * 32) {
 				const indices =
 					size <= 255 ? new Uint8Array(span) : new Uint16Array(span);
 				let i = 0;
