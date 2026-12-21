@@ -1,4 +1,7 @@
 import { expect, test } from "bun:test";
+import { GlyphBuffer } from "../../src/buffer/glyph-buffer.ts";
+import { UnicodeBuffer } from "../../src/buffer/unicode-buffer.ts";
+import { shape, shapeInto } from "../../src/shaper/shaper.ts";
 import { Font } from "../../src/font/font.ts";
 import { Tags } from "../../src/types.ts";
 
@@ -45,4 +48,28 @@ test("short hmtx records cannot borrow bytes from an adjacent table", async () =
 		font.getTableRecord(Tags.hmtx)!.length -= 2;
 		expect(() => read(font)).toThrow(RangeError);
 	}
+});
+
+test("fresh and reused runs honor edited metrics and custom widths", async () => {
+	const font = await Font.fromFile(fixture);
+	const input = new UnicodeBuffer().addStr("AA");
+	const options = { script: "latn" };
+	const id = font.glyphId(65);
+	const reused = new GlyphBuffer();
+	function check(width: number) {
+		const fresh = shape(font, input, options);
+		shapeInto(font, input, reused, options);
+		expect(fresh.positions.map((p) => p.xAdvance)).toEqual([width, width]);
+		expect(reused.positions).toEqual(fresh.positions);
+		expect(fresh.positions[0]).not.toBe(fresh.positions[1]);
+		reused.positions[0]!.xOffset = 12;
+	}
+	const original = font.advanceWidth;
+	check(font.advanceWidth(id));
+	font.advanceWidth = () => 123;
+	check(123);
+	font.advanceWidth = original;
+	const metrics = font.hmtx.hMetrics;
+	metrics[Math.min(id, metrics.length - 1)]!.advanceWidth = 65535;
+	check(65535);
 });

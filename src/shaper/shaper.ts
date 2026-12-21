@@ -8,7 +8,7 @@ import {
 import { GlyphBuffer } from "../buffer/glyph-buffer.ts";
 import type { UnicodeBuffer } from "../buffer/unicode-buffer.ts";
 import { Face } from "../font/face.ts";
-import { Font } from "../font/font.ts";
+import { Font, packedMetrics, packedWidth } from "../font/font.ts";
 import { type GdefTable, getGlyphClass } from "../font/tables/gdef.ts";
 import {
 	type AnyGposLookup,
@@ -626,6 +626,7 @@ function normalizeLatin(
 }
 
 const defaultGlyphId = Font.prototype.glyphId;
+const defaultAdvanceWidth = Font.prototype.advanceWidth;
 
 function canRender(font: Font, text: string): boolean {
 	const cmap = font.glyphId === defaultGlyphId ? font.cmap.bestSubtable : null;
@@ -681,6 +682,8 @@ function mapFresh(
 	const cmap =
 		length && font.glyphId === defaultGlyphId ? font.cmap.bestSubtable : null;
 	const infos = new Array<GlyphInfo>(length);
+	// Substitutions move or remove slots. Fill the records only once the
+	// surviving glyphs and their advances are known.
 	const positions = new Array<GlyphPosition>(length);
 	for (let i = 0; i < length; i++) {
 		const cp = input.codepoints[i]!;
@@ -691,7 +694,6 @@ function mapFresh(
 			mask: 0xffffffff,
 			codepoint: cp,
 		};
-		positions[i] = { xAdvance: 0, yAdvance: 0, xOffset: 0, yOffset: 0 };
 	}
 	glyphBuffer.infos = infos;
 	glyphBuffer.positions = positions;
@@ -832,7 +834,7 @@ function shapeBuffer(
 	}
 
 	// Initialize positions (using Face for variable font metrics)
-	const hasIgnorables = initializePositions(face, glyphBuffer, digest);
+	const hasIgnorables = initializePositions(face, glyphBuffer, digest, reuse);
 
 	// Apply GPOS or fallback positioning
 	if (plan.gposLookups.length) {
@@ -2095,7 +2097,8 @@ function isHiddenControl(font: Font, info: GlyphInfo): boolean {
 function initializePositions(
 	face: Face,
 	buffer: GlyphBuffer,
-	digest?: SetDigest,
+	digest: SetDigest | undefined,
+	reuse: boolean,
 ): boolean {
 	const infos = buffer.infos;
 	const positions = buffer.positions;
@@ -2107,13 +2110,22 @@ function initializePositions(
 		return false;
 	}
 	const variable = face.normalizedCoords.length > 0;
+	// Variable faces, custom widths and an exposed hmtx must use live metrics.
+	const packed =
+		!variable && font.advanceWidth === defaultAdvanceWidth
+			? font[packedMetrics]
+			: null;
 	let hasIgnorables = false;
 	for (let i = 0; i < len; i++) {
 		const info = infos[i]!;
 		const cp = info.codepoint;
-		let width = variable
-			? face.advanceWidth(info.glyphId)
-			: (font.advanceWidth(info.glyphId) ?? 0);
+		const id = info.glyphId;
+		let width =
+			packed && id >= 0 && Number.isInteger(id)
+				? packedWidth(packed, id)
+				: variable
+					? face.advanceWidth(id)
+					: (font.advanceWidth(id) ?? 0);
 		if (cp >= 0x200b) {
 			if (cp <= 0x200d) hasIgnorables = true;
 			else if (cp === 0x3000 && !info.glyphId) {
@@ -2125,7 +2137,9 @@ function initializePositions(
 				}
 			}
 		}
-		positions[i]!.xAdvance = width;
+		if (reuse) positions[i]!.xAdvance = width;
+		else
+			positions[i] = { xAdvance: width, yAdvance: 0, xOffset: 0, yOffset: 0 };
 	}
 	return hasIgnorables;
 }

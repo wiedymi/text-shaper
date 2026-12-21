@@ -180,6 +180,20 @@ export class FontCollection {
 	}
 }
 
+// Shaping reads a single metrics snapshot per run. Keep this internal to the
+// font and the shaper so callers still get the writable table through hmtx.
+export const packedMetrics = Symbol("packedMetrics");
+
+interface PackedMetrics {
+	data: DataView;
+	count: number;
+}
+
+export function packedWidth(metrics: PackedMetrics, glyph: GlyphId): number {
+	// The final long metric supplies the width for all remaining glyphs.
+	return metrics.data.getUint16(Math.min(glyph, metrics.count - 1) * 4);
+}
+
 /**
  * Represents a loaded font file.
  * Tables are parsed lazily on first access.
@@ -193,7 +207,7 @@ export class Font {
 	private _maxp: MaxpTable | null = null;
 	private _hhea: HheaTable | null = null;
 	// Keep metrics in their compact on-disk layout until the public table is requested.
-	private _packedHmtx: { data: DataView; count: number } | null = null;
+	private _packedHmtx: PackedMetrics | null = null;
 	private _hmtx: HmtxTable | null = null;
 	private _cmap: CmapTable | null = null;
 	private _gdef: GdefTable | null | undefined = undefined;
@@ -860,16 +874,17 @@ export class Font {
 
 	/** Get advance width for a glyph */
 	advanceWidth(glyphId: GlyphId): number {
-		if (!this._hmtx && glyphId >= 0 && Number.isInteger(glyphId)) {
-			const packed = this._packedHmtx ?? this.readPackedHmtx();
-			if (packed)
-				return packed.data.getUint16(Math.min(glyphId, packed.count - 1) * 4);
+		if (glyphId >= 0 && Number.isInteger(glyphId)) {
+			const packed = this[packedMetrics];
+			if (packed) return packedWidth(packed, glyphId);
 		}
 		return getAdvanceWidth(this.hmtx, glyphId);
 	}
 
 	/** Snapshot all bearings as well as widths, just as parseHmtx would. */
-	private readPackedHmtx() {
+	get [packedMetrics](): PackedMetrics | null {
+		if (this._hmtx) return null;
+		if (this._packedHmtx) return this._packedHmtx;
 		const reader = this.getTableReader(Tags.hmtx);
 		if (!reader) return null;
 		const count = this.hhea.numberOfHMetrics;
@@ -882,8 +897,8 @@ export class Font {
 
 	/** Get left side bearing for a glyph */
 	leftSideBearing(glyphId: GlyphId): number {
-		if (!this._hmtx && glyphId >= 0 && Number.isInteger(glyphId)) {
-			const packed = this._packedHmtx ?? this.readPackedHmtx();
+		if (glyphId >= 0 && Number.isInteger(glyphId)) {
+			const packed = this[packedMetrics];
 			if (packed) {
 				const { data, count } = packed;
 				if (glyphId < count) return data.getInt16(glyphId * 4 + 2);
