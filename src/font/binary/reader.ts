@@ -213,7 +213,25 @@ export class Reader {
 		const result = new Uint16Array(count);
 		const data = this.data,
 			start = this.pos;
-		for (let i = 0; i < count; i++) result[i] = data.getUint16(start + i * 2);
+		// Read big-endian pairs, including at unaligned offsets. The typed
+		// array truncates each pair to its low word on the second write.
+		let i = 0;
+		for (; i + 7 < count; i += 8) {
+			const pos = start + 2 * i;
+			const a = data.getUint32(pos);
+			result[i] = a >>> 16;
+			result[i + 1] = a;
+			const b = data.getUint32(pos + 4);
+			result[i + 2] = b >>> 16;
+			result[i + 3] = b;
+			const c = data.getUint32(pos + 8);
+			result[i + 4] = c >>> 16;
+			result[i + 5] = c;
+			const d = data.getUint32(pos + 12);
+			result[i + 6] = d >>> 16;
+			result[i + 7] = d;
+		}
+		for (; i < count; i++) result[i] = data.getUint16(start + 2 * i);
 		this.pos += count * 2;
 		return result;
 	}
@@ -223,7 +241,25 @@ export class Reader {
 		const result = new Int16Array(count);
 		const data = this.data,
 			start = this.pos;
-		for (let i = 0; i < count; i++) result[i] = data.getInt16(start + i * 2);
+		// Keep the signed and unsigned loops separate so each writes one
+		// typed array type. The low 16 bits keep their two's complement sign.
+		let i = 0;
+		for (; i + 7 < count; i += 8) {
+			const pos = start + 2 * i;
+			const a = data.getUint32(pos);
+			result[i] = a >>> 16;
+			result[i + 1] = a;
+			const b = data.getUint32(pos + 4);
+			result[i + 2] = b >>> 16;
+			result[i + 3] = b;
+			const c = data.getUint32(pos + 8);
+			result[i + 4] = c >>> 16;
+			result[i + 5] = c;
+			const d = data.getUint32(pos + 12);
+			result[i + 6] = d >>> 16;
+			result[i + 7] = d;
+		}
+		for (; i < count; i++) result[i] = data.getInt16(start + 2 * i);
 		this.pos += count * 2;
 		return result;
 	}

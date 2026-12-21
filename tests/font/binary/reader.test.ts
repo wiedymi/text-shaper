@@ -416,3 +416,25 @@ test("list reads check bounds and preserve all unsigned values", () => {
 	expect(r.uint16List(3)).toEqual([1, 32768, 65535]);
 	expect(r.remaining).toBe(0);
 });
+
+test("word arrays preserve signed bits, tails and slice boundaries", () => {
+	const bytes = new Uint8Array(2 * 129 + 5);
+	const data = new DataView(bytes.buffer, 1);
+	for (let i = 0; i < 129; i++) {
+		data.setUint16(2 + 2 * i, [0, 0xffff, 0x8000, 0x7fff, 0x1234, 0xfedc, 1, 0x8888][i % 8]!);
+	}
+	for (const count of [0, 1, 2, 7, 8, 9, 15, 16, 31, 63, 64, 65, 127, 128, 129]) {
+		for (const signed of [true, false]) {
+			const reader = new Reader(data, 2, count * 2);
+			const read = (n: number) => signed ? reader.int16Array(n) : reader.uint16Array(n);
+			expect(() => read(count + 1)).toThrow();
+			expect(reader.offset).toBe(0);
+			const values = read(count);
+			expect(values).toBeInstanceOf(signed ? Int16Array : Uint16Array);
+			expect([...values]).toEqual(Array.from({ length: count }, (_, i) =>
+				signed ? data.getInt16(2 + i * 2) : data.getUint16(2 + i * 2),
+			));
+			expect(reader.remaining).toBe(0);
+		}
+	}
+});
