@@ -49,8 +49,16 @@ export interface LookupEntry<T> {
 	joinerPolicy?: JoinerPolicy;
 }
 
+// Context records address the original lookup list. Resolve only the
+// referenced entry until a caller asks for the full mutable map.
+export const nestedLookups = Symbol("nestedLookups");
+
 /** Collected lookups for shaping */
 export interface ShapePlan {
+	[nestedLookups]?: {
+		gsub: GsubTable | null;
+		gpos: GposTable | null;
+	};
 	script: Tag;
 	language: Tag | null;
 	direction: "ltr" | "rtl";
@@ -345,6 +353,10 @@ function createShapePlanInternal(
 
 	// Nested contextual lookups reference the global lookup list, not just the
 	// top-level feature-selected subset collected above.
+	const nested = {
+		gsub: font.gsub,
+		gpos: font.gpos,
+	};
 	let gsubLookupMap: ShapePlan["gsubLookupMap"] | undefined;
 	let gposLookupMap: ShapePlan["gposLookupMap"] | undefined;
 
@@ -354,12 +366,15 @@ function createShapePlanInternal(
 		direction,
 		gsubLookups,
 		gposLookups,
+		[nestedLookups]: nested,
 		get gsubLookupMap() {
 			gsubLookupMap ??= buildLookupMap(font.gsub);
+			nested.gsub = null;
 			return gsubLookupMap;
 		},
 		get gposLookupMap() {
 			gposLookupMap ??= buildLookupMap(font.gpos);
+			nested.gpos = null;
 			return gposLookupMap;
 		},
 	};

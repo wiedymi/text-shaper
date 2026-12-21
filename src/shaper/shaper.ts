@@ -65,6 +65,7 @@ import type { ClassDef } from "../layout/structures/class-def.ts";
 import {
 	getMarkAttachmentType,
 	LookupFlag,
+	layoutLookups,
 } from "../layout/structures/layout-common.ts";
 import { SetDigest } from "../layout/structures/set-digest.ts";
 import type { GlyphId, GlyphInfo, GlyphPosition } from "../types.ts";
@@ -120,6 +121,7 @@ import {
 import {
 	getOrCreateShapePlan,
 	JoinerPolicy,
+	nestedLookups,
 	type ShapeFeature,
 	type ShapePlan,
 } from "./shape-plan.ts";
@@ -1120,16 +1122,11 @@ function applyMultipleSubstLookup(
 	let i = target < 0 ? 0 : target;
 	while (i < buffer.infos.length && (target < 0 || i === target)) {
 		const info = buffer.infos[i];
-		if (!info) {
-			i++;
-			continue;
-		}
-		if (shouldSkipGlyph(font, info.glyphId, props)) {
-			i++;
-			continue;
-		}
-		// Fast digest check before expensive Coverage lookup
-		if (!maySubstitute(info, digest, featureMask)) {
+		if (
+			!info ||
+			!maySubstitute(info, digest, featureMask) ||
+			(props && shouldSkipGlyph(font, info.glyphId, props))
+		) {
 			i++;
 			continue;
 		}
@@ -1194,9 +1191,8 @@ function applyAlternateSubstLookup(
 	const digest = lookup.digest;
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i]!;
-		if (shouldSkipGlyph(font, info.glyphId, props)) continue;
-		// Fast digest check before expensive Coverage lookup
 		if (!maySubstitute(info, digest, featureMask)) continue;
+		if (props && shouldSkipGlyph(font, info.glyphId, props)) continue;
 
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
@@ -1530,9 +1526,8 @@ function applyReverseChainingSingleSubstLookup(
 	for (let i = infos.length - 1; i >= 0; i--) {
 		const info = infos[i];
 		if (!info) continue;
-		if (shouldSkipGlyph(font, info.glyphId, props)) continue;
-		// Fast digest check before expensive Coverage lookup
 		if (!maySubstitute(info, digest, featureMask)) continue;
+		if (props && shouldSkipGlyph(font, info.glyphId, props)) continue;
 
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
@@ -1774,7 +1769,7 @@ function matchChainingFormat2(
 	font: Font,
 	buffer: GlyphBuffer,
 	startIndex: number,
-	subtable: ChainingContextFormat2,
+	subtable: ChainingContextFormat2 | ChainingContextPosFormat2,
 	lookupFlag: number,
 ): SequenceLookupRecord[] | null {
 	const firstGlyph = buffer.infos[startIndex]?.glyphId;
@@ -1785,49 +1780,51 @@ function matchChainingFormat2(
 	const chainClassRuleSet = subtable.chainClassRuleSets[firstClass];
 	if (!chainClassRuleSet) return null;
 
+	// Every rule starts at the same preceding glyph after lookup filtering.
+	// A ZWJ may match explicitly or be skipped depending on the requested
+	// class, so leave that decision to the individual rule.
+	const infos = buffer.infos;
+	let back = startIndex - 1;
+	while (back >= 0 && shouldSkipGlyph(font, infos[back]!.glyphId, lookupFlag))
+		back--;
+	const previous = back >= 0 ? infos[back] : undefined;
+	const backClass =
+		previous && previous.codepoint !== 0x200d
+			? subtable.backtrackClassDef.get(previous.glyphId)
+			: undefined;
 	for (let r = 0; r < chainClassRuleSet.length; r++) {
 		const rule = chainClassRuleSet[r]!;
-		// Check backtrack classes (reversed order)
-		if (
-			!matchClassSequenceBackward(
-				font,
-				buffer,
-				startIndex - 1,
-				rule.backtrackClasses,
-				subtable.backtrackClassDef,
-				lookupFlag,
+		const classes = rule.backtrackClasses;
+		if (classes.length) {
+			if (!previous || (backClass !== undefined && classes[0] !== backClass))
+				continue;
+			const matched = backClass === undefined ? 0 : 1;
+			if (
+				classes.length > matched &&
+				!matchClassSequenceBackward(
+					font,
+					buffer,
+					back - matched,
+					classes,
+					subtable.backtrackClassDef,
+					lookupFlag,
+					matched,
+				)
 			)
-		) {
-			continue;
+				continue;
 		}
 
-		// Check input classes (excluding first)
-		if (
-			!matchClassSequence(
-				font,
-				buffer,
-				startIndex + 1,
-				rule.inputClasses,
-				subtable.inputClassDef,
-				lookupFlag,
-			)
-		) {
-			continue;
-		}
-
-		// Find where input ends
-		const infos = buffer.infos;
-		let inputEnd = startIndex + 1;
-		for (let i = 0; i < rule.inputClasses.length; i++) {
-			while (
-				inputEnd < infos.length &&
-				shouldSkipGlyph(font, infos[inputEnd]?.glyphId, lookupFlag)
-			) {
-				inputEnd++;
-			}
-			inputEnd++;
-		}
-
+		// Reuse the end of the matched input. Ignored glyphs can make it
+		// longer than the number of classes in the rule.
+		const inputEnd = classSequenceEnd(
+			font,
+			buffer,
+			startIndex + 1,
+			rule.inputClasses,
+			subtable.inputClassDef,
+			lookupFlag,
+		);
+		if (inputEnd < 0) continue;
 		// Check lookahead classes
 		if (
 			!matchClassSequence(
@@ -1933,8 +1930,12 @@ function applyNestedLookups(
 	parentProps = 0,
 	featureMask = 0,
 ): void {
+	const table = plan[nestedLookups]?.gsub;
+	const indexed = table ? layoutLookups(table) : null;
 	for (const record of lookupRecords) {
-		const lookup = plan.gsubLookupMap.get(record.lookupListIndex)?.lookup;
+		const lookup = indexed
+			? indexed.get(record.lookupListIndex)
+			: plan.gsubLookupMap.get(record.lookupListIndex)?.lookup;
 		let pos = startIndex;
 		for (let n = 0; n < record.sequenceIndex && pos < buffer.length; n++) {
 			do {
@@ -2090,6 +2091,7 @@ function applyGpos(
 	let manualBases: Int32Array | undefined;
 	let lastJoiner = -1;
 	let spacingMarks = false;
+	let hasLigature = false;
 	const zeroMarks = plan.script === myanmarTag;
 	let lastBase = -1,
 		lastMark = -2;
@@ -2129,12 +2131,10 @@ function applyGpos(
 				attachments.indices.push(i);
 			}
 			lastMark = i;
-		} else if (
-			cls === 0 ||
-			cls === GlyphClass.Base ||
-			cls === GlyphClass.Ligature
-		)
+		} else if (cls === GlyphClass.Ligature) {
+			hasLigature = true;
 			lastBase = i;
+		} else if (cls === 0 || cls === GlyphClass.Base) lastBase = i;
 	}
 	if (attachments && spacingMarks && plan.direction === "ltr")
 		attachments.spacing = true;
@@ -2144,9 +2144,9 @@ function applyGpos(
 		const entry = lookups[i]!;
 		if (
 			(!attachments && entry.lookup.type === GposLookupType.MarkToMark) ||
-			(!hasMarks &&
-				(entry.lookup.type === GposLookupType.MarkToBase ||
-					entry.lookup.type === GposLookupType.MarkToLigature))
+			(!hasMarks && entry.lookup.type === GposLookupType.MarkToBase) ||
+			((!hasMarks || !hasLigature) &&
+				entry.lookup.type === GposLookupType.MarkToLigature)
 		)
 			continue;
 		// Skip entire lookup if no glyph in buffer could match
@@ -3084,13 +3084,7 @@ function applyChainingContextPosLookup(
 					props,
 				);
 			} else if (subtable.format === 2) {
-				lookupRecords = matchChainingContextPosFormat2(
-					font,
-					buffer,
-					i,
-					subtable,
-					props,
-				);
+				lookupRecords = matchChainingFormat2(font, buffer, i, subtable, props);
 			} else if (subtable.format === 3) {
 				if (matchChainingFormat3(font, buffer, i, subtable, props)) {
 					lookupRecords = subtable.lookupRecords;
@@ -3287,85 +3281,6 @@ function matchChainingContextPosFormat1(
 	return null;
 }
 
-/** Match Chaining Context Pos Format 2 - class-based rules */
-function matchChainingContextPosFormat2(
-	font: Font,
-	buffer: GlyphBuffer,
-	startIndex: number,
-	subtable: ChainingContextPosFormat2,
-	lookupFlag: number,
-): PosLookupRecord[] | null {
-	const firstGlyph = buffer.infos[startIndex]?.glyphId;
-	const coverageIndex = subtable.coverage.get(firstGlyph);
-	if (coverageIndex === null) return null;
-
-	const firstClass = subtable.inputClassDef.get(firstGlyph);
-	const chainClassRuleSet = subtable.chainClassRuleSets[firstClass];
-	if (!chainClassRuleSet) return null;
-
-	for (let r = 0; r < chainClassRuleSet.length; r++) {
-		const rule = chainClassRuleSet[r]!;
-		// Check backtrack classes (reversed order)
-		if (
-			!matchClassSequenceBackward(
-				font,
-				buffer,
-				startIndex - 1,
-				rule.backtrackClasses,
-				subtable.backtrackClassDef,
-				lookupFlag,
-			)
-		) {
-			continue;
-		}
-
-		// Check input classes (excluding first)
-		if (
-			!matchClassSequence(
-				font,
-				buffer,
-				startIndex + 1,
-				rule.inputClasses,
-				subtable.inputClassDef,
-				lookupFlag,
-			)
-		) {
-			continue;
-		}
-
-		// Find where input ends
-		const infos = buffer.infos;
-		let inputEnd = startIndex + 1;
-		for (let i = 0; i < rule.inputClasses.length; i++) {
-			while (
-				inputEnd < infos.length &&
-				shouldSkipGlyph(font, infos[inputEnd]?.glyphId, lookupFlag)
-			) {
-				inputEnd++;
-			}
-			inputEnd++;
-		}
-
-		// Check lookahead classes
-		if (
-			!matchClassSequence(
-				font,
-				buffer,
-				inputEnd,
-				rule.lookaheadClasses,
-				subtable.lookaheadClassDef,
-				lookupFlag,
-				true,
-			)
-		) {
-			continue;
-		}
-
-		return rule.lookupRecords;
-	}
-	return null;
-}
-
 /** Apply nested positioning lookups at specific positions */
 function applyNestedPosLookups(
 	font: Font,
@@ -3381,9 +3296,13 @@ function applyNestedPosLookups(
 	attachments?: MarkAttachments,
 ): void {
 	// A sequence index counts matched input glyphs, excluding skipped marks.
+	const table = plan[nestedLookups]?.gpos;
+	const indexed = table ? layoutLookups(table) : null;
 	for (const record of lookupRecords) {
-		const entry = plan.gposLookupMap.get(record.lookupListIndex);
-		if (!entry) continue;
+		const lookup = indexed
+			? indexed.get(record.lookupListIndex)
+			: plan.gposLookupMap.get(record.lookupListIndex)?.lookup;
+		if (!lookup) continue;
 		let pos = startIndex;
 		for (let n = 0; n < record.sequenceIndex && pos < buffer.length; n++) {
 			do {
@@ -3394,15 +3313,12 @@ function applyNestedPosLookups(
 			);
 		}
 		const target = buffer.infos[pos];
-		if (
-			!target ||
-			shouldSkipGlyph(font, target.glyphId, lookupProps(entry.lookup))
-		)
+		if (!target || shouldSkipGlyph(font, target.glyphId, lookupProps(lookup)))
 			continue;
 		applyGposLookup(
 			font,
 			buffer,
-			entry.lookup,
+			lookup,
 			plan,
 			glyphClassCache,
 			baseIndexArray,
@@ -3485,6 +3401,28 @@ function matchClassSequence(
 	lookupFlag: number,
 	context = false,
 ): boolean {
+	return (
+		classSequenceEnd(
+			font,
+			buffer,
+			startPos,
+			classes,
+			classDef,
+			lookupFlag,
+			context,
+		) >= 0
+	);
+}
+
+function classSequenceEnd(
+	font: Font,
+	buffer: GlyphBuffer,
+	startPos: number,
+	classes: number[],
+	classDef: ClassDef,
+	lookupFlag: number,
+	context = false,
+): number {
 	const infos = buffer.infos;
 	let pos = startPos;
 	for (let c = 0; c < classes.length; c++) {
@@ -3499,13 +3437,12 @@ function matchClassSequence(
 		) {
 			pos++;
 		}
-		if (pos >= infos.length) return false;
-		if (classDef.get(infos[pos]?.glyphId) !== cls) return false;
-		if (!context && !sameInputComponent(buffer, startPos - 1, pos))
-			return false;
+		if (pos >= infos.length) return -1;
+		if (classDef.get(infos[pos]?.glyphId) !== cls) return -1;
+		if (!context && !sameInputComponent(buffer, startPos - 1, pos)) return -1;
 		pos++;
 	}
-	return true;
+	return pos;
 }
 
 /** Match a sequence of classes backward */
@@ -3516,10 +3453,11 @@ function matchClassSequenceBackward(
 	classes: number[],
 	classDef: ClassDef,
 	lookupFlag: number,
+	first = 0,
 ): boolean {
 	const infos = buffer.infos;
 	let pos = startPos;
-	for (let c = 0; c < classes.length; c++) {
+	for (let c = first; c < classes.length; c++) {
 		const cls = classes[c]!;
 		while (
 			pos >= 0 &&
@@ -3695,7 +3633,7 @@ export const __testing = {
 	matchContextPosFormat2,
 	matchContextPosFormat3,
 	matchChainingContextPosFormat1,
-	matchChainingContextPosFormat2,
+	matchChainingContextPosFormat2: matchChainingFormat2,
 	matchChainingContextPosFormat3: matchChainingFormat3,
 	matchGlyphSequence,
 	matchGlyphSequenceBackward,

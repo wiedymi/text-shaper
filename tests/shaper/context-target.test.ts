@@ -13,10 +13,61 @@ import {
 	reorderKhmer,
 } from "../../src/shaper/complex/khmer.ts";
 import { GposLookupType } from "../../src/font/tables/gpos.ts";
+import { ClassDef } from "../../src/layout/structures/class-def.ts";
 import { Coverage } from "../../src/layout/structures/coverage.ts";
 import { SetDigest } from "../../src/layout/structures/set-digest.ts";
 import { __testing } from "../../src/shaper/shaper.ts";
-import type { ShapePlan } from "../../src/shaper/shape-plan.ts";
+import {
+	createShapePlan,
+	type ShapePlan,
+} from "../../src/shaper/shape-plan.ts";
+
+test("a nested rule reads only its target and respects later map edits", () => {
+	const seen: number[] = [];
+	const lookup = {
+		type: GsubLookupType.Single,
+		flag: 0,
+		digest: new SetDigest(),
+		subtables: [
+			{
+				format: 1,
+				coverage: Coverage.format1(Uint16Array.of(7)),
+				deltaGlyphId: 1,
+			},
+		],
+	};
+	const lookups = [lookup, lookup];
+	Object.defineProperty(lookups, 0, {
+		get() {
+			seen.push(0);
+			return lookup;
+		},
+	});
+	const font = {
+		gdef: null,
+		gpos: null,
+		gsub: { scriptList: { scripts: [] }, lookups },
+	} as unknown as Font;
+	const plan = createShapePlan(font, "latn", null, "ltr");
+	const apply = (index: number) => {
+		const buffer = new GlyphBuffer();
+		buffer.initFromCodepoints([7], [0], (cp) => cp);
+		__testing.applyNestedLookups(
+			font,
+			buffer,
+			0,
+			[{ sequenceIndex: 0, lookupListIndex: index }],
+			plan,
+		);
+		return buffer.infos[0]!.glyphId;
+	};
+	expect(apply(1)).toBe(8);
+	expect(apply(20)).toBe(7);
+	expect(seen).toEqual([]);
+	plan.gsubLookupMap.delete(1);
+	expect(seen).toEqual([0]);
+	expect(apply(1)).toBe(7);
+});
 
 test("a nested position adjustment affects only the matched occurrence", () => {
 	const buffer = new GlyphBuffer();
@@ -140,6 +191,54 @@ test("ligature matching follows the font's component count and preserves long bu
 		buffer.compact();
 		expect(buffer.length).toBe(start + 1);
 		expect(buffer.infos[start].glyphId).toBe(42);
+	}
+});
+
+test("chained class rules distinguish explicit and transparent joiners after filtering", () => {
+	const font = {
+		glyphId: (cp: number) => (cp === 0x200d ? 5 : cp),
+		gdef: { glyphClassDef: { get: (id: number) => (id === 9 ? 3 : 1) } },
+	} as unknown as Font;
+	const classes = ClassDef.format1(1, Uint16Array.of(1, 2, 3, 4, 5));
+	const rule = (backtrackClasses: number[], index: number) => ({
+		backtrackClasses,
+		inputClasses: [3],
+		lookaheadClasses: [4],
+		lookupRecords: [{ sequenceIndex: 0, lookupListIndex: index }],
+	});
+	for (const [prefix, expected] of [
+		[[1, 9], 1],
+		[[1, 0x200d, 9], 2],
+		[[0x200d, 9], 3],
+		[[9], undefined],
+	] as const) {
+		const buffer = new GlyphBuffer();
+		const text = [...prefix, 2, 9, 3, 9, 4];
+		buffer.initFromCodepoints(
+			text,
+			text.map((_, i) => i),
+			(cp) => font.glyphId(cp),
+		);
+		const subtable = {
+			format: 2 as const,
+			coverage: Coverage.format1(Uint16Array.of(2)),
+			inputClassDef: classes,
+			backtrackClassDef: classes,
+			lookaheadClassDef: classes,
+			chainClassRuleSets: [
+				null,
+				null,
+				[rule([4], 0), rule([5, 1], 2), rule([1], 1), rule([5], 3)],
+			],
+		};
+		const match = __testing.matchChainingFormat2(
+			font,
+			buffer,
+			prefix.length,
+			subtable,
+			LookupFlag.IgnoreMarks,
+		);
+		expect(match?.[0]?.lookupListIndex).toBe(expected);
 	}
 });
 
