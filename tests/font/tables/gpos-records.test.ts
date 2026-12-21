@@ -215,3 +215,28 @@ test("pair set edits and replacements override decoded kerning rows", () => {
 	table.pairSets = [];
 	expect(getKerning(lookup, 5, 7)).toBeNull();
 });
+
+test("packed pair rows handle odd, shared and reversed offsets without aliasing edits", () => {
+	const bytes = new ArrayBuffer(8 + 43);
+	const view = new DataView(bytes);
+	// Three first glyphs. Rows 0 and 2 share a single four-byte adjustment.
+	const header = [2, 0, 1, 8, 1, 16, 4, 0, 3, 37, 27, 37, 1, 3, 1, 3, 5];
+	header.forEach((value, i) => view.setUint16(i * 2, value));
+	[2, 2, -32768, 65535, 32767, 1, 4, 0].forEach((value, i) =>
+		view.setUint16(8 + 27 + i * 2, value),
+	);
+	const lookup = __testing.parseGposLookup(new Reader(bytes));
+	if (lookup?.type !== GposLookupType.Pair) throw new Error("expected pairs");
+	const table = lookup.subtables[0]!;
+	if (table.format !== 1) throw new Error("expected explicit pairs");
+	// Once decoded, edits to the original bytes must not affect either path.
+	new Uint8Array(bytes).fill(0);
+	expect(getKerning(lookup, 3, 2)?.xAdvance1).toBe(-32768);
+	expect(getKerning(lookup, 3, 65535)?.xAdvance1).toBe(32767);
+	expect(getKerning(lookup, 3, 4)).toBeNull();
+	expect(getKerning(lookup, 1, 4)?.xAdvance1).toBe(0);
+	table.pairSets[0]!.pairValueRecords[0]!.value1.xAdvance = -7;
+	expect(getKerning(lookup, 1, 4)?.xAdvance1).toBe(-7);
+	expect(getKerning(lookup, 5, 4)?.xAdvance1).toBe(0);
+	expect(getKerning(lookup, 3, 2)?.xAdvance1).toBe(-32768);
+});

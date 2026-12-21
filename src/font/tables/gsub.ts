@@ -85,7 +85,12 @@ export interface LigatureSubstLookup extends GsubLookup {
 	subtables: LigatureSubstSubtable[];
 }
 
+const setRows = Symbol("ligatureSets");
 export interface LigatureSubstSubtable {
+	[setRows]?: {
+		rows: LigatureSet[];
+		read: (index: number) => LigatureSet | undefined;
+	};
 	coverage: Coverage;
 	ligatureSets: LigatureSet[];
 }
@@ -293,6 +298,20 @@ function parseAlternateSubst(
 	return subtables;
 }
 
+export function ligatureSetAt(table: LigatureSubstSubtable, index: number) {
+	const storage = table[setRows];
+	return storage
+		? (storage.rows[index] ?? storage.read(index))
+		: table.ligatureSets[index];
+}
+
+function readLigature(reader: Reader): Ligature {
+	const ligatureGlyph = reader.uint16();
+	const componentCount = reader.uint16();
+	const componentGlyphIds = reader.uint16List(componentCount - 1);
+	return { ligatureGlyph, componentGlyphIds };
+}
+
 function parseLigatureSubst(
 	reader: Reader,
 	subtableOffsets: number[],
@@ -310,28 +329,42 @@ function parseLigatureSubst(
 			const ligatureSetOffsets = r.uint16Array(ligatureSetCount);
 
 			const coverage = parseCoverageAt(r, coverageOffset);
-			const ligatureSets: LigatureSet[] = [];
-
-			for (let j = 0; j < ligatureSetOffsets.length; j++) {
-				const setOffset = ligatureSetOffsets[j]!;
-				const setReader = r.sliceFrom(setOffset);
-				const ligatureCount = setReader.uint16();
-				const ligatureOffsets = setReader.uint16Array(ligatureCount);
-
-				const ligatures: Ligature[] = [];
-				for (let k = 0; k < ligatureOffsets.length; k++) {
-					const ligOffset = ligatureOffsets[k]!;
-					const ligReader = setReader.sliceFrom(ligOffset);
-					const ligatureGlyph = ligReader.uint16();
-					const componentCount = ligReader.uint16();
-					const componentGlyphIds = ligReader.uint16List(componentCount - 1);
-					ligatures.push({ ligatureGlyph, componentGlyphIds });
+			// Only the first glyph selects the set. Decode its alternatives in
+			// file order and keep the public array writable when requested.
+			const rows: LigatureSet[] = new Array(ligatureSetCount);
+			function read(index: number) {
+				const start = ligatureSetOffsets[index];
+				if (start === undefined) return;
+				r.seek(start);
+				const count = r.uint16();
+				r.ensureRemaining(2 * count);
+				const ligatures: Ligature[] = new Array(count);
+				for (let k = 0; k < count; k++) {
+					const offset = r.offset16();
+					ligatures[k] = r.readAt(start + offset, readLigature);
 				}
-
-				ligatureSets.push({ ligatures });
+				const set = { ligatures };
+				rows[index] = set;
+				return set;
 			}
-
-			subtables.push({ coverage, ligatureSets });
+			subtables.push({
+				coverage,
+				[setRows]: { rows, read },
+				get ligatureSets() {
+					for (let j = 0; j < ligatureSetCount; j++) if (!rows[j]) read(j);
+					this.ligatureSets = rows;
+					return rows;
+				},
+				set ligatureSets(value: LigatureSet[]) {
+					this[setRows] = undefined;
+					Object.defineProperty(this, "ligatureSets", {
+						value,
+						enumerable: true,
+						writable: true,
+						configurable: true,
+					});
+				},
+			});
 		}
 	}
 
@@ -423,7 +456,7 @@ export function applyLigatureSubst(
 		const coverageIndex = subtable.coverage.get(firstGlyph);
 		if (coverageIndex === null) continue;
 
-		const ligatureSet = subtable.ligatureSets[coverageIndex];
+		const ligatureSet = ligatureSetAt(subtable, coverageIndex);
 		if (!ligatureSet) continue;
 
 		for (let j = 0; j < ligatureSet.ligatures.length; j++) {
@@ -470,7 +503,7 @@ export function applyLigatureSubstDirect(
 		const coverageIndex = subtable.coverage.get(firstGlyph);
 		if (coverageIndex === null) continue;
 
-		const ligatureSet = subtable.ligatureSets[coverageIndex];
+		const ligatureSet = ligatureSetAt(subtable, coverageIndex);
 		if (!ligatureSet) continue;
 
 		for (let j = 0; j < ligatureSet.ligatures.length; j++) {

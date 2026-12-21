@@ -3,6 +3,8 @@ import { GlyphBuffer, type Font } from "../../../src/index.ts";
 import { Reader } from "../../../src/font/binary/reader.ts";
 import {
 	__testing as sub,
+	applyLigatureSubst,
+	applyLigatureSubstDirect,
 	GsubLookupType,
 } from "../../../src/font/tables/gsub.ts";
 import {
@@ -212,4 +214,33 @@ test("short runs can rule out collisions before decoding a substitution", () => 
 	const buffer = glyphs(9);
 	shaper.applyGsub(font, buffer, plan);
 	expect(buffer.infos[1]!.glyphId).toBe(14);
+});
+
+test("ligature sets use their own offsets and retain public edits", () => {
+	const data = [
+		4, 0, 1, 8, 1, 10, 2, 18, 28, 1, 2, 7, 9,
+		1, 4, 31, 2, 8, 1, 4, 32, 2, 10,
+	];
+	for (const length of [data.length * 2, data.length * 2 - 1]) {
+		const lookup = sub.parseGsubLookup(words(data, length));
+		if (lookup?.type !== GsubLookupType.Ligature)
+			throw new Error("expected ligatures");
+		const table = lookup.subtables[0]!;
+		const match = () => applyLigatureSubst(lookup, [7, 8], 0)?.ligatureGlyph;
+		expect(match()).toBe(31);
+		if (length < data.length * 2) {
+			expect(() => applyLigatureSubst(lookup, [9, 10], 0)).toThrow();
+			expect(() => table.ligatureSets).toThrow();
+			expect(match()).toBe(31);
+		} else {
+			const direct = applyLigatureSubstDirect(lookup, Uint16Array.of(9, 10), 2, 0);
+			expect(direct?.ligatureGlyph).toBe(32);
+			const rows = table.ligatureSets;
+			expect(rows).toBe(table.ligatureSets);
+			rows[0]!.ligatures[0]!.ligatureGlyph = 55;
+			expect(match()).toBe(55);
+		}
+		table.ligatureSets = [];
+		expect(match()).toBeUndefined();
+	}
 });

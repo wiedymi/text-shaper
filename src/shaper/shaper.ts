@@ -15,6 +15,7 @@ import {
 	applyKerningDirect,
 	type CursivePosLookup,
 	classAdvances,
+	explicitPair,
 	GposLookupType,
 	type MarkBasePosLookup,
 	type MarkLigaturePosLookup,
@@ -41,6 +42,7 @@ import {
 	type ContextSubstLookup,
 	GsubLookupType,
 	type LigatureSubstLookup,
+	ligatureSetAt,
 	type MultipleSubstLookup,
 	type ReverseChainingSingleSubstLookup,
 	type SingleSubstLookup,
@@ -1301,7 +1303,7 @@ function applyLigatureSubstLookup(
 			const subtable = subtables[si]!;
 			const index = subtable.coverage.get(info.glyphId);
 			if (index === null) continue;
-			const set = subtable.ligatureSets[index];
+			const set = ligatureSetAt(subtable, index);
 			if (!set) continue;
 
 			// All alternatives start at the same next eligible component.
@@ -2521,34 +2523,19 @@ function applyPairPosLookup(
 
 			if (subtable.format === 1) {
 				// Format 1: Per-glyph pair sets with binary search
-				const pairSets = subtable.pairSets;
 				for (let i = 0; i < len - 1; i++) {
 					const gid1 = infos[i]!.glyphId;
 					if (!digest.mayHave(gid1)) continue;
 					const coverageIndex = coverage.get(gid1);
 					if (coverageIndex === null) continue;
-					const pairSet = pairSets[coverageIndex];
-					if (!pairSet) continue;
-
-					const gid2 = infos[i + 1]!.glyphId;
-					const records = pairSet.pairValueRecords;
-					// Binary search for secondGlyph
-					let low = 0;
-					let high = records.length - 1;
-					while (low <= high) {
-						const mid = (low + high) >>> 1;
-						const record = records[mid]!;
-						const sg = record.secondGlyph;
-						if (sg < gid2) {
-							low = mid + 1;
-						} else if (sg > gid2) {
-							high = mid - 1;
-						} else {
-							const xAdv1 = record.value1.xAdvance;
-							if (xAdv1) positions[i]!.xAdvance += xAdv1;
-							break;
-						}
-					}
+					const match = explicitPair(
+						subtable,
+						coverageIndex,
+						infos[i + 1]!.glyphId,
+					);
+					const delta =
+						typeof match === "number" ? match : match?.value1.xAdvance;
+					if (delta) positions[i]!.xAdvance += delta;
 				}
 				return;
 			}
@@ -2587,7 +2574,6 @@ function applyPairPosLookup(
 				st1[classAdvances]
 			) {
 				const cov0 = st0.coverage;
-				const pairSets = st0.pairSets;
 				const cov1 = st1.coverage;
 				const classDef1 = st1.classDef1;
 				const classDef2 = st1.classDef2;
@@ -2602,28 +2588,12 @@ function applyPairPosLookup(
 					// Try Format 1 first (specific pairs)
 					const covIdx0 = cov0.get(gid1);
 					if (covIdx0 !== null) {
-						const pairSet = pairSets[covIdx0];
-						if (pairSet) {
-							const records = pairSet.pairValueRecords;
-							let low = 0;
-							let high = records.length - 1;
-							let found = false;
-							while (low <= high) {
-								const mid = (low + high) >>> 1;
-								const record = records[mid]!;
-								const sg = record.secondGlyph;
-								if (sg < gid2) {
-									low = mid + 1;
-								} else if (sg > gid2) {
-									high = mid - 1;
-								} else {
-									const xAdv1 = record.value1.xAdvance;
-									if (xAdv1) positions[i]!.xAdvance += xAdv1;
-									found = true;
-									break;
-								}
-							}
-							if (found) continue;
+						const match = explicitPair(st0, covIdx0, gid2);
+						if (match !== undefined) {
+							const delta =
+								typeof match === "number" ? match : match.value1.xAdvance;
+							if (delta) positions[i]!.xAdvance += delta;
+							continue;
 						}
 					}
 

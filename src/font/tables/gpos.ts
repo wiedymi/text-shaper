@@ -22,7 +22,7 @@ import {
 } from "../../layout/structures/lookup.ts";
 import type { SetDigest } from "../../layout/structures/set-digest.ts";
 import type { GlyphId, GlyphPosition, int16, uint16 } from "../../types.ts";
-import type { Reader } from "../binary/reader.ts";
+import { Reader } from "../binary/reader.ts";
 import {
 	type ChainingContextPosLookup,
 	type ContextPosLookup,
@@ -108,7 +108,9 @@ export interface PairPosLookup extends GposLookup {
 
 export type PairPosSubtable = PairPosFormat1 | PairPosFormat2;
 
+const pairAdvances = Symbol("pairAdvances");
 export interface PairPosFormat1 {
+	[pairAdvances]?: { offsets: Uint16Array; data: DataView };
 	format: 1;
 	coverage: Coverage;
 	valueFormat1: uint16;
@@ -361,11 +363,63 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 	const pairSetOffsets = reader.uint16Array(pairSetCount);
 
 	const coverage = parseCoverageAt(reader, coverageOffset);
+	// A horizontal pair is exactly four bytes. Keep a single bounded snapshot
+	// even if the rows are out of order, shared or on odd byte boundaries.
+	if (valueFormat1 === ValueFormat.XAdvance && !valueFormat2) {
+		let end = 0;
+		for (const offset of pairSetOffsets) {
+			reader.seek(offset);
+			const size = reader.uint16() * 4;
+			reader.ensureRemaining(size);
+			end = Math.max(end, reader.offset + size);
+		}
+		reader.seek(0);
+		const data = new DataView(reader.uint8Array(end).buffer);
+		return {
+			format: 1,
+			coverage,
+			valueFormat1,
+			valueFormat2,
+			[pairAdvances]: { offsets: pairSetOffsets, data },
+			get pairSets() {
+				const rows = readPairSets(
+					new Reader(data),
+					pairSetOffsets,
+					valueFormat1,
+					valueFormat2,
+				);
+				this.pairSets = rows;
+				return rows;
+			},
+			set pairSets(value: PairSet[]) {
+				this[pairAdvances] = undefined;
+				Object.defineProperty(this, "pairSets", {
+					value,
+					enumerable: true,
+					configurable: true,
+					writable: true,
+				});
+			},
+		};
+	}
+	const pairSets = readPairSets(
+		reader,
+		pairSetOffsets,
+		valueFormat1,
+		valueFormat2,
+	);
+	return { format: 1, coverage, valueFormat1, valueFormat2, pairSets };
+}
+
+function readPairSets(
+	reader: Reader,
+	pairSetOffsets: Uint16Array,
+	valueFormat1: uint16,
+	valueFormat2: uint16,
+) {
 	const stride =
 		2 + valueRecordSize(valueFormat1) + valueRecordSize(valueFormat2);
-	const pairSets: PairSet[] = new Array(pairSetCount);
-	const advancesOnly = valueFormat1 === ValueFormat.XAdvance && !valueFormat2;
-
+	const pairSets: PairSet[] = new Array(pairSetOffsets.length);
 	for (let i = 0; i < pairSetOffsets.length; i++) {
 		const pairSetOffset = pairSetOffsets[i]!;
 		// Device offsets are relative to the pair set, regardless of the cursor.
@@ -377,19 +431,17 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 
 		for (let j = 0; j < pairValueCount; j++) {
 			const secondGlyph = r.uint16();
-			pairValueRecords[j] = advancesOnly
-				? { secondGlyph, value1: { xAdvance: r.int16() }, value2: {} }
-				: {
-						secondGlyph,
-						value1: parseValueRecord(r, valueFormat1),
-						value2: parseValueRecord(r, valueFormat2),
-					};
+			pairValueRecords[j] = {
+				secondGlyph,
+				value1: parseValueRecord(r, valueFormat1),
+				value2: parseValueRecord(r, valueFormat2),
+			};
 		}
 
 		pairSets[i] = { pairValueRecords };
 	}
 
-	return { format: 1, coverage, valueFormat1, valueFormat2, pairSets };
+	return pairSets;
 }
 
 function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
@@ -496,6 +548,34 @@ function findPairValueRecord(
 	return null;
 }
 
+// Zero is a matching exception and must suppress any class adjustment.
+export function explicitPair(
+	table: PairPosFormat1,
+	index: number,
+	second: GlyphId,
+): number | PairValueRecord | undefined {
+	const packed = table[pairAdvances];
+	if (!packed) {
+		const set = table.pairSets[index];
+		return set
+			? (findPairValueRecord(set.pairValueRecords, second) ?? undefined)
+			: undefined;
+	}
+	const start = packed.offsets[index];
+	if (start === undefined) return;
+	const data = packed.data;
+	let low = 0,
+		high = data.getUint16(start) - 1;
+	while (low <= high) {
+		const mid = (low + high) >>> 1;
+		const offset = start + 2 + mid * 4;
+		const glyph = data.getUint16(offset);
+		if (glyph < second) low = mid + 1;
+		else if (glyph > second) high = mid - 1;
+		else return data.getInt16(offset + 2);
+	}
+}
+
 // A zero adjustment still matches and stops the search for another subtable.
 function classPair(
 	table: PairPosFormat2,
@@ -521,28 +601,16 @@ export function getKerning(
 		const coverageIndex = subtable.coverage.get(firstGlyph);
 		if (coverageIndex === null) continue;
 
-		if (subtable.format === 1) {
-			const pairSet = subtable.pairSets[coverageIndex];
-			if (!pairSet) continue;
-
-			// Binary search for secondGlyph (records are sorted)
-			const record = findPairValueRecord(pairSet.pairValueRecords, secondGlyph);
-			if (record) {
-				return {
-					xAdvance1: record.value1.xAdvance ?? 0,
-					xAdvance2: record.value2.xAdvance ?? 0,
-				};
-			}
-		} else if (subtable.format === 2) {
-			const class2Record = classPair(subtable, firstGlyph, secondGlyph);
-			if (class2Record === undefined) continue;
-			if (typeof class2Record === "number")
-				return { xAdvance1: class2Record, xAdvance2: 0 };
-			return {
-				xAdvance1: class2Record.value1.xAdvance ?? 0,
-				xAdvance2: class2Record.value2.xAdvance ?? 0,
-			};
-		}
+		const record =
+			subtable.format === 1
+				? explicitPair(subtable, coverageIndex, secondGlyph)
+				: classPair(subtable, firstGlyph, secondGlyph);
+		if (record === undefined) continue;
+		if (typeof record === "number") return { xAdvance1: record, xAdvance2: 0 };
+		return {
+			xAdvance1: record.value1.xAdvance ?? 0,
+			xAdvance2: record.value2.xAdvance ?? 0,
+		};
 	}
 
 	return null;
@@ -572,27 +640,17 @@ export function applyKerningDirect(
 		const coverageIndex = subtable.coverage.get(firstGlyph);
 		if (coverageIndex === null) continue;
 
-		if (subtable.format === 1) {
-			const pairSet = subtable.pairSets[coverageIndex];
-			if (!pairSet) continue;
-
-			const record = findPairValueRecord(pairSet.pairValueRecords, secondGlyph);
-			if (record) {
-				adjustPosition(pos1, record.value1);
-				adjustPosition(pos2, record.value2);
-				return true;
-			}
-		} else if (subtable.format === 2) {
-			const class2Record = classPair(subtable, firstGlyph, secondGlyph);
-			if (class2Record === undefined) continue;
-			if (typeof class2Record === "number") {
-				pos1.xAdvance += class2Record;
-				return true;
-			}
-			adjustPosition(pos1, class2Record.value1);
-			adjustPosition(pos2, class2Record.value2);
-			return true;
+		const record =
+			subtable.format === 1
+				? explicitPair(subtable, coverageIndex, secondGlyph)
+				: classPair(subtable, firstGlyph, secondGlyph);
+		if (record === undefined) continue;
+		if (typeof record === "number") pos1.xAdvance += record;
+		else {
+			adjustPosition(pos1, record.value1);
+			adjustPosition(pos2, record.value2);
 		}
+		return true;
 	}
 
 	return false;
