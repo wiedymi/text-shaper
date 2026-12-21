@@ -288,3 +288,79 @@ export function getFeature(
 ): FeatureRecord | null {
 	return featureList.features[index] ?? null;
 }
+
+// OpenType feature and context records refer to the original lookup indices.
+// The public array omits unsupported lookups, so keep the file indices separate.
+const lookupList = Symbol("lookupList");
+
+interface LookupList<T> {
+	length: number;
+	get(index: number): T | null | undefined;
+}
+
+export function layoutLookups<T>(table: {
+	lookups: T[];
+	[lookupList]?: LookupList<T>;
+}): LookupList<T> {
+	return (
+		table[lookupList] ?? {
+			length: table.lookups.length,
+			get: (index) => table.lookups[index],
+		}
+	);
+}
+
+export function parseLayoutTable<T>(
+	reader: Reader,
+	parse: (reader: Reader) => T | null,
+) {
+	const major = reader.uint16();
+	const minor = reader.uint16();
+	const scriptOffset = reader.offset16();
+	const featureOffset = reader.offset16();
+	const lookupOffset = reader.offset16();
+	if (major === 1 && minor >= 1) reader.offset32();
+
+	const scriptList = parseScriptList(reader.sliceFrom(scriptOffset));
+	const featureList = parseFeatureList(reader.sliceFrom(featureOffset));
+	const list = reader.sliceFrom(lookupOffset);
+	const offsets = readUint16List(list, list.uint16());
+	for (const offset of offsets) {
+		// Every lookup has a type, flags and subtable count.
+		if (offset + 6 > list.length)
+			throw new RangeError("Truncated lookup header");
+	}
+	const cache = new Array<T | null>(offsets.length);
+	const indexed = {
+		length: offsets.length,
+		get(index: number) {
+			const offset = offsets[index];
+			if (offset === undefined) return;
+			if (cache[index] === undefined)
+				cache[index] = parse(list.sliceFrom(offset));
+			return cache[index];
+		},
+	};
+	let all: T[] | undefined;
+	return {
+		version: { major, minor },
+		scriptList,
+		featureList,
+		[lookupList]: indexed as LookupList<T> | undefined,
+		get lookups() {
+			if (all) return all;
+			const result: T[] = [];
+			for (let i = 0; i < indexed.length; i++) {
+				const lookup = indexed.get(i);
+				if (lookup) result.push(lookup);
+			}
+			all = result;
+			if (all.length === indexed.length) this[lookupList] = undefined;
+			return all;
+		},
+		set lookups(values: T[]) {
+			all = values;
+			this[lookupList] = undefined;
+		},
+	};
+}

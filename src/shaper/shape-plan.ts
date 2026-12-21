@@ -9,6 +9,7 @@ import {
 	findLangSys,
 	findScript,
 	getFeature,
+	layoutLookups,
 } from "../layout/structures/layout-common.ts";
 import type { Tag, uint16 } from "../types.ts";
 import { tag, tagToString } from "../types.ts";
@@ -61,13 +62,14 @@ export interface ShapePlan {
 }
 
 function buildLookupMap<T>(
-	lookups: T[] | undefined,
+	table: { lookups: T[] } | null,
 ): Map<number, LookupEntry<T>> {
 	const lookupMap = new Map<number, LookupEntry<T>>();
-	if (!lookups) return lookupMap;
+	if (!table) return lookupMap;
+	const lookups = layoutLookups(table);
 
 	for (let i = 0; i < lookups.length; i++) {
-		const lookup = lookups[i];
+		const lookup = lookups.get(i);
 		if (!lookup) continue;
 		lookupMap.set(i, { index: i, lookup });
 	}
@@ -336,8 +338,8 @@ function createShapePlanInternal(
 
 	// Nested contextual lookups reference the global lookup list, not just the
 	// top-level feature-selected subset collected above.
-	const gsubLookupMap = buildLookupMap(font.gsub?.lookups);
-	const gposLookupMap = buildLookupMap(font.gpos?.lookups);
+	let gsubLookupMap: ShapePlan["gsubLookupMap"] | undefined;
+	let gposLookupMap: ShapePlan["gposLookupMap"] | undefined;
 
 	return {
 		script: scriptTag,
@@ -345,8 +347,14 @@ function createShapePlanInternal(
 		direction,
 		gsubLookups,
 		gposLookups,
-		gsubLookupMap,
-		gposLookupMap,
+		get gsubLookupMap() {
+			gsubLookupMap ??= buildLookupMap(font.gsub);
+			return gsubLookupMap;
+		},
+		get gposLookupMap() {
+			gposLookupMap ??= buildLookupMap(font.gpos);
+			return gposLookupMap;
+		},
 	};
 }
 
@@ -495,6 +503,7 @@ function collectLookups<T extends { lookups: unknown[] }>(
 
 	// Convert to sorted array with lookup objects
 	const result: LookupEntry<unknown>[] = [];
+	const indexed = layoutLookups<unknown>(gsub);
 	const sortedIndices = [...lookupIndices.keys()].sort(
 		(a, b) =>
 			(order?.get(a) ?? indicStages.length) -
@@ -503,7 +512,7 @@ function collectLookups<T extends { lookups: unknown[] }>(
 
 	for (let i = 0; i < sortedIndices.length; i++) {
 		const index = sortedIndices[i]!;
-		const lookup = gsub.lookups[index];
+		const lookup = indexed.get(index);
 		if (lookup) {
 			const featureMask = lookupIndices.get(index);
 			result.push(

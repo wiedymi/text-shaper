@@ -12,9 +12,8 @@ import {
 } from "../../layout/structures/device.ts";
 import {
 	type FeatureList,
-	parseFeatureList,
+	parseLayoutTable,
 	parseLookupHeader,
-	parseScriptList,
 	type ScriptList,
 } from "../../layout/structures/layout-common.ts";
 import { SetDigest } from "../../layout/structures/set-digest.ts";
@@ -193,40 +192,7 @@ export interface GposTable {
 export type { Anchor, MarkArray } from "./gpos-mark.ts";
 
 export function parseGpos(reader: Reader): GposTable {
-	const majorVersion = reader.uint16();
-	const minorVersion = reader.uint16();
-
-	const scriptListOffset = reader.offset16();
-	const featureListOffset = reader.offset16();
-	const lookupListOffset = reader.offset16();
-
-	if (majorVersion === 1 && minorVersion >= 1) {
-		reader.offset32(); // featureVariationsOffset
-	}
-
-	const scriptList = parseScriptList(reader.sliceFrom(scriptListOffset));
-	const featureList = parseFeatureList(reader.sliceFrom(featureListOffset));
-
-	const lookupListReader = reader.sliceFrom(lookupListOffset);
-	const lookupCount = lookupListReader.uint16();
-	const lookupOffsets = lookupListReader.uint16Array(lookupCount);
-
-	const lookups: AnyGposLookup[] = [];
-	for (let i = 0; i < lookupOffsets.length; i++) {
-		const lookupOffset = lookupOffsets[i]!;
-		const lookupReader = lookupListReader.sliceFrom(lookupOffset);
-		const lookup = parseGposLookup(lookupReader);
-		if (lookup) {
-			lookups.push(lookup);
-		}
-	}
-
-	return {
-		version: { major: majorVersion, minor: minorVersion },
-		scriptList,
-		featureList,
-		lookups,
-	};
+	return parseLayoutTable(reader, parseGposLookup);
 }
 
 function parseGposLookup(reader: Reader): AnyGposLookup | null {

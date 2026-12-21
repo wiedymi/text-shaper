@@ -4,9 +4,8 @@ import {
 } from "../../layout/structures/coverage.ts";
 import {
 	type FeatureList,
-	parseFeatureList,
+	parseLayoutTable,
 	parseLookupHeader,
-	parseScriptList,
 	readUint16List,
 	type ScriptList,
 } from "../../layout/structures/layout-common.ts";
@@ -143,51 +142,10 @@ export interface GsubTable {
 export type { SequenceLookupRecord } from "./gsub-contextual.ts";
 
 export function parseGsub(reader: Reader): GsubTable {
-	const majorVersion = reader.uint16();
-	const minorVersion = reader.uint16();
-
-	const scriptListOffset = reader.offset16();
-	const featureListOffset = reader.offset16();
-	const lookupListOffset = reader.offset16();
-
-	if (majorVersion === 1 && minorVersion >= 1) {
-		reader.offset32(); // featureVariationsOffset
-	}
-
-	const scriptList = parseScriptList(reader.sliceFrom(scriptListOffset));
-	const featureList = parseFeatureList(reader.sliceFrom(featureListOffset));
-
-	const lookupListReader = reader.sliceFrom(lookupListOffset);
-	const lookupCount = lookupListReader.uint16();
-	const lookupOffsets = lookupListReader.uint16Array(lookupCount);
-
-	const lookups: AnyGsubLookup[] = [];
-	for (let i = 0; i < lookupOffsets.length; i++) {
-		const lookupOffset = lookupOffsets[i]!;
-		const lookupReader = lookupListReader.sliceFrom(lookupOffset);
-		const lookup = parseGsubLookup(
-			lookupReader,
-			lookupListReader,
-			lookupOffset,
-		);
-		if (lookup) {
-			lookups.push(lookup);
-		}
-	}
-
-	return {
-		version: { major: majorVersion, minor: minorVersion },
-		scriptList,
-		featureList,
-		lookups,
-	};
+	return parseLayoutTable(reader, parseGsubLookup);
 }
 
-function parseGsubLookup(
-	reader: Reader,
-	_lookupListReader: Reader,
-	_lookupOffset: number,
-): AnyGsubLookup | null {
+function parseGsubLookup(reader: Reader): AnyGsubLookup | null {
 	const { lookupType, lookupFlag, subtableOffsets, markFilteringSet } =
 		parseLookupHeader(reader);
 	const baseProps = { flag: lookupFlag, markFilteringSet };
