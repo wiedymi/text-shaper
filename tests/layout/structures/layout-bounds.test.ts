@@ -77,14 +77,14 @@ test("packed glyph ranges keep sparse boundaries and explicit coverage indices",
 });
 
 test("coverage counts earlier bits across gaps, full blocks and the last glyph", () => {
-	const first = 65535 - 100;
+	const first = 65535 - 200;
 	const ranges = [
 		[0, 1],
 		[3, 3],
 		[7, 7],
 		[13, 48],
 		[50, 53],
-		[99, 100],
+		[199, 200],
 	] as const;
 	const words = [2, ranges.length];
 	const glyphs: number[] = [];
@@ -112,4 +112,19 @@ test("nonconsecutive coverage indices bypass the bitmap even for a short span", 
 	expect(table.get(12)).toBe(2);
 	expect(table.get(13)).toBeNull();
 	expect(table.get(38)).toBe(65538);
+});
+
+test("dense ranges preserve the final index on both sides of the byte limit", () => {
+	for (const count of [255, 256]) {
+		const words = [2, 16];
+		for (let i = 0; i < 16; i++) {
+			const start = i * 16;
+			words.push(start, Math.min(start + 15, count - 1), start);
+		}
+		const view = new DataView(new ArrayBuffer(words.length * 2));
+		words.forEach((word, i) => view.setUint16(2 * i, word));
+		const table = parseCoverage(new Reader(view));
+		expect(table.get(count - 1)).toBe(count - 1);
+		expect(table.get(count)).toBeNull();
+	}
 });

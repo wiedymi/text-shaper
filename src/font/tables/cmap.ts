@@ -195,14 +195,17 @@ function parseCmapFormat0(reader: Reader): CmapFormat0 {
 function cacheLookup(search: (cp: number) => GlyphId | undefined) {
 	const entries = new Uint32Array(512);
 	return (cp: number): GlyphId | undefined => {
-		if (!Number.isInteger(cp) || cp > 0x10ffff) return search(cp);
 		const slot = cp & 511;
-		const key = (cp >>> 9) + 1;
 		const entry = entries[slot]!;
-		if (entry >>> 17 === key) {
+		// Rebuild the full key so a fractional or oversized input cannot
+		// alias a cached code point. An empty slot decodes to a negative key.
+		const cachedKey = (entry >>> 17) - 1;
+		if (((cachedKey << 9) | slot) === cp) {
 			const stored = entry & 0x1ffff;
 			return stored === 0 ? undefined : stored - 1;
 		}
+		if (!Number.isInteger(cp) || cp > 0x10ffff) return search(cp);
+		const key = (cp >>> 9) + 1;
 		const glyph = search(cp);
 		// Format 12 may produce a value outside the 16-bit glyph space.
 		if (glyph === undefined || (glyph >= 0 && glyph <= 0xffff))

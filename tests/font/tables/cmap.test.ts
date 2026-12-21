@@ -2311,6 +2311,8 @@ test("format 12 lookup distinguishes empty slots, missing glyphs and high code p
 	for (const [cp, id] of [...rows, [0x7ff, undefined], ...rows]) {
 		expect(table.lookup(cp!)).toBe(id);
 		expect(table.lookup(cp!)).toBe(id);
+		expect(table.lookup(cp! + 0.5)).toBeUndefined();
+		expect(table.lookup(cp! + 2 ** 32)).toBeUndefined();
 	}
 });
 
