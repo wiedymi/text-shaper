@@ -14,6 +14,7 @@ import {
 	type AnyGposLookup,
 	applyKerningDirect,
 	type CursivePosLookup,
+	classAdvances,
 	GposLookupType,
 	type MarkBasePosLookup,
 	type MarkLigaturePosLookup,
@@ -31,6 +32,7 @@ import type {
 	ContextPosLookup,
 	PosLookupRecord,
 } from "../font/tables/gpos-contextual.ts";
+import { baseRows } from "../font/tables/gpos-mark.ts";
 import {
 	type AlternateSubstLookup,
 	type AnyGsubLookup,
@@ -2543,32 +2545,25 @@ function applyPairPosLookup(
 						}
 					}
 				}
-			} else {
-				// Format 2: Class-based kerning
-				const classDef1 = subtable.classDef1;
-				const classDef2 = subtable.classDef2;
-				const class1Records = subtable.class1Records;
-				const class1Count = class1Records.length;
-
+				return;
+			}
+			// Format 2: Class-based kerning
+			const classDef1 = subtable.classDef1;
+			const classDef2 = subtable.classDef2;
+			const matrix = subtable[classAdvances];
+			if (matrix) {
+				const width = subtable.class2Count;
 				for (let i = 0; i < len - 1; i++) {
 					const gid1 = infos[i]!.glyphId;
-					if (!digest.mayHave(gid1)) continue;
-					if (coverage.get(gid1) === null) continue;
-
-					const class1 = classDef1.get(gid1);
-					if (class1 >= class1Count) continue;
-					const class1Record = class1Records[class1]!;
-
-					const gid2 = infos[i + 1]!.glyphId;
-					const class2 = classDef2.get(gid2);
-					const class2Records = class1Record.class2Records;
-					if (class2 >= class2Records.length) continue;
-
-					const xAdv1 = class2Records[class2]!.value1.xAdvance;
-					if (xAdv1) positions[i]!.xAdvance += xAdv1;
+					if (!digest.mayHave(gid1) || coverage.get(gid1) === null) continue;
+					const row = classDef1.get(gid1);
+					const col = classDef2.get(infos[i + 1]!.glyphId);
+					if (row >= subtable.class1Count || col >= width) continue;
+					const delta = matrix[row * width + col];
+					if (delta) positions[i]!.xAdvance += delta;
 				}
+				return;
 			}
-			return;
 		}
 
 		// FAST PATH: Two subtables (Format 1 + Format 2) - common for kerning
@@ -2583,16 +2578,16 @@ function applyPairPosLookup(
 				st1.format === 2 &&
 				!((st0.valueFormat1 | st1.valueFormat1) & ~4) &&
 				!st0.valueFormat2 &&
-				!st1.valueFormat2
+				!st1.valueFormat2 &&
+				st1[classAdvances]
 			) {
 				const cov0 = st0.coverage;
 				const pairSets = st0.pairSets;
 				const cov1 = st1.coverage;
 				const classDef1 = st1.classDef1;
 				const classDef2 = st1.classDef2;
-				const class1Records = st1.class1Records;
-				const class1Count = class1Records.length;
-
+				const matrix = st1[classAdvances],
+					width = st1.class2Count;
 				for (let i = 0; i < len - 1; i++) {
 					const gid1 = infos[i]!.glyphId;
 					if (!digest.mayHave(gid1)) continue;
@@ -2629,16 +2624,11 @@ function applyPairPosLookup(
 
 					// Fall back to Format 2 (class-based)
 					if (cov1.get(gid1) !== null) {
-						const class1 = classDef1.get(gid1);
-						if (class1 < class1Count) {
-							const class1Record = class1Records[class1]!;
-							const class2 = classDef2.get(gid2);
-							const class2Records = class1Record.class2Records;
-							if (class2 < class2Records.length) {
-								const xAdv1 = class2Records[class2]!.value1.xAdvance;
-								if (xAdv1) positions[i]!.xAdvance += xAdv1;
-							}
-						}
+						const row = classDef1.get(gid1),
+							col = classDef2.get(gid2);
+						if (row >= st1.class1Count || col >= width) continue;
+						const delta = matrix[row * width + col];
+						if (delta) positions[i]!.xAdvance += delta;
 					}
 				}
 				return;
@@ -2810,7 +2800,10 @@ function applyMarkBasePosLookup(
 			if (baseCoverageIndex === null) continue;
 
 			const markRecord = subtable.markArray.markRecords[markCoverageIndex];
-			const baseRecord = subtable.baseArray[baseCoverageIndex];
+			const matrix = subtable[baseRows];
+			const baseRecord = matrix
+				? (matrix.rows[baseCoverageIndex] ?? matrix.read(baseCoverageIndex))
+				: subtable.baseArray[baseCoverageIndex];
 
 			if (!markRecord || !baseRecord) continue;
 

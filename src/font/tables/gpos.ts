@@ -126,7 +126,9 @@ export interface PairValueRecord {
 	value2: ValueRecord;
 }
 
+export const classAdvances = Symbol("classAdvances");
 export interface PairPosFormat2 {
+	[classAdvances]?: Int16Array;
 	format: 2;
 	coverage: Coverage;
 	valueFormat1: uint16;
@@ -400,23 +402,8 @@ function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 	const classDef1 = parseClassDefAt(reader, classDef1Offset);
 	const classDef2 = parseClassDefAt(reader, classDef2Offset);
 
-	const advancesOnly = valueFormat1 === ValueFormat.XAdvance && !valueFormat2;
-	const class1Records: Class1Record[] = new Array(class1Count);
-	for (let i = 0; i < class1Count; i++) {
-		const class2Records: Class2Record[] = new Array(class2Count);
-		for (let j = 0; j < class2Count; j++) {
-			class2Records[j] = advancesOnly
-				? { value1: { xAdvance: reader.int16() }, value2: {} }
-				: {
-						value1: parseValueRecord(reader, valueFormat1),
-						value2: parseValueRecord(reader, valueFormat2),
-					};
-		}
-		class1Records[i] = { class2Records };
-	}
-
-	return {
-		format: 2,
+	const table = {
+		format: 2 as const,
 		coverage,
 		valueFormat1,
 		valueFormat2,
@@ -424,8 +411,53 @@ function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 		classDef2,
 		class1Count,
 		class2Count,
-		class1Records,
 	};
+	// The common kerning matrix needs only two bytes per cell. Switch to
+	// writable records on first public access so later edits stay visible.
+	if (valueFormat1 === ValueFormat.XAdvance && !valueFormat2) {
+		const advances = reader.int16Array(class1Count * class2Count);
+		return {
+			...table,
+			[classAdvances]: advances,
+			get class1Records() {
+				const rows = readClassRows(class1Count, class2Count, (index) => ({
+					value1: { xAdvance: advances[index]! },
+					value2: {},
+				}));
+				this.class1Records = rows;
+				return rows;
+			},
+			set class1Records(value: Class1Record[]) {
+				this[classAdvances] = undefined;
+				Object.defineProperty(this, "class1Records", {
+					value,
+					enumerable: true,
+					configurable: true,
+					writable: true,
+				});
+			},
+		};
+	}
+	const class1Records = readClassRows(class1Count, class2Count, () => ({
+		value1: parseValueRecord(reader, valueFormat1),
+		value2: parseValueRecord(reader, valueFormat2),
+	}));
+	return { ...table, class1Records };
+}
+
+function readClassRows(
+	rows: number,
+	columns: number,
+	read: (index: number) => Class2Record,
+) {
+	const class1Records: Class1Record[] = new Array(rows);
+	let index = 0;
+	for (let i = 0; i < rows; i++) {
+		const class2Records: Class2Record[] = new Array(columns);
+		for (let j = 0; j < columns; j++) class2Records[j] = read(index++);
+		class1Records[i] = { class2Records };
+	}
+	return class1Records;
 }
 
 // Utility functions
@@ -459,6 +491,20 @@ function findPairValueRecord(
 	return null;
 }
 
+// A zero adjustment still matches and stops the search for another subtable.
+function classPair(
+	table: PairPosFormat2,
+	first: GlyphId,
+	second: GlyphId,
+): number | Class2Record | undefined {
+	const row = table.classDef1.get(first);
+	const col = table.classDef2.get(second);
+	const matrix = table[classAdvances];
+	if (!matrix) return table.class1Records[row]?.class2Records[col];
+	if (row >= table.class1Count || col >= table.class2Count) return;
+	return matrix[row * table.class2Count + col];
+}
+
 export function getKerning(
 	lookup: PairPosLookup,
 	firstGlyph: GlyphId,
@@ -483,18 +529,10 @@ export function getKerning(
 				};
 			}
 		} else if (subtable.format === 2) {
-			const class1 = subtable.classDef1.get(firstGlyph);
-			// Early bounds check before array access
-			const class1Records = subtable.class1Records;
-			if (class1 >= class1Records.length) continue;
-
-			const class1Record = class1Records[class1]!;
-			const class2 = subtable.classDef2.get(secondGlyph);
-			const class2Records = class1Record.class2Records;
-			if (class2 >= class2Records.length) continue;
-
-			const class2Record = class2Records[class2]!;
-
+			const class2Record = classPair(subtable, firstGlyph, secondGlyph);
+			if (class2Record === undefined) continue;
+			if (typeof class2Record === "number")
+				return { xAdvance1: class2Record, xAdvance2: 0 };
 			return {
 				xAdvance1: class2Record.value1.xAdvance ?? 0,
 				xAdvance2: class2Record.value2.xAdvance ?? 0,
@@ -540,17 +578,12 @@ export function applyKerningDirect(
 				return true;
 			}
 		} else if (subtable.format === 2) {
-			const class1 = subtable.classDef1.get(firstGlyph);
-			// Early bounds check before array access
-			const class1Records = subtable.class1Records;
-			if (class1 >= class1Records.length) continue;
-
-			const class1Record = class1Records[class1]!;
-			const class2 = subtable.classDef2.get(secondGlyph);
-			const class2Records = class1Record.class2Records;
-			if (class2 >= class2Records.length) continue;
-
-			const class2Record = class2Records[class2]!;
+			const class2Record = classPair(subtable, firstGlyph, secondGlyph);
+			if (class2Record === undefined) continue;
+			if (typeof class2Record === "number") {
+				pos1.xAdvance += class2Record;
+				return true;
+			}
 			adjustPosition(pos1, class2Record.value1);
 			adjustPosition(pos2, class2Record.value2);
 			return true;

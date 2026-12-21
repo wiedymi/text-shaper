@@ -322,3 +322,28 @@ test("raw bytes cannot cross the end of a font table", () => {
 	expect(() => reader.bytes(3)).toThrow();
 	expect(reader.offset).toBe(0);
 });
+
+test("numeric arrays check their entire span before consuming a table", () => {
+	for (const method of [
+		"uint8Array",
+		"uint16Array",
+		"int16Array",
+		"uint32Array",
+	] as const) {
+		const reader = new Reader(createBuffer(0, 1, 2, 3, 4, 5, 6, 7), 1, 3);
+		const count =
+			method === "uint8Array" ? 4 : method === "uint32Array" ? 1 : 2;
+		expect(() => reader[method](count)).toThrow();
+		expect(reader.offset).toBe(0);
+	}
+});
+
+test("invalid counts leave unaligned reads intact", () => {
+	const reader = new Reader(createBuffer(0, 0x80, 0, 0x7f, 0xff), 1);
+	for (const count of [-1, 0.5, NaN, Infinity]) {
+		expect(() => reader.uint16Array(count)).toThrow();
+		expect(reader.offset).toBe(0);
+	}
+	expect(reader.int16Array(2)).toEqual(new Int16Array([-32768, 32767]));
+	expect(reader.remaining).toBe(0);
+});

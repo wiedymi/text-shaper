@@ -181,35 +181,43 @@ export class Reader {
 
 	// Array readers
 
+	private checkArrayCount(count: number, width: number): void {
+		if (!Number.isSafeInteger(count) || count < 0)
+			throw new RangeError("Invalid array count");
+		this.ensureRemaining(count * width);
+	}
+
 	uint8Array(count: number): Uint8Array {
-		const result = new Uint8Array(count);
-		for (let i = 0; i < count; i++) {
-			result[i] = this.uint8();
-		}
-		return result;
+		return this.bytes(count).slice();
 	}
 
 	uint16Array(count: number): Uint16Array {
+		this.checkArrayCount(count, 2);
 		const result = new Uint16Array(count);
-		for (let i = 0; i < count; i++) {
-			result[i] = this.uint16();
-		}
+		const data = this.data,
+			start = this.pos;
+		for (let i = 0; i < count; i++) result[i] = data.getUint16(start + i * 2);
+		this.pos += count * 2;
 		return result;
 	}
 
 	int16Array(count: number): Int16Array {
+		this.checkArrayCount(count, 2);
 		const result = new Int16Array(count);
-		for (let i = 0; i < count; i++) {
-			result[i] = this.int16();
-		}
+		const data = this.data,
+			start = this.pos;
+		for (let i = 0; i < count; i++) result[i] = data.getInt16(start + i * 2);
+		this.pos += count * 2;
 		return result;
 	}
 
 	uint32Array(count: number): Uint32Array {
+		this.checkArrayCount(count, 4);
 		const result = new Uint32Array(count);
-		for (let i = 0; i < count; i++) {
-			result[i] = this.uint32();
-		}
+		const data = this.data,
+			start = this.pos;
+		for (let i = 0; i < count; i++) result[i] = data.getUint32(start + i * 4);
+		this.pos += count * 4;
 		return result;
 	}
 
@@ -261,7 +269,7 @@ export class Reader {
 
 	/** Get raw bytes as Uint8Array (zero-copy view) */
 	bytes(length: number): Uint8Array {
-		this.ensureRemaining(length);
+		this.checkArrayCount(length, 1);
 		const result = new Uint8Array(
 			this.data.buffer,
 			this.data.byteOffset + this.pos,

@@ -2249,3 +2249,53 @@ describe("cmap table - coverage for remaining lines", () => {
 		});
 	});
 });
+
+test("format 12 groups cannot read bytes outside their declared subtable", () => {
+	const words = [
+		0, 1, 3, 10, 0, 12, 12, 0, 0, 16, 0, 0, 0, 1, 0, 65, 0, 65, 0, 5,
+	];
+	const buffer = new ArrayBuffer(words.length * 2);
+	const view = new DataView(buffer);
+	words.forEach((v, i) => view.setUint16(i * 2, v));
+	expect(() => parseCmap(new Reader(buffer), buffer.byteLength)).toThrow();
+});
+
+test("format 12 shares mappings and preserves the font snapshot", () => {
+	const words = [
+		0, 2, 0, 4, 0, 20, 3, 10, 0, 20, 12, 0, 0, 40, 0, 0, 0, 2, 0, 65, 0, 65, 0,
+		5, 1, 0, 1, 5, 0, 17,
+	];
+	const source = new Uint8Array(words.length * 2 + 3);
+	const view = new DataView(source.buffer, 3);
+	words.forEach((v, i) => view.setUint16(i * 2, v));
+	const cmap = parseCmap(new Reader(view), view.byteLength);
+	const table = cmap.bestSubtable;
+	if (table?.format !== 12) throw new Error("expected format 12");
+	expect(cmap.subtables.get("0-4")).toBe(table);
+	source.fill(0);
+	expect(table.lookup(65)).toBe(5);
+	expect(table.lookup(0x10001)).toBe(18);
+	expect(table.lookup(0x10006)).toBeUndefined();
+	expect(table.groups).toBe(table.groups);
+	table.groups[1]!.startGlyphId = 27;
+	expect(table.lookup(0x10005)).toBe(32);
+	table.groups = [];
+	expect(table.lookup(0x10004)).toBeUndefined();
+});
+
+test("format 14 selector records and mappings stay inside the subtable", () => {
+	// The selector starts at byte 10. The default or non-default UVS list starts at 21.
+	for (const [length, offset] of [
+		[10, 0],
+		[28, 13],
+		[29, 17],
+	] as const) {
+		const view = new DataView(new ArrayBuffer(12 + 30));
+		[0, 1, 0, 5, 0, 12, 14, 0, length, 0, 1].forEach((word, i) =>
+			view.setUint16(i * 2, word),
+		);
+		if (offset) view.setUint32(12 + offset, 21);
+		view.setUint32(12 + 21, 1);
+		expect(() => parseCmap(new Reader(view), view.byteLength)).toThrow();
+	}
+});

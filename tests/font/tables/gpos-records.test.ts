@@ -1,4 +1,8 @@
+import type { Font } from "../../../src/font/font.ts";
+import { GlyphBuffer } from "../../../src/buffer/glyph-buffer.ts";
+import { __testing as shaper } from "../../../src/shaper/shaper.ts";
 import {
+	baseRows,
 	parseMarkBasePos,
 	parseMarkLigaturePos,
 	parseMarkMarkPos,
@@ -11,7 +15,12 @@ import { parseChainingContextPos } from "../../../src/font/tables/gpos-contextua
 import { parseGdef } from "../../../src/font/tables/gdef.ts";
 import { expect, test } from "bun:test";
 import { Reader } from "../../../src/font/binary/reader.ts";
-import { __testing } from "../../../src/font/tables/gpos.ts";
+import {
+	__testing,
+	applyKerningDirect,
+	getKerning,
+	GposLookupType,
+} from "../../../src/font/tables/gpos.ts";
 
 function words(values: number[], length = values.length * 2): Reader {
 	const bytes = new ArrayBuffer(values.length * 2);
@@ -73,7 +82,21 @@ test("anchor matrices keep null cells and reject a truncated final row", () => {
 	expect(() => incomplete.baseArray).toThrow();
 	expect(() => incomplete.baseArray).toThrow();
 	const base = parseMarkBasePos(words(data), [0])[0]!;
+	const matrix = base[baseRows]!;
+	expect(matrix.read(2)).toBeUndefined();
+	const second = matrix.read(1)!;
+	expect(matrix.rows[0]).toBeUndefined();
+	expect(base.baseArray[1]).toBe(second);
+	expect(base[baseRows]).toBeUndefined();
 	expect(base.baseArray).toBe(base.baseArray);
+	const broken = [...data];
+	broken[21] = 0xffff;
+	const partial = parseMarkBasePos(words(broken), [0])[0]!;
+	expect(partial[baseRows]?.read(0)?.baseAnchors[1]?.xCoordinate).toBe(25);
+	expect(() => partial.baseArray).toThrow();
+	expect(() => partial.baseArray).toThrow();
+	partial.baseArray = [];
+	expect(partial[baseRows]).toBeUndefined();
 	const marks = parseMarkMarkPos(words(data), [0])[0]!;
 	expect(marks.mark2Array).toBe(marks.mark2Array);
 	const anchor = { xCoordinate: 25, yCoordinate: -25 };
@@ -126,4 +149,49 @@ test("GDEF caret and attachment lists load independently and remain writable", (
 	table.attachList = null;
 	expect(table.ligCaretList.size).toBe(0);
 	expect(table.attachList).toBeNull();
+});
+
+test("kerning preserves explicit zero pairs, signed advances and edits", () => {
+	const matrix = [2, 18, 4, 0, 0, 0, 1, 1, -32768, 1, 1, 5];
+	const exceptions = [1, 12, 4, 0, 1, 18, 1, 1, 5, 1, 6, 0];
+	for (const data of [
+		[2, 0, 1, 8, ...matrix],
+		[2, 0, 2, 10, 34, ...exceptions, ...matrix],
+	]) {
+		const lookup = __testing.parseGposLookup(words(data));
+		if (lookup?.type !== GposLookupType.Pair)
+			throw new Error("expected pair positioning");
+		const table = lookup.subtables.at(-1);
+		if (table?.format !== 2) throw new Error("expected class pairs");
+		const buffer = new GlyphBuffer();
+		const advance = (second: number) => {
+			buffer.initFromCodepoints([5, second], [0, 1], (cp) => cp);
+			shaper.applyPairPosLookup({ gdef: null } as Font, buffer, lookup, false);
+			return buffer.positions[0]!.xAdvance;
+		};
+		expect(advance(6)).toBe(data[2] === 2 ? 0 : -32768);
+		expect(advance(7)).toBe(-32768);
+		expect(getKerning(lookup, 5, 7)).toEqual({
+			xAdvance1: -32768,
+			xAdvance2: 0,
+		});
+		buffer.initFromCodepoints([5, 7], [0, 1], (cp) => cp);
+		expect(
+			applyKerningDirect(
+				lookup,
+				5,
+				7,
+				buffer.positions[0]!,
+				buffer.positions[1]!,
+			),
+		).toBe(true);
+		expect(buffer.positions[0]!.xAdvance).toBe(-32768);
+		const records = table.class1Records;
+		expect(records).toBe(table.class1Records);
+		records[0]!.class2Records[0]!.value1.xAdvance = 32767;
+		expect(advance(7)).toBe(32767);
+		table.class1Records = [];
+		expect(getKerning(lookup, 5, 7)).toBeNull();
+		expect(advance(7)).toBe(0);
+	}
 });

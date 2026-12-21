@@ -71,6 +71,10 @@ export interface MarkBasePosLookup extends GposLookup {
 }
 
 export interface MarkBasePosSubtable {
+	[baseRows]?: {
+		rows: BaseRecord[];
+		read: (index: number) => BaseRecord | undefined;
+	};
 	markCoverage: Coverage;
 	baseCoverage: Coverage;
 	markClassCount: uint16;
@@ -155,6 +159,16 @@ function anchorRowCount(reader: Reader, classes: number): number {
 	return count;
 }
 
+// Anchor offsets are relative to the start of this matrix.
+function readAnchorRow(reader: Reader, classes: number) {
+	const anchors: (Anchor | null)[] = new Array(classes);
+	for (let j = 0; j < classes; j++)
+		anchors[j] = parseAnchorAt(reader, reader.offset16());
+	return anchors;
+}
+
+export const baseRows = Symbol("baseRows");
+
 // Each row contains one offset per mark class. Offsets are relative
 // to the array, so reading an anchor need not advance the row cursor.
 function parseAnchorRows<T>(
@@ -166,10 +180,7 @@ function parseAnchorRows<T>(
 	reader.seek(2);
 	const rows: T[] = new Array(count);
 	for (let i = 0; i < count; i++) {
-		const anchors: (Anchor | null)[] = new Array(classes);
-		for (let j = 0; j < classes; j++)
-			anchors[j] = parseAnchorAt(reader, reader.offset16());
-		rows[i] = record(anchors);
+		rows[i] = record(readAnchorRow(reader, classes));
 	}
 	return rows;
 }
@@ -232,22 +243,28 @@ export function parseMarkBasePos(
 
 			const matrix = r.sliceFrom(baseArrayOffset);
 			const count = anchorRowCount(matrix, markClassCount);
+			// Most runs use just a few of the base glyphs in the font.
+			const rows: BaseRecord[] = new Array(count);
+			function read(index: number) {
+				if (index < 0 || index >= count) return;
+				matrix.seek(2 + index * markClassCount * 2);
+				const row = { baseAnchors: readAnchorRow(matrix, markClassCount) };
+				rows[index] = row;
+				return row;
+			}
 			subtables.push({
+				[baseRows]: { rows, read },
 				markCoverage,
 				baseCoverage,
 				markClassCount,
 				markArray,
 				get baseArray() {
-					const rows = parseAnchorRows(
-						matrix,
-						markClassCount,
-						(baseAnchors) => ({ baseAnchors }),
-						count,
-					);
+					for (let i = 0; i < count; i++) if (!rows[i]) read(i);
 					this.baseArray = rows;
 					return rows;
 				},
 				set baseArray(value: BaseRecord[]) {
+					this[baseRows] = undefined;
 					Object.defineProperty(this, "baseArray", {
 						value,
 						writable: true,
