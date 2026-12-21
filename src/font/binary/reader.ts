@@ -190,7 +190,8 @@ export class Reader {
 	private checkArrayCount(count: number, width: number): void {
 		if (!Number.isSafeInteger(count) || count < 0)
 			throw new RangeError("Invalid array count");
-		this.ensureRemaining(count * width);
+		if (count * width > this.data.byteLength - this.pos)
+			this.truncated(count * width);
 	}
 
 	uint8Array(count: number): Uint8Array {
@@ -313,11 +314,13 @@ export class Reader {
 
 	/** Throw if not enough bytes remaining */
 	ensureRemaining(bytes: number): void {
-		if (this.remaining < bytes) {
-			throw new Error(
-				`Unexpected end of data: need ${bytes} bytes, have ${this.remaining}`,
-			);
-		}
+		if (this.remaining < bytes) this.truncated(bytes);
+	}
+
+	private truncated(bytes: number): never {
+		throw new Error(
+			`Unexpected end of data: need ${bytes} bytes, have ${this.remaining}`,
+		);
 	}
 
 	/** Get raw bytes as Uint8Array (zero-copy view) */
