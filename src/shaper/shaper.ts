@@ -9,6 +9,7 @@ import { GlyphBuffer } from "../buffer/glyph-buffer.ts";
 import type { UnicodeBuffer } from "../buffer/unicode-buffer.ts";
 import { Face } from "../font/face.ts";
 import { Font, packedMetrics, packedWidth } from "../font/font.ts";
+import { getLookupCache, lookupCached } from "../font/tables/cmap.ts";
 import {
 	type GdefTable,
 	getGlyphClass,
@@ -693,12 +694,17 @@ function mapFresh(
 	// Resolve the selected cmap once per run. Respect custom glyph mappings.
 	const cmap =
 		length && font.glyphId === defaultGlyphId ? font.cmap.bestSubtable : null;
+	const cache = cmap ? getLookupCache(cmap) : null;
 	const infos = new Array<GlyphInfo>(length);
 	for (let i = 0; i < length; i++) {
 		const cp = input.codepoints[i]!;
 		if (cp >= 0xfe00) mayHaveSelectors = true;
 		infos[i] = {
-			glyphId: cmap ? (cmap.lookup(cp) ?? 0) : font.glyphId(cp),
+			glyphId: cache
+				? (lookupCached(cache, cp) ?? 0)
+				: cmap
+					? (cmap.lookup(cp) ?? 0)
+					: font.glyphId(cp),
 			cluster: input.clusters[i]!,
 			mask: 0xffffffff,
 			codepoint: cp,

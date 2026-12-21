@@ -1,5 +1,5 @@
 import type { GlyphId, uint16, uint32 } from "../../types.ts";
-import type { Reader } from "../binary/reader.ts";
+import { Reader } from "../binary/reader.ts";
 
 /** Platform IDs */
 export enum PlatformId {
@@ -30,9 +30,12 @@ interface CmapFormat0 extends CmapSubtableBase {
 }
 
 /** Format 4: Segment mapping to delta values (BMP characters) */
-interface CmapFormat4 extends CmapSubtableBase {
+interface CmapFormat4 extends CmapSubtableBase, SegmentArrays {
 	format: 4;
 	segCount: number;
+}
+
+interface SegmentArrays {
 	endCodes: Uint16Array;
 	startCodes: Uint16Array;
 	idDeltas: Int16Array;
@@ -193,33 +196,66 @@ function parseCmapFormat0(reader: Reader): CmapFormat0 {
 // All code points share one on-demand index. The low 11 bits select a
 // slot. A zero key means empty. Store glyph + 1 in 17 bits so a missing
 // glyph, glyph zero and glyph 0xffff remain distinct.
-function cacheLookup(search: (cp: number) => GlyphId | undefined) {
-	// Keep the index bounded at 8 KiB while reducing collisions between
-	// common punctuation and characters in other scripts.
-	const slotBits = 11;
-	const slotCount = 1 << slotBits;
-	const entries = new Uint32Array(slotCount);
-	return (cp: number): GlyphId | undefined => {
-		const slot = cp & (slotCount - 1);
-		const entry = entries[slot]!;
-		// Rebuild the full key so a fractional or oversized input cannot
-		// alias a cached code point. An empty slot decodes to a negative key.
-		const cachedKey = (entry >>> 17) - 1;
-		if (((cachedKey << slotBits) | slot) === cp) {
-			const stored = entry & 0x1ffff;
-			return stored === 0 ? undefined : stored - 1;
-		}
-		if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return undefined;
-		const key = (cp >>> slotBits) + 1;
-		const glyph = search(cp);
-		// Format 12 may produce a value outside the 16-bit glyph space.
-		if (glyph === undefined || (glyph >= 0 && glyph <= 0xffff))
-			entries[slot] = (key << 17) | (glyph === undefined ? 0 : glyph + 1);
-		return glyph;
-	};
+const slotBits = 11;
+const slotCount = 1 << slotBits;
+const mapping = Symbol("cmap index");
+type LookupCache = ReturnType<typeof cacheLookup>;
+interface Indexed {
+	[mapping]: LookupCache;
 }
 
-function parseCmapFormat4(reader: Reader): CmapFormat4 {
+function cacheLookup(search: (cp: number) => GlyphId | undefined) {
+	const cache = {
+		entries: new Uint32Array(slotCount),
+		enabled: true,
+		search,
+		lookup(cp: number): GlyphId | undefined {
+			return lookupCached(cache, cp);
+		},
+		// Public arrays allow edits to cached hits and gaps alike.
+		disable() {
+			if (cache.enabled) {
+				cache.enabled = false;
+				cache.entries.fill(0);
+			}
+		},
+	};
+	return cache;
+}
+
+// Resolve once per run, leaving user-supplied lookup methods in control.
+export function getLookupCache(table: CmapSubtable & Partial<Indexed>) {
+	const cache = table[mapping];
+	return cache && cache.lookup === table.lookup ? cache : null;
+}
+
+export function lookupCached(
+	cache: LookupCache,
+	cp: number,
+): GlyphId | undefined {
+	const slot = cp & (slotCount - 1);
+	const entry = cache.entries[slot]!;
+	// Rebuild the full key so a fractional or oversized input cannot
+	// alias a cached code point. An empty slot decodes to a negative key.
+	const cachedKey = (entry >>> 17) - 1;
+	if (((cachedKey << slotBits) | slot) === cp) {
+		const stored = (entry & 0x1ffff) - 1;
+		return stored < 0 ? undefined : stored;
+	}
+	if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return undefined;
+	return lookupMiss(cache, cp, slot);
+}
+
+function lookupMiss(cache: LookupCache, cp: number, slot: number) {
+	const key = (cp >>> slotBits) + 1;
+	const glyph = cache.search(cp);
+	// Format 12 may produce a value outside the 16-bit glyph space.
+	if (cache.enabled && (glyph === undefined || (glyph >= 0 && glyph <= 0xffff)))
+		cache.entries[slot] = (key << 17) | (glyph === undefined ? 0 : glyph + 1);
+	return glyph;
+}
+
+function parseCmapFormat4(reader: Reader): CmapFormat4 & Indexed {
 	reader.ensureRemaining(6);
 	const length = reader.uint16();
 	const _language = reader.uint16();
@@ -230,53 +266,116 @@ function parseCmapFormat4(reader: Reader): CmapFormat4 {
 
 	reader.skip(6); // searchRange, entrySelector, rangeShift
 
-	const endCodes = reader.uint16Array(segCount);
-	reader.skip(2); // reservedPad
-	const startCodes = reader.uint16Array(segCount);
-	const idDeltas = reader.int16Array(segCount);
+	// Keep a private snapshot. The font buffer may be reused or unaligned.
+	// Each column has segCount words, with one pad word after endCodes.
+	const startBase = segCountX2 + 2;
+	const deltaBase = startBase + segCountX2;
+	const rangeBase = deltaBase + segCountX2;
+	const glyphBase = rangeBase + segCountX2;
+	reader.ensureRemaining(glyphBase);
+	const size = Math.min(length, reader.length) - reader.offset;
+	let data: DataView | SegmentArrays = new DataView(
+		reader.uint8Array(size).buffer,
+	);
 
-	const idRangeOffsets = reader.uint16Array(segCount);
-
-	// Offsets in a format 4 segment cannot refer to the next subtable.
-	const remainingBytes = Math.min(length, reader.length) - reader.offset;
-	const glyphIdCount = Math.max(0, Math.floor(remainingBytes / 2));
-	const glyphIdArray = reader.uint16Array(glyphIdCount);
-
-	function glyphInSegment(i: number, cp: number): GlyphId {
-		const offset = idRangeOffsets[i]!;
-		const delta = idDeltas[i]!;
-		if (!offset) return (cp + delta) & 0xffff;
-		const index = offset / 2 - (segCount - i) + (cp - startCodes[i]!);
-		const glyph = glyphIdArray[index];
-		return glyph ? (glyph + delta) & 0xffff : 0;
+	function expose(): SegmentArrays {
+		if (data instanceof DataView) {
+			const source = new Reader(data);
+			const endCodes = source.uint16Array(segCount);
+			source.skip(2);
+			data = {
+				endCodes,
+				startCodes: source.uint16Array(segCount),
+				idDeltas: source.int16Array(segCount),
+				idRangeOffsets: source.uint16Array(segCount),
+				glyphIdArray: source.uint16Array(Math.floor(source.remaining / 2)),
+			};
+			cache.disable();
+		}
+		return data;
 	}
 
-	const binarySearchLookup = (cp: number): GlyphId | undefined => {
+	function search(cp: number): GlyphId | undefined {
 		if (cp > 0xffff) return undefined;
+		const table = data;
+		const packed = table instanceof DataView;
 		let low = 0;
 		let high = segCount - 1;
 		while (low <= high) {
 			const mid = (low + high) >>> 1;
-			if (cp > endCodes[mid]!) low = mid + 1;
-			else if (cp < startCodes[mid]!) high = mid - 1;
-			else return glyphInSegment(mid, cp);
+			const pos = mid * 2;
+			const end = packed ? table.getUint16(pos) : table.endCodes[mid]!;
+			if (cp > end) {
+				low = mid + 1;
+				continue;
+			}
+			const start = packed
+				? table.getUint16(startBase + pos)
+				: table.startCodes[mid]!;
+			if (cp < start) {
+				high = mid - 1;
+				continue;
+			}
+			const delta = packed
+				? table.getInt16(deltaBase + pos)
+				: table.idDeltas[mid]!;
+			const offset = packed
+				? table.getUint16(rangeBase + pos)
+				: table.idRangeOffsets[mid]!;
+			if (!offset) return (cp + delta) & 0xffff;
+			// Each offset is measured from its own word in idRangeOffsets.
+			const index = offset / 2 - (segCount - mid) + (cp - start);
+			if (offset & 1 || index < 0) return 0;
+			const address = glyphBase + index * 2;
+			if (packed && address + 2 > size) return 0;
+			const glyph = packed
+				? table.getUint16(address)
+				: table.glyphIdArray[index];
+			return glyph ? (glyph + delta) & 0xffff : 0;
 		}
 		return undefined;
-	};
+	}
 
+	const cache = cacheLookup(search);
 	return {
 		format: 4,
 		segCount,
-		endCodes,
-		startCodes,
-		idDeltas,
-		idRangeOffsets,
-		glyphIdArray,
-		lookup: cacheLookup(binarySearchLookup),
+		[mapping]: cache,
+		get endCodes() {
+			return expose().endCodes;
+		},
+		set endCodes(value) {
+			expose().endCodes = value;
+		},
+		get startCodes() {
+			return expose().startCodes;
+		},
+		set startCodes(value) {
+			expose().startCodes = value;
+		},
+		get idDeltas() {
+			return expose().idDeltas;
+		},
+		set idDeltas(value) {
+			expose().idDeltas = value;
+		},
+		get idRangeOffsets() {
+			return expose().idRangeOffsets;
+		},
+		set idRangeOffsets(value) {
+			expose().idRangeOffsets = value;
+		},
+		get glyphIdArray() {
+			return expose().glyphIdArray;
+		},
+		set glyphIdArray(value) {
+			expose().glyphIdArray = value;
+		},
+		lookup: cache.lookup,
 	};
 }
 
-function parseCmapFormat12(reader: Reader): CmapFormat12 {
+function parseCmapFormat12(reader: Reader): CmapFormat12 & Indexed {
 	reader.ensureRemaining(14);
 	reader.skip(2); // reserved
 	const length = reader.uint32();
@@ -291,7 +390,6 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 		reader.bytes(count * 12).slice().buffer,
 	);
 	function search(cp: number): GlyphId | undefined {
-		if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return undefined;
 		let low = 0;
 		let high = (Array.isArray(data) ? data.length : count) - 1;
 		while (low <= high) {
@@ -312,11 +410,13 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 		}
 		return undefined;
 	}
-	const lookupPacked = cacheLookup(search);
+	const cache = cacheLookup(search);
 	return {
 		format: 12,
+		[mapping]: cache,
 		get groups() {
 			if (!Array.isArray(data)) {
+				cache.disable();
 				const rows: CmapFormat12["groups"] = new Array(count);
 				for (let i = 0; i < count; i++) {
 					const offset = i * 12;
@@ -331,14 +431,10 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 			return data;
 		},
 		set groups(value) {
+			cache.disable();
 			data = value;
 		},
-		lookup(codepoint: number) {
-			// Once exposed, the caller can edit or replace any group. Cached hits
-			// and misses both describe the original packed data.
-			if (Array.isArray(data)) return search(codepoint);
-			return lookupPacked(codepoint);
-		},
+		lookup: cache.lookup,
 	};
 }
 

@@ -113,3 +113,23 @@ test("fresh and reused buffers respect a custom character mapping", async () => 
 	expect(output.infos).toEqual(fresh.infos);
 	expect(output.positions).toEqual(fresh.positions);
 });
+
+test("shaping respects a replacement lookup on a warmed cmap", async () => {
+	const font = await Font.fromFile(path);
+	const table = font.cmap.bestSubtable!;
+	const input = new UnicodeBuffer().addStr("A");
+	const original = shape(font, input).infos[0]!.glyphId;
+	const lookup = table.lookup;
+	const replacement = font.glyphId(67);
+	expect(replacement).not.toBe(original);
+	table.lookup = function (cp) {
+		expect(this).toBe(table);
+		return cp === 65 ? replacement : lookup(cp);
+	};
+	expect(shape(font, input).infos[0]!.glyphId).toBe(replacement);
+	const output = new GlyphBuffer();
+	shapeInto(font, input, output);
+	expect(output.infos[0]!.glyphId).toBe(replacement);
+	table.lookup = lookup;
+	expect(shape(font, input).infos[0]!.glyphId).toBe(original);
+});

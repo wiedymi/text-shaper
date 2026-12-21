@@ -2380,3 +2380,60 @@ test("format 14 selector records and mappings stay inside the subtable", () => {
 		expect(() => parseCmap(new Reader(view), view.byteLength)).toThrow();
 	}
 });
+
+test("format 4 observes edits to cached mappings, gaps and glyph arrays", () => {
+	const words = [
+		0, 1, 3, 1, 0, 12,
+		4, 42, 0, 6, 4, 1, 2,
+		65, 70, 0xffff, 0, 65, 70, 0xffff,
+		1, 2, 1, 0, 4, 0, 100,
+	];
+	const bytes = new DataView(new ArrayBuffer(words.length * 2));
+	words.forEach((v, i) => bytes.setUint16(i * 2, v));
+	const table = parseCmap(new Reader(bytes), bytes.byteLength).bestSubtable;
+	if (table?.format !== 4) throw new Error("expected format 4");
+	const lookup = table.lookup;
+	expect(lookup(65)).toBe(66);
+	expect(lookup(66)).toBeUndefined();
+	expect(lookup(70)).toBe(102);
+	table.idDeltas[0] = -2;
+	expect(lookup(65)).toBe(63);
+	table.endCodes[0] = 66;
+	expect(lookup(66)).toBe(64);
+	table.startCodes[0] = 66;
+	expect(lookup(65)).toBeUndefined();
+	table.glyphIdArray[0] = 0;
+	expect(lookup(70)).toBe(0);
+	table.idRangeOffsets[1] = 0;
+	expect(lookup(70)).toBe(72);
+	table.idDeltas = new Int16Array([2, -1, 1]);
+	expect(lookup(70)).toBe(69);
+	for (const cp of [-1, 66.5, Number.NaN, 0x10042]) expect(lookup(cp)).toBeUndefined();
+});
+
+test("format 4 snapshots unaligned bytes and bounds incomplete glyphs", () => {
+	for (const [length, offset, expected] of [
+		[34, 4, 99],
+		[33, 4, 0], // Only one byte belongs to this subtable.
+		[34, 2, 0], // Points into the offset array.
+		[34, 3, 0],
+		[34, 5, 0],
+	] as const) {
+		const words = [
+			0, 1, 3, 1, 0, 12,
+			4, length, 0, 4, 4, 1, 0, 65, 0xffff, 0, 65, 0xffff, -1, 1, offset, 0, 100,
+		];
+		const view = new DataView(new ArrayBuffer(1 + 2 * words.length), 1);
+		words.forEach((v, i) => view.setUint16(i * 2, v));
+		expect(() => parseCmap(new Reader(view), 43)).toThrow();
+		const table = parseCmap(new Reader(view), view.byteLength).bestSubtable;
+		if (table?.format !== 4) throw new Error("expected format 4");
+		new Uint8Array(view.buffer).fill(0);
+		const lookup = table.lookup;
+		expect(lookup(65)).toBe(expected);
+		table.idDeltas = new Int16Array([-2, 1]);
+		expect(lookup(65)).toBe(expected ? 98 : 0);
+		expect(table.glyphIdArray.length).toBe(length === 34 ? 1 : 0);
+		expect(table.startCodes[0]).toBe(65);
+	}
+});
