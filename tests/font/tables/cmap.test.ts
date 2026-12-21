@@ -2250,6 +2250,22 @@ describe("cmap table - coverage for remaining lines", () => {
 	});
 });
 
+test("format 4 rejects invalid keys without losing a Latin-1 mapping", () => {
+	const words = [
+		0, 1, 3, 1, 0, 12,
+		4, 40, 0, 6, 4, 1, 2, 65, 577, 0xffff, 0,
+		65, 577, 0xffff, 0xffbe, 1, 1, 0, 0, 0,
+	];
+	const view = new DataView(new ArrayBuffer(words.length * 2));
+	words.forEach((word, i) => view.setUint16(i * 2, word));
+	const table = parseCmap(new Reader(view), view.byteLength).bestSubtable!;
+	for (const cp of [65.5, -1, 65 - 2 ** 24, 65 + 2 ** 32, 0x10041]) {
+		expect(table.lookup(cp)).toBeUndefined();
+		expect(table.lookup(65)).toBe(0xffff);
+		expect(table.lookup(577)).toBe(578);
+	}
+});
+
 test("format 12 groups cannot read bytes outside their declared subtable", () => {
 	const words = [
 		0, 1, 3, 10, 0, 12, 12, 0, 0, 16, 0, 0, 0, 1, 0, 65, 0, 65, 0, 5,
@@ -2291,9 +2307,13 @@ test("format 12 shares mappings and preserves the font snapshot", () => {
 });
 
 test("format 12 lookup distinguishes empty slots, missing glyphs and high code points", () => {
-	// All these code points have the same low nine bits.
+	// Exercise colliding keys, Latin-1, and values too wide for the cache.
 	const rows = [
+		[0x41, 0xffffffff],
+		[0x42, 0xffff],
 		[0x1ff, 0],
+		[0x241, 1],
+		[0x242, 0],
 		[0x3ff, 0xffff],
 		[0x5ff, 0x10000],
 		[0x10ffff, 42],
@@ -2313,6 +2333,8 @@ test("format 12 lookup distinguishes empty slots, missing glyphs and high code p
 		expect(table.lookup(cp!)).toBe(id);
 		expect(table.lookup(cp! + 0.5)).toBeUndefined();
 		expect(table.lookup(cp! + 2 ** 32)).toBeUndefined();
+		expect(table.lookup(cp! - 2 ** 24)).toBeUndefined();
+		expect(table.lookup(cp!)).toBe(id);
 	}
 });
 

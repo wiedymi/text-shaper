@@ -190,21 +190,27 @@ function parseCmapFormat0(reader: Reader): CmapFormat0 {
 	};
 }
 
-// The low nine bits select a slot. Store the remaining code point bits
-// and glyph + 1 together. A zero key is empty and a zero value is missing.
-function cacheLookup(search: (cp: number) => GlyphId | undefined) {
-	const entries = new Uint32Array(512);
+// Populate the index on demand. Keep the low code points in dedicated
+// slots so alternating scripts cannot evict ASCII or Latin-1 mappings.
+// The other 512 slots use the low nine bits. Zero means empty for the
+// key and missing for the glyph. Glyph + 1 needs 17 bits to fit 0xffff.
+function cacheLookup(
+	search: (cp: number) => GlyphId | undefined,
+	prefix: number,
+) {
+	const entries = new Uint32Array(512 + prefix);
 	return (cp: number): GlyphId | undefined => {
-		const slot = cp & 511;
+		const low = cp & 511;
+		const slot = cp >= 0 && cp < prefix ? low + 512 : low;
 		const entry = entries[slot]!;
 		// Rebuild the full key so a fractional or oversized input cannot
 		// alias a cached code point. An empty slot decodes to a negative key.
 		const cachedKey = (entry >>> 17) - 1;
-		if (((cachedKey << 9) | slot) === cp) {
+		if (((cachedKey << 9) | low) === cp) {
 			const stored = entry & 0x1ffff;
 			return stored === 0 ? undefined : stored - 1;
 		}
-		if (!Number.isInteger(cp) || cp > 0x10ffff) return search(cp);
+		if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return undefined;
 		const key = (cp >>> 9) + 1;
 		const glyph = search(cp);
 		// Format 12 may produce a value outside the 16-bit glyph space.
@@ -247,6 +253,7 @@ function parseCmapFormat4(reader: Reader): CmapFormat4 {
 	}
 
 	const binarySearchLookup = (cp: number): GlyphId | undefined => {
+		if (cp > 0xffff) return undefined;
 		let low = 0;
 		let high = segCount - 1;
 		while (low <= high) {
@@ -258,16 +265,6 @@ function parseCmapFormat4(reader: Reader): CmapFormat4 {
 		return undefined;
 	};
 
-	// Visit only mapped ranges. Glyph + 1 reserves zero for missing entries
-	// and needs 17 bits to represent the full unsigned 16-bit range.
-	const asciiCache = new Uint32Array(256);
-	for (let i = 0; i < segCount && startCodes[i]! < asciiCache.length; i++) {
-		const end = Math.min(endCodes[i]!, asciiCache.length - 1);
-		for (let cp = startCodes[i]!; cp <= end; cp++)
-			asciiCache[cp] = glyphInSegment(i, cp) + 1;
-	}
-
-	const lookupNonAscii = cacheLookup(binarySearchLookup);
 	return {
 		format: 4,
 		segCount,
@@ -276,17 +273,7 @@ function parseCmapFormat4(reader: Reader): CmapFormat4 {
 		idDeltas,
 		idRangeOffsets,
 		glyphIdArray,
-		lookup(codepoint: number): GlyphId | undefined {
-			// FAST PATH: O(1) direct lookup for ASCII/Latin-1 (0-255)
-			if (codepoint < 256) {
-				const cached = asciiCache[codepoint]!;
-				return cached === 0 ? undefined : cached - 1;
-			}
-
-			if (codepoint > 0xffff) return undefined;
-
-			return lookupNonAscii(codepoint);
-		},
+		lookup: cacheLookup(binarySearchLookup, 256),
 	};
 }
 
@@ -304,16 +291,6 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 	let data: DataView | CmapFormat12["groups"] = new DataView(
 		reader.bytes(count * 12).slice().buffer,
 	);
-	const asciiCache = new Uint32Array(128);
-	for (let i = 0; i < count; i++) {
-		const offset = i * 12,
-			start = data.getUint32(offset);
-		if (start >= asciiCache.length) break;
-		const end = Math.min(data.getUint32(offset + 4), asciiCache.length - 1);
-		const glyph = data.getUint32(offset + 8);
-		for (let cp = start; cp <= end; cp++)
-			asciiCache[cp] = glyph + cp - start + 1;
-	}
 	function search(cp: number): GlyphId | undefined {
 		let low = 0;
 		let high = (Array.isArray(data) ? data.length : count) - 1;
@@ -335,7 +312,7 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 		}
 		return undefined;
 	}
-	const lookupNonAscii = cacheLookup(search);
+	const lookupPacked = cacheLookup(search, 128);
 	return {
 		format: 12,
 		get groups() {
@@ -360,11 +337,7 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 			// Once exposed, the caller can edit or replace any group. Cached hits
 			// and misses both describe the original packed data.
 			if (Array.isArray(data)) return search(codepoint);
-			if (codepoint < 128) {
-				const cached = asciiCache[codepoint]!;
-				return cached === 0 ? undefined : cached - 1;
-			}
-			return lookupNonAscii(codepoint);
+			return lookupPacked(codepoint);
 		},
 	};
 }
