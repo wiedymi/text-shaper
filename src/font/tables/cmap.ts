@@ -198,6 +198,10 @@ function parseCmapFormat0(reader: Reader): CmapFormat0 {
 // glyph, glyph zero and glyph 0xffff remain distinct.
 const slotBits = 11;
 const slotCount = 1 << slotBits;
+// Short runs can search the packed data without allocating an 8 KiB index.
+// All subtables start with the same read-only empty slots. The 16th valid
+// lookup allocates a private index before the first write.
+const emptyEntries = new Uint32Array(slotCount);
 const mapping = Symbol("cmap index");
 type LookupCache = ReturnType<typeof cacheLookup>;
 interface Indexed {
@@ -206,18 +210,16 @@ interface Indexed {
 
 function cacheLookup(search: (cp: number) => GlyphId | undefined) {
 	const cache = {
-		entries: new Uint32Array(slotCount),
-		enabled: true,
+		entries: emptyEntries,
+		remaining: 16,
 		search,
 		lookup(cp: number): GlyphId | undefined {
 			return lookupCached(cache, cp);
 		},
 		// Public arrays allow edits to cached hits and gaps alike.
 		disable() {
-			if (cache.enabled) {
-				cache.enabled = false;
-				cache.entries.fill(0);
-			}
+			cache.remaining = -1;
+			cache.entries = emptyEntries;
 		},
 	};
 	return cache;
@@ -249,8 +251,14 @@ export function lookupCached(
 function lookupMiss(cache: LookupCache, cp: number, slot: number) {
 	const key = (cp >>> slotBits) + 1;
 	const glyph = cache.search(cp);
+	// Zero means the index is private. A negative count disables caching
+	// permanently because callers can edit the public arrays at any time.
+	if (cache.remaining !== 0) {
+		if (cache.remaining < 0 || --cache.remaining > 0) return glyph;
+		cache.entries = new Uint32Array(slotCount);
+	}
 	// Format 12 may produce a value outside the 16-bit glyph space.
-	if (cache.enabled && (glyph === undefined || (glyph >= 0 && glyph <= 0xffff)))
+	if (glyph === undefined || (glyph >= 0 && glyph <= 0xffff))
 		cache.entries[slot] = (key << 17) | (glyph === undefined ? 0 : glyph + 1);
 	return glyph;
 }

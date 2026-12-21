@@ -2289,6 +2289,7 @@ test("format 12 shares mappings and preserves the font snapshot", () => {
 	if (table?.format !== 12) throw new Error("expected format 12");
 	expect(cmap.subtables.get("0-4")).toBe(table);
 	source.fill(0);
+	for (let cp = 0; cp < 32; cp++) table.lookup(cp);
 	expect(table.lookup(65)).toBe(5);
 	expect(table.lookup(0x10001)).toBe(18);
 	expect(table.lookup(0x10006)).toBeUndefined();
@@ -2393,11 +2394,16 @@ test("format 4 observes edits to cached mappings, gaps and glyph arrays", () => 
 	const table = parseCmap(new Reader(bytes), bytes.byteLength).bestSubtable;
 	if (table?.format !== 4) throw new Error("expected format 4");
 	const lookup = table.lookup;
+	// Exercise edits after the short-run search has switched to caching.
+	for (let cp = 0; cp < 32; cp++) lookup(cp);
 	expect(lookup(65)).toBe(66);
 	expect(lookup(66)).toBeUndefined();
 	expect(lookup(70)).toBe(102);
 	table.idDeltas[0] = -2;
-	expect(lookup(65)).toBe(63);
+	for (let i = 0; i < 32; i++) expect(lookup(65)).toBe(63);
+	table.idDeltas[0] = -3;
+	expect(lookup(65)).toBe(62);
+	table.idDeltas[0] = -2;
 	table.endCodes[0] = 66;
 	expect(lookup(66)).toBe(64);
 	table.startCodes[0] = 66;
