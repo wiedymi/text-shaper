@@ -1961,23 +1961,22 @@ function matchChainingFormat3(
 	lookupFlag: number,
 ): boolean {
 	const infos = buffer.infos;
-	// Most subtables do not cover the current glyph. Reject them before
-	// walking backwards through context or checking mark classes.
-	// Check input sequence
-	let inputPos = startIndex;
+	// Both GSUB and GPOS already filtered the target. Only subsequent
+	// inputs can skip glyphs or belong to a different ligature component.
 	const inputCoverages = subtable.inputCoverages;
-	for (let i = 0; i < inputCoverages.length; i++) {
-		const coverage = inputCoverages[i]!;
+	const first = infos[startIndex];
+	if (!first || !inputCoverages[0]?.covers(first.glyphId)) return false;
+	let inputPos = startIndex + 1;
+	for (let i = 1; i < inputCoverages.length; i++) {
 		while (
 			lookupFlag &&
 			inputPos < infos.length &&
-			shouldSkipGlyph(font, infos[inputPos]?.glyphId, lookupFlag)
-		) {
+			shouldSkipGlyph(font, infos[inputPos]!.glyphId, lookupFlag)
+		)
 			inputPos++;
-		}
-		if (inputPos >= infos.length) return false;
 		if (
-			coverage.get(infos[inputPos]?.glyphId) === null ||
+			inputPos >= infos.length ||
+			!inputCoverages[i]!.covers(infos[inputPos]!.glyphId) ||
 			!sameInputComponent(buffer, startIndex, inputPos)
 		)
 			return false;
@@ -2000,7 +1999,7 @@ function matchChainingFormat3(
 			backtrackPos--;
 		}
 		if (backtrackPos < 0) return false;
-		if (coverage.get(infos[backtrackPos]?.glyphId) === null) return false;
+		if (!coverage.covers(infos[backtrackPos]!.glyphId)) return false;
 		backtrackPos--;
 	}
 
@@ -2020,7 +2019,7 @@ function matchChainingFormat3(
 			lookaheadPos++;
 		}
 		if (lookaheadPos >= infos.length) return false;
-		if (coverage.get(infos[lookaheadPos]?.glyphId) === null) return false;
+		if (!coverage.covers(infos[lookaheadPos]!.glyphId)) return false;
 		lookaheadPos++;
 	}
 

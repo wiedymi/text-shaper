@@ -242,6 +242,19 @@ test("chained class rules distinguish explicit and transparent joiners after fil
 	}
 });
 
+test("a chaining rule needs an input glyph at the target", () => {
+	const buffer = new GlyphBuffer();
+	buffer.initFromCodepoints([1], [0], (cp) => cp);
+	const rule = {
+		format: 3 as const,
+		backtrackCoverages: [],
+		inputCoverages: [],
+		lookaheadCoverages: [],
+		lookupRecords: [],
+	};
+	expect(__testing.matchChainingFormat3({} as Font, buffer, 0, rule, 0)).toBe(false);
+});
+
 test("chaining rules skip marks only when requested in all three sequences", () => {
 	const font = {
 		gdef: { glyphClassDef: { get: (id: number) => (id === 9 ? 3 : 1) } },
