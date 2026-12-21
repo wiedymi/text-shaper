@@ -2,6 +2,10 @@ import {
 	type ClassDef,
 	parseClassDefAt,
 } from "../../layout/structures/class-def.ts";
+import {
+	type Coverage,
+	parseCoverage,
+} from "../../layout/structures/coverage.ts";
 import type { GlyphId, uint16 } from "../../types.ts";
 import { GlyphClass } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
@@ -209,40 +213,20 @@ export function parseMarkGlyphSets(reader: Reader): MarkGlyphSets {
 	const _format = reader.uint16();
 	const markSetCount = reader.uint16();
 
-	// Read coverage offsets
-	const coverageOffsets = reader.uint32Array(markSetCount);
-
-	// Parse each mark set coverage
-	const markSets: Set<GlyphId>[] = [];
-	for (let i = 0; i < coverageOffsets.length; i++) {
-		const offset = coverageOffsets[i]!;
-		const coverageReader = reader.sliceFrom(offset);
-		const coverageFormat = coverageReader.uint16();
-
-		const glyphSet = new Set<GlyphId>();
-		if (coverageFormat === 1) {
-			const count = coverageReader.uint16();
-			for (let j = 0; j < count; j++) {
-				glyphSet.add(coverageReader.uint16());
-			}
-		} else if (coverageFormat === 2) {
-			const rangeCount = coverageReader.uint16();
-			for (let j = 0; j < rangeCount; j++) {
-				const start = coverageReader.uint16();
-				const end = coverageReader.uint16();
-				coverageReader.skip(2);
-				for (let g = start; g <= end; g++) {
-					glyphSet.add(g);
-				}
-			}
-		}
-		markSets.push(glyphSet);
+	// Keep long ranges compact. In particular, do not expand a single
+	// coverage range into up to 65,536 hash set entries.
+	reader.ensureRemaining(markSetCount * 4);
+	const markSets = new Array<Coverage | undefined>(markSetCount);
+	for (let i = 0; i < markSetCount; i++) {
+		const table = reader.sliceFrom(reader.uint32());
+		table.ensureRemaining(2);
+		const format = table.peek(() => table.uint16());
+		if (format === 1 || format === 2) markSets[i] = parseCoverage(table);
 	}
 
 	return {
 		has(setIndex: number, glyphId: GlyphId): boolean {
-			const set = markSets[setIndex];
-			return set ? set.has(glyphId) : false;
+			return markSets[setIndex]?.covers(glyphId) ?? false;
 		},
 	};
 }

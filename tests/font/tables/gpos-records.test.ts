@@ -65,12 +65,20 @@ test("anchor matrices keep null cells and reject a truncated final row", () => {
 	for (const parse of [parseMarkBasePos, parseMarkMarkPos]) {
 		expect(() => parse(words(data, 44), [0])).toThrow();
 	}
+	// The offset array fits, but the anchor itself is incomplete.
+	const incomplete = parseMarkBasePos(words(data, 50), [0])[0]!;
+	expect(() => incomplete.baseArray).toThrow();
+	expect(() => incomplete.baseArray).toThrow();
+	const base = parseMarkBasePos(words(data), [0])[0]!;
+	expect(base.baseArray).toBe(base.baseArray);
+	const marks = parseMarkMarkPos(words(data), [0])[0]!;
+	expect(marks.mark2Array).toBe(marks.mark2Array);
 	const anchor = { xCoordinate: 25, yCoordinate: -25 };
-	expect(parseMarkBasePos(words(data), [0])[0]!.baseArray).toEqual([
+	expect(base.baseArray).toEqual([
 		{ baseAnchors: [null, anchor] },
 		{ baseAnchors: [anchor, null] },
 	]);
-	expect(parseMarkMarkPos(words(data), [0])[0]!.mark2Array).toEqual([
+	expect(marks.mark2Array).toEqual([
 		{ mark2Anchors: [null, anchor] },
 		{ mark2Anchors: [anchor, null] },
 	]);

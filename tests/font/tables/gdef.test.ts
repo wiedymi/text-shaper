@@ -1896,7 +1896,22 @@ describe("gdef table - parseLigCaretList with mock reader", () => {
 	});
 });
 
-describe("gdef table - parseMarkGlyphSets with mock reader", () => {
+describe("gdef table - parseMarkGlyphSets", () => {
+	test("full glyph range, unknown format and truncated coverage", () => {
+		const buf = new ArrayBuffer(18);
+		const view = new DataView(buf);
+		[1, 1, 0, 8, 2, 1, 0, 0xffff, 0].forEach((word, i) =>
+			view.setUint16(i * 2, word),
+		);
+		const marks = parseMarkGlyphSets(new Reader(buf));
+		expect(marks.has(0, 0)).toBe(true);
+		expect(marks.has(0, 65535)).toBe(true);
+		expect(marks.has(0, 65536)).toBe(false);
+		expect(() => parseMarkGlyphSets(new Reader(buf, 0, 16))).toThrow();
+		view.setUint16(8, 3);
+		expect(parseMarkGlyphSets(new Reader(buf)).has(0, 0)).toBe(false);
+	});
+
 	test("markGlyphSets with coverage format 1", () => {
 		const buf = new ArrayBuffer(100);
 		const view = new DataView(buf);
@@ -1914,34 +1929,7 @@ describe("gdef table - parseMarkGlyphSets with mock reader", () => {
 		view.setUint16(12, 10, false);			// glyph 10
 		view.setUint16(14, 20, false);			// glyph 20
 
-		let readOffset = 0;
-		const reader = {
-			uint16: () => {
-				const val = view.getUint16(readOffset, false);
-				readOffset += 2;
-				return val;
-			},
-			uint32Array: (count: number) => {
-				const arr: number[] = [];
-				for (let i = 0; i < count; i++) {
-					arr.push(view.getUint32(readOffset, false));
-					readOffset += 4;
-				}
-				return arr;
-			},
-			sliceFrom: (sliceOffset: number) => {
-				let sliceReadOffset = 0;
-				return {
-					uint16: () => {
-						const val = view.getUint16(sliceOffset + sliceReadOffset, false);
-						sliceReadOffset += 2;
-						return val;
-					},
-				};
-			},
-			skip: () => {},
-		} as any as Reader;
-
+		const reader = new Reader(buf);
 		const markSets = parseMarkGlyphSets(reader);
 		expect(markSets).toBeDefined();
 		expect(typeof markSets.has).toBe("function");
@@ -1968,37 +1956,7 @@ describe("gdef table - parseMarkGlyphSets with mock reader", () => {
 		view.setUint16(14, 8, false);			// end = 8
 		view.setUint16(16, 0, false);			// startCoverageIndex = 0
 
-		let readOffset = 0;
-		const reader = {
-			uint16: () => {
-				const val = view.getUint16(readOffset, false);
-				readOffset += 2;
-				return val;
-			},
-			uint32Array: (count: number) => {
-				const arr: number[] = [];
-				for (let i = 0; i < count; i++) {
-					arr.push(view.getUint32(readOffset, false));
-					readOffset += 4;
-				}
-				return arr;
-			},
-			sliceFrom: (sliceOffset: number) => {
-				let sliceReadOffset = 0;
-				return {
-					uint16: () => {
-						const val = view.getUint16(sliceOffset + sliceReadOffset, false);
-						sliceReadOffset += 2;
-						return val;
-					},
-					skip: (n: number) => {
-						sliceReadOffset += n;
-					},
-				};
-			},
-			skip: () => {},
-		} as any as Reader;
-
+		const reader = new Reader(buf);
 		const markSets = parseMarkGlyphSets(reader);
 		expect(markSets.has(0, 5)).toBe(true);
 		expect(markSets.has(0, 6)).toBe(true);
@@ -2019,34 +1977,7 @@ describe("gdef table - parseMarkGlyphSets with mock reader", () => {
 		view.setUint16(10, 1, false);			// count = 1
 		view.setUint16(12, 50, false);			// glyph 50
 
-		let readOffset = 0;
-		const reader = {
-			uint16: () => {
-				const val = view.getUint16(readOffset, false);
-				readOffset += 2;
-				return val;
-			},
-			uint32Array: (count: number) => {
-				const arr: number[] = [];
-				for (let i = 0; i < count; i++) {
-					arr.push(view.getUint32(readOffset, false));
-					readOffset += 4;
-				}
-				return arr;
-			},
-			sliceFrom: (sliceOffset: number) => {
-				let sliceReadOffset = 0;
-				return {
-					uint16: () => {
-						const val = view.getUint16(sliceOffset + sliceReadOffset, false);
-						sliceReadOffset += 2;
-						return val;
-					},
-				};
-			},
-			skip: () => {},
-		} as any as Reader;
-
+		const reader = new Reader(buf);
 		const markSets = parseMarkGlyphSets(reader);
 		expect(markSets.has(999, 50)).toBe(false);
 	});

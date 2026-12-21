@@ -2215,87 +2215,37 @@ describe("cmap table - coverage for remaining lines", () => {
 			}
 		});
 
-		test("tests duplicate offset with parseInt matching (lines 121-123)", () => {
-			// This tests lines 121-123 where the code splits on @ and parses offset
-			// The key is created as "platformId-encodingId"
-			// When split on @, parts[0] is the whole key
-			// parseInt("100-1") returns 100 (stops at the dash)
-			// So we need platformId to equal the offset to trigger the match
+		test("shared encoding records resolve by offset and keep the full glyph range", () => {
+			// Unicode and Windows share a format 4 table. A maps to 65535 and B to 0.
+			const words = [
+				0, 2, 0, 3, 0, 20, 3, 1, 0, 20,
+				4, 32, 0, 4, 4, 1, 0, 66, 0xffff, 0, 65, 0xffff, -66, 1, 0, 0,
+			];
+			const bytes = new ArrayBuffer(words.length * 2);
+			const view = new DataView(bytes);
+			words.forEach((word, i) => view.setUint16(i * 2, word));
+			const cmap = parseCmap(new Reader(bytes), bytes.byteLength);
+			const table = cmap.subtables.get("3-1")!;
+			expect(table).toBeDefined();
+			expect(cmap.subtables.get("0-3")).toBe(table);
+			expect(cmap.bestSubtable).toBe(table);
+			expect(table.lookup(64)).toBeUndefined();
+			expect(table.lookup(65)).toBe(65535);
+			expect(table.lookup(66)).toBe(0);
+			expect(table.lookup(67)).toBeUndefined();
+		});
 
-			// Create a cmap where first record has platformId=100, offset=100
-			// and second record has different platformId/encodingId but same offset=100
-			const buffer = new ArrayBuffer(400);
-			const view = new DataView(buffer);
-			let offset = 0;
-
-			// Cmap header
-			view.setUint16(offset, 0); // version
-			offset += 2;
-			view.setUint16(offset, 2); // numTables - two records pointing to same offset
-			offset += 2;
-
-			// First encoding record: platformId=100, encodingId=1, offset=100
-			// Key will be "100-1", parseInt("100-1") = 100, matches offset!
-			view.setUint16(offset, 100); // platformId = 100 (unusual but valid)
-			offset += 2;
-			view.setUint16(offset, 1); // encodingId
-			offset += 2;
-			view.setUint32(offset, 100); // offset to subtable = 100
-			offset += 4;
-
-			// Second encoding record - same offset, different platform/encoding
-			view.setUint16(offset, 3); // platformId = Windows
-			offset += 2;
-			view.setUint16(offset, 10); // encodingId
-			offset += 2;
-			view.setUint32(offset, 100); // same offset as first = 100
-			offset += 4;
-
-			// Format 4 subtable at offset 100
-			offset = 100;
-			view.setUint16(offset, 4); // format
-			offset += 2;
-			view.setUint16(offset, 100); // length
-			offset += 2;
-			view.setUint16(offset, 0); // language
-			offset += 2;
-			view.setUint16(offset, 2); // segCountX2 (1 segment)
-			offset += 2;
-			// searchRange, entrySelector, rangeShift
-			view.setUint16(offset, 2);
-			offset += 2;
-			view.setUint16(offset, 0);
-			offset += 2;
-			view.setUint16(offset, 0);
-			offset += 2;
-			// endCodes
-			view.setUint16(offset, 0xFFFF);
-			offset += 2;
-			// reservedPad
-			view.setUint16(offset, 0);
-			offset += 2;
-			// startCodes
-			view.setUint16(offset, 0xFFFF);
-			offset += 2;
-			// idDeltas
-			view.setInt16(offset, 1);
-			offset += 2;
-			// idRangeOffsets
-			view.setUint16(offset, 0);
-			offset += 2;
-
-			const reader = new Reader(buffer);
-			const cmap = parseCmap(reader, buffer.byteLength);
-
-			// Both keys should point to the same subtable instance
-			// "100-1" was added first
-			// "3-10" should find the existing subtable because parseInt("100-1") === 100
-			const subtable1 = cmap.subtables.get("100-1");
-			const subtable2 = cmap.subtables.get("3-10");
-
-			expect(subtable1).toBeDefined();
-			expect(subtable2).toBeDefined();
-			expect(subtable1).toBe(subtable2); // Same instance - lines 121-123 executed!
+		test("format 4 range offsets cannot read the following subtable", () => {
+			const words = [
+				0, 1, 3, 1, 0, 12,
+				4, 32, 0, 4, 4, 1, 0, 65, 0xffff, 0, 65, 0xffff, 0, 1, 4, 0,
+				123,
+			];
+			const bytes = new ArrayBuffer(words.length * 2);
+			const view = new DataView(bytes);
+			words.forEach((word, i) => view.setUint16(i * 2, word));
+			const cmap = parseCmap(new Reader(bytes), bytes.byteLength);
+			expect(cmap.bestSubtable!.lookup(65)).toBe(0);
 		});
 	});
 });

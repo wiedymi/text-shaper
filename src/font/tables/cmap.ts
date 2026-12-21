@@ -87,7 +87,6 @@ export interface CmapTable {
 }
 
 export function parseCmap(reader: Reader, tableLength: number): CmapTable {
-	const _tableStart = reader.offset;
 	const version = reader.uint16();
 	const numTables = reader.uint16();
 
@@ -102,41 +101,19 @@ export function parseCmap(reader: Reader, tableLength: number): CmapTable {
 
 	// Parse subtables
 	const subtables = new Map<string, CmapSubtable>();
-	const parsedOffsets = new Set<number>();
-
-	for (let i = 0; i < encodingRecords.length; i++) {
-		const record = encodingRecords[i]!;
-		// Skip duplicates (multiple records can point to same subtable)
-		if (parsedOffsets.has(record.offset)) {
-			const key = `${record.platformId}-${record.encodingId}`;
-			// Find existing subtable
-			const subtablesEntries = [...subtables.entries()];
-			for (let j = 0; j < subtablesEntries.length; j++) {
-				const [existingKey, subtable] = subtablesEntries[j]!;
-				const parts = existingKey.split("@");
-				const existingOffset = parts[0];
-				if (
-					existingOffset &&
-					Number.parseInt(existingOffset, 10) === record.offset
-				) {
-					subtables.set(key, subtable);
-					break;
-				}
-			}
-			continue;
+	// Different platforms can share one physical subtable. Keep each alias
+	// for preference selection without decoding its data twice.
+	const byOffset = new Map<number, CmapSubtable | null>();
+	for (const record of encodingRecords) {
+		let subtable = byOffset.get(record.offset);
+		if (subtable === undefined) {
+			subtable = parseCmapSubtable(
+				reader.slice(record.offset, tableLength - record.offset),
+			);
+			byOffset.set(record.offset, subtable);
 		}
-		parsedOffsets.add(record.offset);
-
-		const subtableReader = reader.slice(
-			record.offset,
-			tableLength - record.offset,
-		);
-		const subtable = parseCmapSubtable(subtableReader);
-
-		if (subtable) {
-			const key = `${record.platformId}-${record.encodingId}`;
-			subtables.set(key, subtable);
-		}
+		if (subtable)
+			subtables.set(`${record.platformId}-${record.encodingId}`, subtable);
 	}
 
 	// Find best subtable for Unicode lookup
@@ -231,7 +208,7 @@ function cacheLookup(search: (cp: number) => GlyphId | undefined) {
 }
 
 function parseCmapFormat4(reader: Reader): CmapFormat4 {
-	const _length = reader.uint16();
+	const length = reader.uint16();
 	const _language = reader.uint16();
 	const segCountX2 = reader.uint16();
 	const segCount = segCountX2 / 2;
@@ -243,59 +220,41 @@ function parseCmapFormat4(reader: Reader): CmapFormat4 {
 	const startCodes = reader.uint16Array(segCount);
 	const idDeltas = reader.int16Array(segCount);
 
-	// Save position before idRangeOffsets for glyph ID calculation
-	const _idRangeOffsetPos = reader.offset;
 	const idRangeOffsets = reader.uint16Array(segCount);
 
-	// Read remaining glyph IDs
-	const remainingBytes = reader.remaining;
-	const glyphIdCount = remainingBytes / 2;
+	// Offsets in a format 4 segment cannot refer to the next subtable.
+	const remainingBytes = Math.min(length, reader.length) - reader.offset;
+	const glyphIdCount = Math.max(0, Math.floor(remainingBytes / 2));
 	const glyphIdArray = reader.uint16Array(glyphIdCount);
 
-	// Helper function for binary search lookup (used for cache building and fallback)
-	const binarySearchLookup = (codepoint: number): GlyphId | undefined => {
+	function glyphInSegment(i: number, cp: number): GlyphId {
+		const offset = idRangeOffsets[i]!;
+		const delta = idDeltas[i]!;
+		if (!offset) return (cp + delta) & 0xffff;
+		const index = offset / 2 - (segCount - i) + (cp - startCodes[i]!);
+		const glyph = glyphIdArray[index];
+		return glyph ? (glyph + delta) & 0xffff : 0;
+	}
+
+	const binarySearchLookup = (cp: number): GlyphId | undefined => {
 		let low = 0;
 		let high = segCount - 1;
-
 		while (low <= high) {
 			const mid = (low + high) >>> 1;
-			const endCode = endCodes[mid]!;
-
-			if (codepoint > endCode) {
-				low = mid + 1;
-			} else {
-				const startCode = startCodes[mid]!;
-				if (codepoint < startCode) {
-					high = mid - 1;
-				} else {
-					const idRangeOffset = idRangeOffsets[mid]!;
-					const idDelta = idDeltas[mid]!;
-
-					if (idRangeOffset === 0) {
-						return (codepoint + idDelta) & 0xffff;
-					}
-
-					const glyphIdIndex =
-						idRangeOffset / 2 - (segCount - mid) + (codepoint - startCode);
-
-					const glyphId = glyphIdArray[glyphIdIndex];
-					if (glyphId === undefined || glyphId === 0) {
-						return 0;
-					}
-					return (glyphId + idDelta) & 0xffff;
-				}
-			}
+			if (cp > endCodes[mid]!) low = mid + 1;
+			else if (cp < startCodes[mid]!) high = mid - 1;
+			else return glyphInSegment(mid, cp);
 		}
 		return undefined;
 	};
 
-	// Build ASCII cache for O(1) lookups of common characters (0-255)
-	// Uses 512 bytes but eliminates binary search for 95%+ of Latin text
-	const asciiCache = new Uint16Array(256);
-	for (let cp = 0; cp < 256; cp++) {
-		const gid = binarySearchLookup(cp);
-		// Store glyph ID + 1 so we can distinguish "not found" (0) from glyph 0
-		asciiCache[cp] = gid !== undefined ? gid + 1 : 0;
+	// Visit only mapped ranges. Glyph + 1 reserves zero for missing entries
+	// and needs 17 bits to represent the full unsigned 16-bit range.
+	const asciiCache = new Uint32Array(256);
+	for (let i = 0; i < segCount && startCodes[i]! < asciiCache.length; i++) {
+		const end = Math.min(endCodes[i]!, asciiCache.length - 1);
+		for (let cp = startCodes[i]!; cp <= end; cp++)
+			asciiCache[cp] = glyphInSegment(i, cp) + 1;
 	}
 
 	const lookupNonAscii = cacheLookup(binarySearchLookup);
@@ -357,13 +316,12 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 		return undefined;
 	};
 
-	// Build ASCII cache for O(1) lookups of common characters (0-127)
-	// Uses 256 bytes but eliminates binary search for ASCII text
-	const asciiCache = new Uint16Array(128);
-	for (let cp = 0; cp < 128; cp++) {
-		const gid = binarySearchLookup(cp);
-		// Store glyph ID + 1 so we can distinguish "not found" (0) from glyph 0
-		asciiCache[cp] = gid !== undefined ? gid + 1 : 0;
+	const asciiCache = new Uint32Array(128);
+	for (const group of groups) {
+		if (group.startCharCode >= asciiCache.length) break;
+		const end = Math.min(group.endCharCode, asciiCache.length - 1);
+		for (let cp = group.startCharCode; cp <= end; cp++)
+			asciiCache[cp] = group.startGlyphId + (cp - group.startCharCode) + 1;
 	}
 
 	const lookupNonAscii = cacheLookup(binarySearchLookup);

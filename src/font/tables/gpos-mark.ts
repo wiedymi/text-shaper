@@ -146,16 +146,24 @@ export function parseMarkArray(reader: Reader): MarkArray {
 	return { markRecords };
 }
 
+// Reject a truncated offset matrix up front. Mark lookups decode the
+// anchors only when both glyphs match their respective coverages.
+function anchorRowCount(reader: Reader, classes: number): number {
+	reader.ensureRemaining(2);
+	const count = reader.uint16();
+	reader.ensureRemaining(count * classes * 2);
+	return count;
+}
+
 // Each row contains one offset per mark class. Offsets are relative
 // to the array, so reading an anchor need not advance the row cursor.
 function parseAnchorRows<T>(
 	reader: Reader,
 	classes: number,
 	record: (anchors: (Anchor | null)[]) => T,
+	count = anchorRowCount(reader, classes),
 ): T[] {
-	reader.ensureRemaining(2);
-	const count = reader.uint16();
-	reader.ensureRemaining(count * classes * 2);
+	reader.seek(2);
 	const rows: T[] = new Array(count);
 	for (let i = 0; i < count; i++) {
 		const anchors: (Anchor | null)[] = new Array(classes);
@@ -222,18 +230,31 @@ export function parseMarkBasePos(
 			const baseCoverage = parseCoverageAt(r, baseCoverageOffset);
 			const markArray = parseMarkArray(r.sliceFrom(markArrayOffset));
 
-			const baseArray = parseAnchorRows(
-				r.sliceFrom(baseArrayOffset),
-				markClassCount,
-				(baseAnchors) => ({ baseAnchors }),
-			);
-
+			const matrix = r.sliceFrom(baseArrayOffset);
+			const count = anchorRowCount(matrix, markClassCount);
 			subtables.push({
 				markCoverage,
 				baseCoverage,
 				markClassCount,
 				markArray,
-				baseArray,
+				get baseArray() {
+					const rows = parseAnchorRows(
+						matrix,
+						markClassCount,
+						(baseAnchors) => ({ baseAnchors }),
+						count,
+					);
+					this.baseArray = rows;
+					return rows;
+				},
+				set baseArray(value: BaseRecord[]) {
+					Object.defineProperty(this, "baseArray", {
+						value,
+						writable: true,
+						configurable: true,
+						enumerable: true,
+					});
+				},
 			});
 		}
 	}
@@ -318,18 +339,31 @@ export function parseMarkMarkPos(
 			const mark2Coverage = parseCoverageAt(r, mark2CoverageOffset);
 			const mark1Array = parseMarkArray(r.sliceFrom(mark1ArrayOffset));
 
-			const mark2Array = parseAnchorRows(
-				r.sliceFrom(mark2ArrayOffset),
-				markClassCount,
-				(mark2Anchors) => ({ mark2Anchors }),
-			);
-
+			const matrix = r.sliceFrom(mark2ArrayOffset);
+			const count = anchorRowCount(matrix, markClassCount);
 			subtables.push({
 				mark1Coverage,
 				mark2Coverage,
 				markClassCount,
 				mark1Array,
-				mark2Array,
+				get mark2Array() {
+					const rows = parseAnchorRows(
+						matrix,
+						markClassCount,
+						(mark2Anchors) => ({ mark2Anchors }),
+						count,
+					);
+					this.mark2Array = rows;
+					return rows;
+				},
+				set mark2Array(value: Mark2Record[]) {
+					Object.defineProperty(this, "mark2Array", {
+						value,
+						writable: true,
+						configurable: true,
+						enumerable: true,
+					});
+				},
 			});
 		}
 	}
