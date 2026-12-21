@@ -30,7 +30,7 @@ export class Coverage {
 		glyphArray: Uint16Array | null,
 		size: number,
 		private readonly first = 0,
-		private readonly indices: Uint16Array | null = null,
+		private readonly indices: Uint8Array | Uint16Array | null = null,
 	) {
 		this.glyphMap = glyphMap;
 		this.ranges = ranges;
@@ -46,13 +46,14 @@ export class Coverage {
 	static format1(glyphArray: Uint16Array): Coverage {
 		// Reserve zero for gaps. A 16-bit index can store up to 65,535
 		// entries with this encoding. Bound each index to 8 KiB and at
-		// most eight bytes per input glyph.
+		// most 16 bytes per glyph for byte indices or 32 for word indices.
 		const size = glyphArray.length;
 		if (size && size <= 0xffff) {
 			const first = glyphArray[0]!;
 			const span = glyphArray[size - 1]! - first + 1;
-			if (span > 0 && span <= 4096 && span <= size * 4) {
-				const indices = new Uint16Array(span);
+			if (span > 0 && span <= 4096 && span <= size * 16) {
+				const indices =
+					size <= 255 ? new Uint8Array(span) : new Uint16Array(span);
 				let i = 0;
 				for (; i < size; i++) {
 					const offset = glyphArray[i]! - first;

@@ -44,3 +44,18 @@ test("sparse class lookup covers both limits and rejects overlapping ranges", ()
 	expect(() => ClassDef.format2([high, low])).toThrow();
 	expect(() => ClassDef.format2([{ ...low, startGlyphId: 2 }])).toThrow();
 });
+
+test("coverage indices keep the last entry on either side of the byte limit", () => {
+	for (const length of [255, 256]) {
+		const data = new Uint16Array(length + 2);
+		const view = new DataView(data.buffer);
+		view.setUint16(0, 1);
+		view.setUint16(2, length);
+		for (let i = 0; i < length; i++) view.setUint16(4 + 2 * i, 12 * i);
+		const table = parseCoverage(new Reader(data.buffer));
+		expect(table.get(0)).toBe(0);
+		expect(table.get(1)).toBeNull();
+		expect(table.get(12 * (length - 1))).toBe(length - 1);
+		expect(table.get(12 * length)).toBeNull();
+	}
+});

@@ -64,12 +64,12 @@ export class ClassDef {
 		if (span > 10000 || span > covered * 12)
 			return new ClassDef(0, null, ranges);
 		const values = new Uint16Array(span);
-		for (const range of ranges)
-			values.fill(
-				range.classValue,
-				range.startGlyphId - first,
-				range.endGlyphId - first + 1,
-			);
+		// These ranges are disjoint, so the loop writes at most span entries.
+		for (const range of ranges) {
+			const last = range.endGlyphId - first;
+			for (let glyph = range.startGlyphId - first; glyph <= last; glyph++)
+				values[glyph] = range.classValue;
+		}
 		return new ClassDef(first, values, ranges);
 	}
 
