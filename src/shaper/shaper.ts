@@ -479,10 +479,8 @@ function insertDottedCircles(
 		const boundary =
 			previous <= 0x20 || previous === 0x2028 || previous === 0x2029;
 		const orphan =
+			isCombiningMark(cp) &&
 			(boundary || (indic && startsBrokenIndicSyllable(codepoints, i))) &&
-			cp >= 0x300 &&
-			cp <= 0x10ffff &&
-			markCached(cp) &&
 			((i === 0 && beginning) ||
 				(myanmar && isMyanmar(cp)) ||
 				(indic && isIndic(cp) && getScriptTag(getScript(cp)) === script));

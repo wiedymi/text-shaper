@@ -138,14 +138,15 @@ export function isIndic(cp: number): boolean {
 
 // Compact range covering the frequently visited Indic blocks. Category X
 // is zero, so reserve zero for an uninitialized slot.
-const categories = new Uint8Array(0x400);
+const categories = new Uint8Array(0x0d80 - 0x0900);
 
 /**
  * Get the Indic category for a codepoint
  */
 export function getIndicCategory(cp: number): IndicCategory {
-	const index = cp - 0x900;
-	if (index < 0 || index >= categories.length || !Number.isInteger(cp))
+	if (cp < 0x0900) return IndicCategory.X;
+	const index = cp - 0x0900;
+	if (index >= categories.length || !Number.isInteger(cp))
 		return classifyIndic(cp);
 	const stored = categories[index];
 	if (stored) return stored - 1;
@@ -387,31 +388,21 @@ function parseSyllable(infos: GlyphInfo[], start: number): Syllable {
 	const n = infos.length;
 	let pos = start;
 
-	// Check for initial consonant cluster with halant
-	let baseConsonant = -1;
+	// Only Ra followed by a halant can form a reph.
+	const first = infos[start]?.codepoint ?? 0;
 	let hasReph = false;
-
-	// Look for Ra + H at the start (potential Reph)
-	if (pos + 1 < n) {
-		const info1 = infos[pos];
-		const info2 = infos[pos + 1];
-		if (info1 && info2) {
-			const cat1 = getIndicCategory(info1.codepoint ?? 0);
-			const cat2 = getIndicCategory(info2.codepoint ?? 0);
-			const next = getIndicCategory(infos[pos + 2]?.codepoint ?? 0);
-			if (
-				cat1 === IndicCategory.Ra &&
-				cat2 === IndicCategory.H &&
-				(next === IndicCategory.C ||
-					next === IndicCategory.Ra ||
-					(info1.codepoint === 0x930 &&
-						infos[pos - 1]?.codepoint !== 0x94d &&
-						next === IndicCategory.Dotted_Circle))
-			) {
-				hasReph = true;
-				pos += 2;
-			}
-		}
+	if (
+		getIndicCategory(first) === IndicCategory.Ra &&
+		getIndicCategory(infos[start + 1]?.codepoint ?? 0) === IndicCategory.H
+	) {
+		const next = getIndicCategory(infos[start + 2]?.codepoint ?? 0);
+		hasReph =
+			next === IndicCategory.C ||
+			next === IndicCategory.Ra ||
+			(first === 0x930 &&
+				infos[start - 1]?.codepoint !== 0x94d &&
+				next === IndicCategory.Dotted_Circle);
+		if (hasReph) pos += 2;
 	}
 
 	// Find base consonant (last consonant before matras/end)
@@ -438,32 +429,21 @@ function parseSyllable(infos: GlyphInfo[], start: number): Syllable {
 		) {
 			lastConsonant = pos;
 			pos++;
-			// Check for nukta
-			if (pos < n) {
-				const nextInfo = infos[pos];
-				if (
-					nextInfo &&
-					getIndicCategory(nextInfo.codepoint ?? 0) === IndicCategory.N
-				) {
-					pos++;
-				}
+			// Read the category once unless a nukta separates the halant.
+			let next = getIndicCategory(infos[pos]?.codepoint ?? 0);
+			if (next === IndicCategory.N) {
+				pos++;
+				next = getIndicCategory(infos[pos]?.codepoint ?? 0);
 			}
-			// Check for halant (may continue consonant cluster)
-			if (pos < n) {
-				const hInfo = infos[pos];
-				if (
-					hInfo &&
-					getIndicCategory(hInfo.codepoint ?? 0) === IndicCategory.H
-				) {
+			if (next === IndicCategory.H) {
+				pos++;
+				// ZWNJ ends a conjunct. ZWJ requests a half form.
+				if (infos[pos]?.codepoint === 0x200c) {
 					pos++;
-					// ZWNJ ends a conjunct. ZWJ requests a half form.
-					if (infos[pos]?.codepoint === 0x200c) {
-						pos++;
-						break;
-					}
-					if (infos[pos]?.codepoint === 0x200d) pos++;
-					continue; // Look for more consonants
+					break;
 				}
+				if (infos[pos]?.codepoint === 0x200d) pos++;
+				continue;
 			}
 			break;
 		} else if (cat === IndicCategory.V) {
@@ -482,7 +462,7 @@ function parseSyllable(infos: GlyphInfo[], start: number): Syllable {
 		}
 	}
 
-	baseConsonant = lastConsonant >= 0 ? lastConsonant : start;
+	const baseConsonant = lastConsonant >= 0 ? lastConsonant : start;
 
 	// Consume matras, anusvara, visarga
 	while (pos < n) {
