@@ -59,3 +59,19 @@ test("coverage indices keep the last entry on either side of the byte limit", ()
 		expect(table.get(12 * length)).toBeNull();
 	}
 });
+
+test("packed glyph ranges keep sparse boundaries and explicit coverage indices", () => {
+	const data = [2, 2, 0, 1, 0, 65534, 65535, 256];
+	const view = new DataView(new ArrayBuffer(data.length * 2 + 1), 1);
+	data.forEach((word, i) => view.setUint16(i * 2, word));
+	const classes = parseClassDef(new Reader(view));
+	const coverage = parseCoverage(new Reader(view));
+	new Uint8Array(view.buffer).fill(0);
+	expect(classes.glyphsInClass(0)).toEqual([0, 1]);
+	expect(classes.glyphsInClass(256)).toEqual([65534, 65535]);
+	expect(coverage.glyphs()).toEqual([0, 1, 65534, 65535]);
+	expect(coverage.get(1)).toBe(1);
+	expect(coverage.get(2)).toBeNull();
+	expect(coverage.get(65535)).toBe(257);
+	expect(coverage.size).toBe(258);
+});

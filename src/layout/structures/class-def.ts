@@ -1,6 +1,8 @@
 import type { Reader } from "../../font/binary/reader.ts";
 import type { GlyphId, uint16 } from "../../types.ts";
 
+import { findRange, fromRanges } from "./glyph-ranges.ts";
+
 /** Class range record for Format 2 */
 interface ClassRangeRecord {
 	startGlyphId: GlyphId;
@@ -18,7 +20,7 @@ export class ClassDef {
 	private constructor(
 		private readonly startGlyphId: GlyphId,
 		private readonly classValueArray: Uint16Array | null,
-		private readonly ranges: ClassRangeRecord[] | null,
+		private readonly ranges: ArrayLike<number> | null,
 	) {}
 
 	/**
@@ -26,7 +28,7 @@ export class ClassDef {
 	 * @returns Empty ClassDef instance where all glyphs return class 0
 	 */
 	static empty(): ClassDef {
-		return new ClassDef(0, null, []);
+		return new ClassDef(0, new Uint16Array(0), null);
 	}
 
 	/**
@@ -48,27 +50,35 @@ export class ClassDef {
 	 * @returns ClassDef instance using direct indexing for dense ranges and binary search otherwise
 	 */
 	static format2(ranges: ClassRangeRecord[]): ClassDef {
+		const words: number[] = [];
+		for (const range of ranges)
+			words.push(range.startGlyphId, range.endGlyphId, range.classValue);
+		return ClassDef[fromRanges](words);
+	}
+
+	// Format 2 stores triples of first glyph, last glyph and class. Keep these
+	// words for sparse lookups and for enumerating explicit class-zero entries.
+	static [fromRanges](ranges: ArrayLike<number>): ClassDef {
 		if (!ranges.length) return ClassDef.empty();
-		const first = ranges[0]!.startGlyphId;
+		const first = ranges[0]!;
 		let end = first - 1,
 			covered = 0;
-		for (const range of ranges) {
-			if (range.startGlyphId <= end || range.endGlyphId < range.startGlyphId)
+		for (let i = 0; i < ranges.length; i += 3) {
+			const start = ranges[i]!;
+			if (start <= end || ranges[i + 1]! < start)
 				throw new Error("Invalid ClassDef range order");
-			end = range.endGlyphId;
-			covered += end - range.startGlyphId + 1;
+			end = ranges[i + 1]!;
+			covered += end - start + 1;
 		}
-		// Keep the index at most 20 KB and 24 bytes per covered glyph.
-		// Retain the original ranges for enumerating explicit class-zero entries.
 		const span = end - first + 1;
 		if (span > 10000 || span > covered * 12)
 			return new ClassDef(0, null, ranges);
 		const values = new Uint16Array(span);
-		// These ranges are disjoint, so the loop writes at most span entries.
-		for (const range of ranges) {
-			const last = range.endGlyphId - first;
-			for (let glyph = range.startGlyphId - first; glyph <= last; glyph++)
-				values[glyph] = range.classValue;
+		for (let i = 0; i < ranges.length; i += 3) {
+			const last = ranges[i + 1]! - first;
+			const value = ranges[i + 2]!;
+			for (let glyph = ranges[i]! - first; glyph <= last; glyph++)
+				values[glyph] = value;
 		}
 		return new ClassDef(first, values, ranges);
 	}
@@ -88,23 +98,8 @@ export class ClassDef {
 
 		// Binary search for large tables
 		const ranges = this.ranges!;
-		let low = 0;
-		let high = ranges.length - 1;
-
-		while (low <= high) {
-			const mid = (low + high) >>> 1;
-			const range = ranges[mid]!;
-
-			if (glyphId > range.endGlyphId) {
-				low = mid + 1;
-			} else if (glyphId < range.startGlyphId) {
-				high = mid - 1;
-			} else {
-				return range.classValue;
-			}
-		}
-
-		return 0;
+		const offset = findRange(ranges, glyphId);
+		return offset < 0 ? 0 : ranges[offset + 2]!;
 	}
 
 	/**
@@ -121,15 +116,11 @@ export class ClassDef {
 			return result;
 		}
 
-		// Format 2
 		const result: GlyphId[] = [];
-		const ranges = this.ranges!;
-		for (let i = 0; i < ranges.length; i++) {
-			const range = ranges[i]!;
-			if (range.classValue === classValue) {
-				for (let g = range.startGlyphId; g <= range.endGlyphId; g++) {
-					result.push(g);
-				}
+		const ranges = this.ranges;
+		for (let i = 0; i < ranges.length; i += 3) {
+			if (ranges[i + 2] === classValue) {
+				for (let g = ranges[i]!; g <= ranges[i + 1]!; g++) result.push(g);
 			}
 		}
 		return result;
@@ -158,19 +149,9 @@ export function parseClassDef(reader: Reader): ClassDef {
 	}
 
 	if (format === 2) {
-		const classRangeCount = reader.uint16();
-		reader.ensureRemaining(classRangeCount * 6);
-		const ranges: ClassRangeRecord[] = new Array(classRangeCount);
-
-		for (let i = 0; i < classRangeCount; i++) {
-			ranges[i] = {
-				startGlyphId: reader.uint16(),
-				endGlyphId: reader.uint16(),
-				classValue: reader.uint16(),
-			};
-		}
-
-		return ClassDef.format2(ranges);
+		const count = reader.uint16();
+		reader.ensureRemaining(count * 6);
+		return ClassDef[fromRanges](reader.uint16Array(count * 3));
 	}
 
 	throw new Error(`Unknown ClassDef format: ${format}`);

@@ -1,6 +1,8 @@
 import type { Reader } from "../../font/binary/reader.ts";
 import type { GlyphId, uint16 } from "../../types.ts";
 
+import { findRange, fromRanges } from "./glyph-ranges.ts";
+
 /** Range record for Format 2 */
 interface RangeRecord {
 	startGlyphId: GlyphId;
@@ -18,7 +20,7 @@ export class Coverage {
 	// Format 1: direct index for dense spans, hash map for sparse lists.
 	private readonly glyphMap: Map<GlyphId, number> | null;
 	// Format 2: retain ranges for enumeration and sparse binary search.
-	private readonly ranges: RangeRecord[] | null;
+	private readonly ranges: ArrayLike<number> | null;
 	// Glyph array for Format 1 (used by glyphs())
 	private readonly glyphArray: Uint16Array | null;
 	// Cached size
@@ -26,7 +28,7 @@ export class Coverage {
 
 	private constructor(
 		glyphMap: Map<GlyphId, number> | null,
-		ranges: RangeRecord[] | null,
+		ranges: ArrayLike<number> | null,
 		glyphArray: Uint16Array | null,
 		size: number,
 		private readonly first = 0,
@@ -78,38 +80,51 @@ export class Coverage {
 	 * @returns Coverage with a bounded direct index or binary search
 	 */
 	static format2(ranges: RangeRecord[]): Coverage {
-		const last = ranges[ranges.length - 1];
-		if (!last) return new Coverage(null, ranges, null, 0);
-		const size =
-			last.startCoverageIndex + (last.endGlyphId - last.startGlyphId + 1);
-		const first = ranges[0]!.startGlyphId;
-		const span = last.endGlyphId - first + 1;
+		const words: number[] = [];
+		for (const range of ranges)
+			words.push(
+				range.startGlyphId,
+				range.endGlyphId,
+				range.startCoverageIndex,
+			);
+		return Coverage[fromRanges](words);
+	}
+
+	static [fromRanges](ranges: ArrayLike<number>): Coverage {
+		const count = ranges.length / 3;
+		if (!count) return new Coverage(null, ranges, null, 0);
+		const last = ranges.length - 3;
+		const end = ranges[last + 1]!;
+		const size = ranges[last + 2]! + (end - ranges[last]! + 1);
+		const first = ranges[0]!;
+		const span = end - first + 1;
 		// Bound work by the encoded record count, even for a range covering
 		// the entire font. Fall back for nonconsecutive or overlapping records.
 		if (
-			ranges.length > 1 &&
+			count > 1 &&
 			first >= 0 &&
-			last.endGlyphId <= 0xffff &&
+			end <= 0xffff &&
 			span > 0 &&
 			span <= 4096 &&
-			span <= ranges.length * 16
+			span <= count * 16
 		) {
 			const indices = new Uint16Array(span);
-			let end = first - 1,
+			let previous = first - 1,
 				index = 0;
-			for (const range of ranges) {
+			for (let i = 0; i < ranges.length; i += 3) {
+				const start = ranges[i]!,
+					stop = ranges[i + 1]!;
 				if (
-					!Number.isInteger(range.startGlyphId) ||
-					!Number.isInteger(range.endGlyphId) ||
-					range.startGlyphId <= end ||
-					range.startGlyphId > range.endGlyphId ||
-					range.endGlyphId > last.endGlyphId ||
-					range.startCoverageIndex !== index
+					!Number.isInteger(start) ||
+					!Number.isInteger(stop) ||
+					start <= previous ||
+					start > stop ||
+					stop > end ||
+					ranges[i + 2] !== index
 				)
 					return new Coverage(null, ranges, null, size);
-				end = range.endGlyphId;
-				for (let g = range.startGlyphId; g <= end; g++)
-					indices[g - first] = ++index;
+				previous = stop;
+				for (let g = start; g <= stop; g++) indices[g - first] = ++index;
 			}
 			return new Coverage(null, ranges, null, size, first, indices);
 		}
@@ -133,23 +148,10 @@ export class Coverage {
 
 		// Format 2: Binary search through ranges
 		const ranges = this.ranges!;
-		let low = 0;
-		let high = ranges.length - 1;
-
-		while (low <= high) {
-			const mid = (low + high) >>> 1;
-			const range = ranges[mid]!;
-
-			if (glyphId > range.endGlyphId) {
-				low = mid + 1;
-			} else if (glyphId < range.startGlyphId) {
-				high = mid - 1;
-			} else {
-				return range.startCoverageIndex + (glyphId - range.startGlyphId);
-			}
-		}
-
-		return null;
+		const offset = findRange(ranges, glyphId);
+		return offset < 0
+			? null
+			: ranges[offset + 2]! + (glyphId - ranges[offset]!);
 	}
 
 	/**
@@ -179,11 +181,8 @@ export class Coverage {
 		// Format 2
 		const result: GlyphId[] = [];
 		const ranges = this.ranges!;
-		for (let i = 0; i < ranges.length; i++) {
-			const range = ranges[i]!;
-			for (let g = range.startGlyphId; g <= range.endGlyphId; g++) {
-				result.push(g);
-			}
+		for (let i = 0; i < ranges.length; i += 3) {
+			for (let g = ranges[i]!; g <= ranges[i + 1]!; g++) result.push(g);
 		}
 		return result;
 	}
@@ -208,17 +207,7 @@ export function parseCoverage(reader: Reader): Coverage {
 	if (format === 2) {
 		const rangeCount = reader.uint16();
 		reader.ensureRemaining(rangeCount * 6);
-		const ranges: RangeRecord[] = new Array(rangeCount);
-
-		for (let i = 0; i < rangeCount; i++) {
-			ranges[i] = {
-				startGlyphId: reader.uint16(),
-				endGlyphId: reader.uint16(),
-				startCoverageIndex: reader.uint16(),
-			};
-		}
-
-		return Coverage.format2(ranges);
+		return Coverage[fromRanges](reader.uint16Array(rangeCount * 3));
 	}
 
 	throw new Error(`Unknown Coverage format: ${format}`);
