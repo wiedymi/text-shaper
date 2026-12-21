@@ -6,6 +6,9 @@ import {
 	parseAnchor,
 	parseCursivePos,
 } from "../../../src/font/tables/gpos-mark.ts";
+import { parseChainingContextSubst } from "../../../src/font/tables/gsub-contextual.ts";
+import { parseChainingContextPos } from "../../../src/font/tables/gpos-contextual.ts";
+import { parseGdef } from "../../../src/font/tables/gdef.ts";
 import { expect, test } from "bun:test";
 import { Reader } from "../../../src/font/binary/reader.ts";
 import { __testing } from "../../../src/font/tables/gpos.ts";
@@ -83,12 +86,44 @@ test("anchor matrices keep null cells and reject a truncated final row", () => {
 		{ mark2Anchors: [anchor, null] },
 	]);
 	const ligature = [...data.slice(0, 18), 1, 4, ...data.slice(18)];
-	expect(
-		parseMarkLigaturePos(words(ligature), [0])[0]!.ligatureArray[0]!
-			.componentRecords,
-	).toEqual([
+	const incompleteLigature = parseMarkLigaturePos(words(ligature, 54), [0])[0]!;
+	expect(() => incompleteLigature.ligatureArray).toThrow();
+	expect(() => incompleteLigature.ligatureArray).toThrow();
+	const table = parseMarkLigaturePos(words(ligature), [0])[0]!;
+	expect(table.ligatureArray).toBe(table.ligatureArray);
+	expect(table.ligatureArray[0]!.componentRecords).toEqual([
 		{ ligatureAnchors: [null, anchor] },
 		{ ligatureAnchors: [anchor, null] },
 	]);
 	expect(() => parseMarkLigaturePos(words(ligature, 48), [0])).toThrow();
+});
+
+test("chaining rules share coverage by file position, not local offset", () => {
+	// The first two rules point to byte 36. The third uses the same
+	// relative offset as the second but points to byte 48.
+	const data = [
+		3, 0, 1, 36, 0, 0, 3, 0, 1, 24, 0, 0, 3, 0, 1, 24, 0, 0, 1, 1, 7, 0, 0, 0,
+		1, 1, 8,
+	];
+	for (const parse of [parseChainingContextSubst, parseChainingContextPos]) {
+		const lists = parse(words(data), [0, 12, 24]).map((rule) => {
+			if (rule.format !== 3) throw new Error("expected a format 3 rule");
+			return rule.inputCoverages[0]!;
+		});
+		expect(lists[0]).toBe(lists[1]);
+		expect(lists.map((list) => list.get(7))).toEqual([0, 0, null]);
+		expect(lists[2]!.get(8)).toBe(0);
+	}
+});
+
+test("GDEF caret and attachment lists load independently and remain writable", () => {
+	// Valid attachment list and a truncated caret list.
+	const table = parseGdef(words([1, 0, 0, 12, 20, 0, 4, 0, 1, 0]));
+	expect(table.attachList).toBeInstanceOf(Map);
+	expect(table.attachList).toBe(table.attachList);
+	expect(() => table.ligCaretList).toThrow();
+	table.ligCaretList = new Map();
+	table.attachList = null;
+	expect(table.ligCaretList.size).toBe(0);
+	expect(table.attachList).toBeNull();
 });

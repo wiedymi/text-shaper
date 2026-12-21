@@ -1,6 +1,8 @@
 import type { Reader } from "../../font/binary/reader.ts";
 import type { Tag, uint16 } from "../../types.ts";
 
+import { type Coverage, parseCoverageAt } from "./coverage.ts";
+
 /** Language system record */
 export interface LangSysRecord {
 	langSysTag: Tag;
@@ -363,4 +365,52 @@ export function parseLayoutTable<T>(
 			this[lookupList] = undefined;
 		},
 	};
+}
+
+// Coverage offsets are relative to the subtable. Cache by position within
+// this lookup so different subtables with equal local offsets stay distinct.
+function readCoverages(
+	reader: Reader,
+	start: number,
+	shared?: Map<number, Coverage>,
+): Coverage[] {
+	const count = reader.uint16();
+	reader.ensureRemaining(count * 2);
+	const values = new Array<Coverage>(count);
+	for (let i = 0; i < count; i++) {
+		const offset = reader.offset16();
+		const key = start + offset;
+		let coverage = shared?.get(key);
+		if (!coverage) {
+			coverage = parseCoverageAt(reader, offset);
+			shared?.set(key, coverage);
+		}
+		values[i] = coverage;
+	}
+	return values;
+}
+
+export function parseChainingFormat3(
+	reader: Reader,
+	start: number,
+	shared?: Map<number, Coverage>,
+) {
+	return {
+		format: 3 as const,
+		backtrackCoverages: readCoverages(reader, start, shared),
+		inputCoverages: readCoverages(reader, start, shared),
+		lookaheadCoverages: readCoverages(reader, start, shared),
+		lookupRecords: parseLookupRecords(reader, reader.uint16()),
+	};
+}
+
+export function parseLookupRecords(reader: Reader, count: number) {
+	reader.ensureRemaining(count * 4);
+	const records = [];
+	for (let i = 0; i < count; i++)
+		records.push({
+			sequenceIndex: reader.uint16(),
+			lookupListIndex: reader.uint16(),
+		});
+	return records;
 }

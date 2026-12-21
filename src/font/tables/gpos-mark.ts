@@ -291,23 +291,38 @@ export function parseMarkLigaturePos(
 			ligArrayReader.ensureRemaining(2);
 			const ligatureCount = ligArrayReader.uint16();
 			ligArrayReader.ensureRemaining(ligatureCount * 2);
-			const ligatureArray: LigatureAttach[] = new Array(ligatureCount);
-			for (let j = 0; j < ligatureCount; j++) {
-				const attachment = ligArrayReader.sliceFrom(ligArrayReader.offset16());
-				const componentRecords = parseAnchorRows(
-					attachment,
-					markClassCount,
-					(ligatureAnchors) => ({ ligatureAnchors }),
-				);
-				ligatureArray[j] = { componentRecords };
-			}
+			const offsets = ligArrayReader.uint16Array(ligatureCount);
+			// Check all row bounds now, but only decode the anchors on a match.
+			for (const offset of offsets)
+				anchorRowCount(ligArrayReader.sliceFrom(offset), markClassCount);
 
 			subtables.push({
 				markCoverage,
 				ligatureCoverage,
 				markClassCount,
 				markArray,
-				ligatureArray,
+				get ligatureArray() {
+					const rows: LigatureAttach[] = new Array(ligatureCount);
+					for (let j = 0; j < ligatureCount; j++) {
+						const attachment = ligArrayReader.sliceFrom(offsets[j]!);
+						const componentRecords = parseAnchorRows(
+							attachment,
+							markClassCount,
+							(ligatureAnchors) => ({ ligatureAnchors }),
+						);
+						rows[j] = { componentRecords };
+					}
+					this.ligatureArray = rows;
+					return rows;
+				},
+				set ligatureArray(value: LigatureAttach[]) {
+					Object.defineProperty(this, "ligatureArray", {
+						value,
+						writable: true,
+						configurable: true,
+						enumerable: true,
+					});
+				},
 			});
 		}
 	}

@@ -63,17 +63,10 @@ export function parseGdef(reader: Reader): GdefTable {
 	// Parse glyph class definitions
 	const glyphClassDef = parseClassDefAt(reader, glyphClassDefOffset);
 
-	// Parse attachment list (optional)
-	let attachList: Map<GlyphId, AttachPoint> | null = null;
-	if (attachListOffset !== 0) {
-		attachList = parseAttachList(reader.sliceFrom(attachListOffset));
-	}
-
-	// Parse ligature caret list (optional)
-	let ligCaretList: Map<GlyphId, LigatureCaret> | null = null;
-	if (ligCaretListOffset !== 0) {
-		ligCaretList = parseLigCaretList(reader.sliceFrom(ligCaretListOffset));
-	}
+	// Shaping uses glyph classes. Editors can request attachment points and
+	// caret positions separately without decoding both lists on every load.
+	let attachList: GdefTable["attachList"] | undefined;
+	let ligCaretList: GdefTable["ligCaretList"] | undefined;
 
 	// Parse mark attachment class definitions
 	const markAttachClassDef = parseClassDefAt(reader, markAttachClassDefOffset);
@@ -89,8 +82,26 @@ export function parseGdef(reader: Reader): GdefTable {
 	return {
 		version: { major: majorVersion, minor: minorVersion },
 		glyphClassDef,
-		attachList,
-		ligCaretList,
+		get attachList() {
+			if (attachList === undefined)
+				attachList = attachListOffset
+					? parseAttachList(reader.sliceFrom(attachListOffset))
+					: null;
+			return attachList;
+		},
+		set attachList(value) {
+			attachList = value;
+		},
+		get ligCaretList() {
+			if (ligCaretList === undefined)
+				ligCaretList = ligCaretListOffset
+					? parseLigCaretList(reader.sliceFrom(ligCaretListOffset))
+					: null;
+			return ligCaretList;
+		},
+		set ligCaretList(value) {
+			ligCaretList = value;
+		},
 		markAttachClassDef,
 		markGlyphSets,
 	};

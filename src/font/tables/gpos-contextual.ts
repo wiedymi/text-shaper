@@ -6,6 +6,10 @@ import {
 	type Coverage,
 	parseCoverageAt,
 } from "../../layout/structures/coverage.ts";
+import {
+	parseChainingFormat3,
+	parseLookupRecords,
+} from "../../layout/structures/layout-common.ts";
 import type { GlyphId, uint16 } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
 import type { GposLookup } from "./gpos.ts";
@@ -167,7 +171,7 @@ function parseContextPosFormat1(reader: Reader): ContextPosFormat1 {
 			const typedArr = ruleReader.uint16Array(glyphCount - 1);
 			const inputSequence = new Array(typedArr.length);
 			for (let k = 0; k < typedArr.length; k++) inputSequence[k] = typedArr[k];
-			const lookupRecords = parsePosLookupRecords(ruleReader, lookupCount);
+			const lookupRecords = parseLookupRecords(ruleReader, lookupCount);
 
 			rules.push({ glyphCount, inputSequence, lookupRecords });
 		}
@@ -208,7 +212,7 @@ function parseContextPosFormat2(reader: Reader): ContextPosFormat2 {
 			const typedArr = ruleReader.uint16Array(glyphCount - 1);
 			const inputClasses = new Array(typedArr.length);
 			for (let k = 0; k < typedArr.length; k++) inputClasses[k] = typedArr[k];
-			const lookupRecords = parsePosLookupRecords(ruleReader, lookupCount);
+			const lookupRecords = parseLookupRecords(ruleReader, lookupCount);
 
 			rules.push({ glyphCount, inputClasses, lookupRecords });
 		}
@@ -230,7 +234,7 @@ function parseContextPosFormat3(reader: Reader): ContextPosFormat3 {
 		coverages.push(parseCoverageAt(reader, offset));
 	}
 
-	const lookupRecords = parsePosLookupRecords(reader, lookupCount);
+	const lookupRecords = parseLookupRecords(reader, lookupCount);
 
 	return { format: 3, coverages, lookupRecords };
 }
@@ -241,6 +245,8 @@ export function parseChainingContextPos(
 ): ChainingContextPosSubtable[] {
 	const subtables: ChainingContextPosSubtable[] = [];
 
+	// Format 3 subtables can point at the same coverage in the lookup.
+	let shared: Map<number, Coverage> | undefined;
 	for (let i = 0; i < subtableOffsets.length; i++) {
 		const offset = subtableOffsets[i]!;
 		const r = reader.sliceFrom(offset);
@@ -254,7 +260,8 @@ export function parseChainingContextPos(
 				subtables.push(parseChainingPosFormat2(r));
 				break;
 			case 3:
-				subtables.push(parseChainingPosFormat3(r));
+				if (subtableOffsets.length > 1) shared ??= new Map();
+				subtables.push(parseChainingFormat3(r, offset, shared));
 				break;
 		}
 	}
@@ -305,7 +312,7 @@ function parseChainingPosFormat1(reader: Reader): ChainingContextPosFormat1 {
 				lookaheadSequence[k] = lookaheadTyped[k];
 
 			const lookupCount = ruleReader.uint16();
-			const lookupRecords = parsePosLookupRecords(ruleReader, lookupCount);
+			const lookupRecords = parseLookupRecords(ruleReader, lookupCount);
 
 			rules.push({
 				backtrackSequence,
@@ -371,7 +378,7 @@ function parseChainingPosFormat2(reader: Reader): ChainingContextPosFormat2 {
 				lookaheadClasses[k] = lookaheadTyped[k];
 
 			const lookupCount = ruleReader.uint16();
-			const lookupRecords = parsePosLookupRecords(ruleReader, lookupCount);
+			const lookupRecords = parseLookupRecords(ruleReader, lookupCount);
 
 			rules.push({
 				backtrackClasses,
@@ -392,58 +399,4 @@ function parseChainingPosFormat2(reader: Reader): ChainingContextPosFormat2 {
 		lookaheadClassDef,
 		chainClassRuleSets,
 	};
-}
-
-function parseChainingPosFormat3(reader: Reader): ChainingContextPosFormat3 {
-	const backtrackCount = reader.uint16();
-	const backtrackCoverageOffsets = reader.uint16Array(backtrackCount);
-
-	const inputCount = reader.uint16();
-	const inputCoverageOffsets = reader.uint16Array(inputCount);
-
-	const lookaheadCount = reader.uint16();
-	const lookaheadCoverageOffsets = reader.uint16Array(lookaheadCount);
-
-	const lookupCount = reader.uint16();
-	const lookupRecords = parsePosLookupRecords(reader, lookupCount);
-
-	const backtrackCoverages: Coverage[] = [];
-	for (let i = 0; i < backtrackCoverageOffsets.length; i++) {
-		const offset = backtrackCoverageOffsets[i]!;
-		backtrackCoverages.push(parseCoverageAt(reader, offset));
-	}
-
-	const inputCoverages: Coverage[] = [];
-	for (let i = 0; i < inputCoverageOffsets.length; i++) {
-		const offset = inputCoverageOffsets[i]!;
-		inputCoverages.push(parseCoverageAt(reader, offset));
-	}
-
-	const lookaheadCoverages: Coverage[] = [];
-	for (let i = 0; i < lookaheadCoverageOffsets.length; i++) {
-		const offset = lookaheadCoverageOffsets[i]!;
-		lookaheadCoverages.push(parseCoverageAt(reader, offset));
-	}
-
-	return {
-		format: 3,
-		backtrackCoverages,
-		inputCoverages,
-		lookaheadCoverages,
-		lookupRecords,
-	};
-}
-
-function parsePosLookupRecords(
-	reader: Reader,
-	count: number,
-): PosLookupRecord[] {
-	const records: PosLookupRecord[] = [];
-	for (let i = 0; i < count; i++) {
-		records.push({
-			sequenceIndex: reader.uint16(),
-			lookupListIndex: reader.uint16(),
-		});
-	}
-	return records;
 }
