@@ -375,53 +375,50 @@ function isIndicScript(script: string): boolean {
 	);
 }
 
-// Nukta and dot below (combining class 7) sort before virama and asat
-// (class 9). Partition each run once, retaining the original source indices
-// in character mode. Most input needs no copy.
+// Sort only the marks used by this script. Scanning each inverted run
+// once per class preserves equal-class order and bounds work on long runs.
+function signClass(cp: number, myanmar: boolean): number {
+	if (myanmar)
+		return cp === 0x1037 ? 7 : cp === 0x1039 || cp === 0x103a ? 9 : 0;
+	if (cp === 0x93c) return 7;
+	if (cp === 0x94d) return 9;
+	return cp >= 0x951 && cp <= 0x954 ? getCombiningClass(cp) : 0;
+}
+
 function orderCombiningSigns(
 	buffer: UnicodeBuffer,
-	mark: number,
-	virama: number,
-	asat = virama,
+	myanmar: boolean,
 ): Pick<UnicodeBuffer, "codepoints" | "clusters"> {
 	const { codepoints, clusters } = buffer;
-	// Only a class-7 sign immediately after a class-9 sign starts
-	// an inversion. Avoid scanning all class-9 runs in well-ordered text.
-	let start = codepoints.indexOf(mark);
-	if (start === -1) return buffer;
-	while (
-		start > 0 &&
-		(codepoints[start - 1] === virama || codepoints[start - 1] === asat)
-	)
-		start--;
 	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
-	for (let i = start; i < codepoints.length; i++) {
-		const cp = codepoints[i]!;
-		if (cp === virama || cp === asat) {
-			let end = i + 1,
-				marks = 0;
-			while (end < codepoints.length) {
-				const next = codepoints[end]!;
-				if (next === mark) marks++;
-				else if (next !== virama && next !== asat) break;
+	let start = 0,
+		prev = 0;
+	for (let i = 0; i < codepoints.length; i++) {
+		const rank = signClass(codepoints[i]!, myanmar);
+		if (!rank) start = i + 1;
+		else if (rank < prev) {
+			let end = i + 1;
+			while (end < codepoints.length && signClass(codepoints[end]!, myanmar))
 				end++;
-			}
-			if (marks) {
-				result ??= {
-					codepoints: codepoints.slice(),
-					clusters: clusters.slice(),
-				};
-				let first = i,
-					other = i + marks;
-				for (let j = i; j < end; j++) {
-					const k = codepoints[j] === mark ? first++ : other++;
-					result.codepoints[k] = codepoints[j]!;
-					result.clusters[k] =
-						clusters[buffer.clusterLevel === ClusterLevel.Characters ? j : i]!;
+			result ??= { codepoints: codepoints.slice(), clusters: clusters.slice() };
+			let at = start;
+			for (const value of [7, 9, 220, 230]) {
+				for (let j = start; j < end; j++) {
+					if (signClass(codepoints[j]!, myanmar) !== value) continue;
+					result.codepoints[at] = codepoints[j]!;
+					result.clusters[at++] =
+						clusters[
+							buffer.clusterLevel === ClusterLevel.Characters ? j : start
+						]!;
 				}
+				if (at === end) break;
 			}
 			i = end - 1;
+			start = end;
+			prev = 0;
+			continue;
 		}
+		prev = rank;
 	}
 	return result ?? buffer;
 }
@@ -637,9 +634,8 @@ function prepareInput(
 	let input: Pick<UnicodeBuffer, "codepoints" | "clusters"> = buffer;
 	if (script === "thai" || script === "lao ") input = preprocessThaiLao(buffer);
 	else if (script === "sinh") input = preprocessSinhala(buffer);
-	else if (script === "mymr")
-		input = orderCombiningSigns(buffer, 0x1037, 0x1039, 0x103a);
-	else if (script === "deva") input = orderCombiningSigns(buffer, 0x93c, 0x94d);
+	else if (script === "mymr" || script === "deva")
+		input = orderCombiningSigns(buffer, script === "mymr");
 	else if (script === "khmr")
 		input = preprocessKhmer(
 			buffer,
@@ -1369,7 +1365,8 @@ function applyLigatureSubstLookup(
 						continue;
 					}
 					component++;
-					info.cluster = Math.min(info.cluster, infos[j]!.cluster);
+					if (buffer.clusterLevel !== ClusterLevel.Characters)
+						info.cluster = Math.min(info.cluster, infos[j]!.cluster);
 					buffer.markDeleted(j);
 				}
 				if (

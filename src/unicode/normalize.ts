@@ -85,6 +85,7 @@ export function getCombiningClass(cp: number): number {
 	// Devanagari nukta and signs
 	if (cp === 0x093c) return 7; // Nukta
 	if (cp === 0x094d) return 9; // Virama
+	if (cp === 0x0952) return 220; // Anudatta below
 	if (cp >= 0x0951 && cp <= 0x0954) return 230; // Accent marks
 	if (cp === 0x0955) return 0;
 	if (cp >= 0x0956 && cp <= 0x0957) return 0;

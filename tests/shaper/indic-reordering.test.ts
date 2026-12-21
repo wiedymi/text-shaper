@@ -4,12 +4,12 @@ import {
 	setupIndicMasks,
 	shapeIndic,
 } from "../../src/shaper/complex/indic.ts";
-test("multiple pre-base vowels move together without duplicating or dropping marks", () => {
+test("pre-base vowel groups move in reverse order without duplicating or dropping marks", () => {
 	const infos = [0x915, 0x93f, 0x93f, 0x902, 0x916, 0x93f].map(
 		(codepoint, cluster) => ({ codepoint, cluster, glyphId: cluster, mask: 0 }),
 	);
 	reorderIndic(infos);
-	expect(infos.map((g) => g.glyphId)).toEqual([1, 2, 0, 3, 5, 4]);
+	expect(infos.map((g) => g.glyphId)).toEqual([2, 1, 0, 3, 5, 4]);
 });
 
 test("streaming Indic analysis preserves masks and clusters across syllables", () => {

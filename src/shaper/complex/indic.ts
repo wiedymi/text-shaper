@@ -168,7 +168,8 @@ function classifyIndic(cp: number): IndicCategory {
 			(cp >= 0x093a && cp <= 0x093b) ||
 			(cp >= 0x093e && cp <= 0x094c) ||
 			(cp >= 0x094e && cp <= 0x094f) ||
-			(cp >= 0x0955 && cp <= 0x0957)
+			(cp >= 0x0955 && cp <= 0x0957) ||
+			(cp >= 0x0962 && cp <= 0x0963)
 		) {
 			return IndicCategory.M;
 		}
@@ -177,16 +178,16 @@ function classifyIndic(cp: number): IndicCategory {
 		// Nukta
 		if (cp === 0x093c) return IndicCategory.N;
 		// Anusvara, Visarga, Chandrabindu
-		if (cp >= 0x0901 && cp <= 0x0903) return IndicCategory.SM;
+		if ((cp >= 0x0900 && cp <= 0x0903) || cp === 0x0953 || cp === 0x0954)
+			return IndicCategory.SM;
 		// Vedic marks
-		if (cp >= 0x0951 && cp <= 0x0954) return IndicCategory.A;
+		if (cp === 0x0951 || cp === 0x0952) return IndicCategory.A;
 		// Independent vowels
 		if (
 			(cp >= 0x0904 && cp <= 0x0914) ||
 			cp === 0x0960 ||
 			cp === 0x0961 ||
-			cp === 0x0972 ||
-			(cp >= 0x0976 && cp <= 0x0977)
+			(cp >= 0x0972 && cp <= 0x0977)
 		) {
 			return IndicCategory.V;
 		}
@@ -194,11 +195,7 @@ function classifyIndic(cp: number): IndicCategory {
 		if (
 			(cp >= 0x0915 && cp <= 0x0939) ||
 			(cp >= 0x0958 && cp <= 0x095f) ||
-			cp === 0x0978 ||
-			cp === 0x0979 ||
-			cp === 0x097a ||
-			(cp >= 0x097b && cp <= 0x097c) ||
-			(cp >= 0x097e && cp <= 0x097f)
+			(cp >= 0x0978 && cp <= 0x097f)
 		) {
 			// Ra for repha
 			if (cp === 0x0930) return IndicCategory.Ra;
@@ -394,9 +391,9 @@ export function startsBrokenIndicSyllable(
 		if (isJoiner(previous) && syllableStart === i - 1 && cp !== 0x93c)
 			return false;
 		if (
-			cp >= 0x901 &&
+			cp >= 0x900 &&
 			cp <= 0x903 &&
-			previous >= 0x901 &&
+			previous >= 0x900 &&
 			previous <= 0x903 &&
 			i >= syllableStart + 2 &&
 			getIndicCategory(codepoints[i - 2]!) === IndicCategory.SM
@@ -405,10 +402,22 @@ export function startsBrokenIndicSyllable(
 		if (
 			previous === 0x964 ||
 			previous === 0x965 ||
+			previous === 0x950 ||
+			previous === 0x970 ||
+			previous === 0x971 ||
+			((previous === 0x951 || previous === 0x952) &&
+				getIndicCategory(cp) === IndicCategory.SM) ||
 			(previous > 0x20 &&
 				previous <= 0x7e &&
 				!(previous >= 0x30 && previous <= 0x39) &&
 				previous !== 0x2d)
+		)
+			return true;
+		// Avagraha can take a nukta but cannot serve as a vowel base.
+		if (
+			previous === 0x93c &&
+			codepoints[i - 2] === 0x93d &&
+			getIndicCategory(cp) === IndicCategory.M
 		)
 			return true;
 		if (cp === 0x93c) {
@@ -467,7 +476,13 @@ export function startsBrokenIndicSyllable(
 			return false;
 	}
 	const prev = getIndicCategory(previous);
-	if (prev !== IndicCategory.H && prev !== IndicCategory.SM) return false;
+	if (
+		prev !== IndicCategory.H &&
+		prev !== IndicCategory.SM &&
+		prev !== IndicCategory.A &&
+		previous !== 0x93d
+	)
+		return false;
 	const next = getIndicCategory(cp);
 	return next === IndicCategory.M || next === IndicCategory.H;
 }
@@ -787,12 +802,13 @@ export enum MatraPosition {
 export function getMatraPosition(cp: number): MatraPosition {
 	// Devanagari
 	if (cp >= 0x0900 && cp <= 0x097f) {
-		// Pre-base: ि (093F)
-		if (cp === 0x093f) return MatraPosition.PreBase;
+		// Short I and prishthamatra E precede the base.
+		if (cp === 0x093f || cp === 0x094e) return MatraPosition.PreBase;
 		// Above-base: ॅ ॆ े ै (0945-0948)
 		if (cp >= 0x0945 && cp <= 0x0948) return MatraPosition.AboveBase;
 		// Below-base: ु ू ृ ॄ (0941-0944)
-		if (cp >= 0x0941 && cp <= 0x0944) return MatraPosition.BelowBase;
+		if ((cp >= 0x0941 && cp <= 0x0944) || cp === 0x0962 || cp === 0x0963)
+			return MatraPosition.BelowBase;
 		// Post-base: everything else
 		return MatraPosition.PostBase;
 	}
@@ -1089,12 +1105,11 @@ function reorderSyllable(
 		}
 	}
 
-	// Collect each pre-base vowel together with its following signs in
-	// reverse order. Reversing the complete list below preserves each group.
+	// Pre-base groups move in reverse order. Collect each group backwards
+	// so the final reversal preserves the order of its attached signs.
 	let write = baseConsonant + 1;
 	let crossed = start;
 	let tailCluster: number | undefined;
-	let grouped = false;
 	let joinedHalant = false;
 	let nonJoiner = false;
 
@@ -1120,7 +1135,7 @@ function reorderSyllable(
 			while (i + 1 < end && isJoiner(infos[i + 1]!.codepoint)) {
 				if (infos[++i]!.codepoint === 0x200c) nonJoiner = infos[i] !== last;
 			}
-			if (i > first) grouped = true;
+
 			for (let j = i; j > first; j--)
 				if (infos[j]!.codepoint !== 0x94d) preBase.push(infos[j]!);
 			preBase.push(info);
@@ -1182,7 +1197,7 @@ function reorderSyllable(
 		}
 		infos.copyWithin(at + preBase.length, at, write);
 		for (let k = 0; k < preBase.length; k++)
-			infos[at + k] = preBase[grouped ? preBase.length - 1 - k : k]!;
+			infos[at + k] = preBase[preBase.length - 1 - k]!;
 		preBase.length = 0;
 	}
 

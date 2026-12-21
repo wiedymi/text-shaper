@@ -464,3 +464,101 @@ for (const [script, name, text, ids, offsets] of [
 		},
 	);
 }
+
+test.skipIf(!(await Bun.file(devaPath).exists()))(
+	"Devanagari vocalic L signs stay with the base through contextual substitutions",
+	async () => {
+		const f = await Font.fromFile(devaPath);
+		for (const [base, sign, glyphs] of [
+			[0x915, 0x962, [25, 668]],
+			[0x934, 0x963, [55, 671]],
+			[0x958, 0x962, [25, 670]],
+			[0x958, 0x963, [25, 673]],
+		] as const) {
+			const input = new UnicodeBuffer().addCodepoints([base, sign]);
+			const out = shape(f, input, { script: "deva" });
+			expect(out.infos.map((g) => g.glyphId)).toEqual([...glyphs]);
+			expect(out.infos.map((g) => g.cluster)).toEqual([0, 0]);
+		}
+	},
+);
+
+test.skipIf(!(await Bun.file(devaPath).exists()))(
+	"Devanagari pre-base vowels, symbols and accents respect syllable boundaries",
+	async () => {
+		const f = await Font.fromFile(devaPath);
+		for (const [text, glyphs] of [
+			[
+				[0x915, 0x94e],
+				[82, 25],
+			],
+			[
+				[0x900, 0x962],
+				[134, 4, 134, 102],
+			],
+			[
+				[0x93d, 0x962],
+				[65, 134, 102],
+			],
+			[
+				[0x950, 0x962],
+				[84, 134, 102],
+			],
+			[
+				[0x951, 0x952],
+				[134, 86, 85],
+			],
+			[
+				[0x952, 0x93c],
+				[134, 64, 86],
+			],
+			[
+				[0x903, 0x951],
+				[134, 85, 7],
+			],
+			[
+				[0x915, 0x94d, 0x97d, 0x962],
+				[183, 129, 102],
+			],
+		] as const) {
+			const input = new UnicodeBuffer().addCodepoints([...text]);
+			const out = shape(f, input, { script: "deva" });
+			expect(out.infos.map((g) => g.glyphId)).toEqual([...glyphs]);
+		}
+	},
+);
+
+test.skipIf(!(await Bun.file(devaPath).exists()))(
+	"character clusters retain the first ligature component after mark reordering",
+	async () => {
+		const f = await Font.fromFile(devaPath);
+		const input = new UnicodeBuffer()
+			.addCodepoints([0x94d, 0x93c])
+			.setClusterLevel(ClusterLevel.Characters);
+		const out = shape(f, input, { script: "deva" });
+		expect(out.infos.map((g) => g.cluster)).toEqual([1, 1]);
+	},
+);
+
+test.skipIf(!(await Bun.file(devaPath).exists()))(
+	"repeated pre-base signs keep their own source indices in character mode",
+	async () => {
+		const f = await Font.fromFile(devaPath);
+		for (const [codes, indices] of [
+			[
+				[0x915, 0x93f, 0x93f],
+				[2, 1, 0],
+			],
+			[
+				[0x93f, 0x93f],
+				[1, 0, 0],
+			],
+		] as const) {
+			const input = new UnicodeBuffer()
+				.addCodepoints([...codes])
+				.setClusterLevel(ClusterLevel.Characters);
+			const out = shape(f, input, { script: "deva" });
+			expect(out.infos.map((g) => g.cluster)).toEqual([...indices]);
+		}
+	},
+);
