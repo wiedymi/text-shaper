@@ -67,7 +67,8 @@ import {
 	LookupFlag,
 	layoutLookups,
 } from "../layout/structures/layout-common.ts";
-import { SetDigest } from "../layout/structures/set-digest.ts";
+import { lastInput } from "../layout/structures/lookup.ts";
+import { mayHaveGlyph, SetDigest } from "../layout/structures/set-digest.ts";
 import type { GlyphId, GlyphInfo, GlyphPosition } from "../types.ts";
 import {
 	BufferFlags,
@@ -949,6 +950,10 @@ function applyGsub(
 		const entry = lookups[i]!;
 		// Skip entire lookup if no glyph in buffer could match
 		if (!bufferDigest.mayIntersect(entry.lookup.digest)) continue;
+		if (entry.lookup.type === GsubLookupType.Context) {
+			const required = entry.lookup[lastInput];
+			if (required && !bufferDigest.mayIntersect(required)) continue;
+		}
 
 		applyGsubLookup(
 			font,
@@ -1139,7 +1144,21 @@ function applyMultipleSubstLookup(
 			if (coverageIndex === null) continue;
 
 			const sequence = subtable.sequences[coverageIndex];
-			if (!sequence || sequence.length === 0) continue;
+			if (!sequence) continue;
+			// An explicitly empty sequence deletes the input. Leave its slot
+			// in place until this lookup finishes, just as for ligatures.
+			if (!sequence.length) {
+				if (
+					buffer.clusterLevel !== ClusterLevel.Characters &&
+					i + 1 < buffer.length &&
+					(i === 0 || buffer.isDeleted(i - 1))
+				)
+					buffer.mergeClusters(i, i + 1);
+				buffer.markDeleted(i);
+				i++;
+				applied = true;
+				break;
+			}
 
 			const firstGlyph = sequence[0];
 			if (firstGlyph === undefined) continue;
@@ -1246,6 +1265,8 @@ function applyLigatureSubstLookup(
 ): void {
 	const infos = buffer.infos;
 	const len = infos.length;
+	const { subtables, digest } = lookup;
+	const slots = digest.glyphSlots;
 	const props = lookupProps(lookup);
 	// Match only components required by a covered ligature. Keep indices as
 	// numbers so that a long paragraph cannot wrap a 16-bit scratch index.
@@ -1257,11 +1278,15 @@ function applyLigatureSubstLookup(
 		const info = infos[i];
 		if (
 			!info ||
-			!maySubstitute(info, lookup.digest, featureMask) ||
+			(featureMask && !(info.mask & featureMask)) ||
+			!(slots
+				? mayHaveGlyph(slots, info.glyphId)
+				: digest.mayHave(info.glyphId)) ||
 			(props && shouldSkipGlyph(font, info.glyphId, props))
 		)
 			continue;
-		for (const subtable of lookup.subtables) {
+		for (let si = 0; si < subtables.length; si++) {
+			const subtable = subtables[si]!;
 			const index = subtable.coverage.get(info.glyphId);
 			if (index === null) continue;
 			const set = subtable.ligatureSets[index];
@@ -1279,7 +1304,9 @@ function applyLigatureSubstLookup(
 			const next = infos[first];
 			const implicit =
 				autoJoiner && next?.codepoint === 0x200d && isHiddenControl(font, next);
-			nextLigature: for (const ligature of set.ligatures) {
+			const ligatures = set.ligatures;
+			nextLigature: for (let l = 0; l < ligatures.length; l++) {
+				const ligature = ligatures[l]!;
 				const ids = ligature.componentGlyphIds;
 				if (ids.length && !implicit && next?.glyphId !== ids[0]) continue;
 				let end = ids.length ? first : i + 1;
@@ -1371,16 +1398,27 @@ function applyContextSubstLookup(
 	const infos = buffer.infos;
 
 	const digest = lookup.digest;
+	const slots = digest.glyphSlots;
 
 	// Context substitution - matches input sequence and applies nested lookups
-	const subtables = lookup.subtables;
+	const all = lookup.subtables;
+	const indexMap = candidates(lookup);
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
-		if (!info || buffer.isDeleted(i)) continue;
-		// Fast digest check before expensive Coverage lookup
-		if (!maySubstitute(info, digest, featureMask)) continue;
+		if (
+			!info ||
+			(featureMask && !(info.mask & featureMask)) ||
+			!(slots
+				? mayHaveGlyph(slots, info.glyphId)
+				: digest.mayHave(info.glyphId)) ||
+			buffer.isDeleted(i)
+		)
+			continue;
 		if (props && shouldSkipGlyph(font, info.glyphId, props)) continue;
 
+		const subtables = indexMap
+			? applicable(indexMap, lookup, info.glyphId)
+			: all;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			let lookupRecords: SequenceLookupRecord[] | null = null;
@@ -1418,35 +1456,42 @@ function applyContextSubstLookup(
 
 // Cache only first-glyph eligibility. Full matching still runs in original
 // lookup order, including the backtrack, lookahead and skipped marks.
-type ChainingLookup = ChainingContextSubstLookup | ChainingContextPosLookup;
-type CandidateList = ChainingLookup["subtables"][number][];
+type ContextualLookup =
+	| ChainingContextSubstLookup
+	| ChainingContextPosLookup
+	| ContextSubstLookup;
+type CandidateList = ContextualLookup["subtables"][number][];
 type CandidateCache = Map<GlyphId, CandidateList>;
-const lookupIndexes = new WeakMap<ChainingLookup, CandidateCache>();
+const lookupIndexes = new WeakMap<CandidateList, CandidateCache>();
 
-function candidates(lookup: ChainingLookup): CandidateCache | null {
-	if (lookup.subtables.length < 3) return null;
-	let map = lookupIndexes.get(lookup);
+function candidates(lookup: ContextualLookup): CandidateCache | null {
+	const tables = lookup.subtables;
+	if (tables.length < 3) return null;
+	let map = lookupIndexes.get(tables);
 	if (!map) {
 		map = new Map();
-		lookupIndexes.set(lookup, map);
+		lookupIndexes.set(tables, map);
 	}
 	return map;
 }
 
-function applicable(
+function applicable<T extends ContextualLookup>(
 	map: CandidateCache,
-	lookup: ChainingLookup,
+	lookup: T,
 	glyphId: GlyphId,
-): CandidateList {
+): T["subtables"] {
 	const cached = map.get(glyphId);
-	if (cached) return cached;
+	if (cached) return cached as T["subtables"];
 	if (map.size >= 64) return lookup.subtables;
 	const list = lookup.subtables.filter(
 		(table) =>
-			table.format !== 3 || table.inputCoverages[0]?.get(glyphId) !== null,
+			table.format !== 3 ||
+			("coverages" in table ? table.coverages : table.inputCoverages)[0]?.get(
+				glyphId,
+			) !== null,
 	);
 	map.set(glyphId, list);
-	return list;
+	return list as T["subtables"];
 }
 
 function applyChainingContextSubstLookup(
@@ -1460,14 +1505,18 @@ function applyChainingContextSubstLookup(
 	const props = lookupProps(lookup);
 	const infos = buffer.infos;
 
-	const digest = lookup.digest;
+	const { digest, subtables: all } = lookup;
+	const slots = digest.glyphSlots;
 
 	const indexMap = candidates(lookup);
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
 		if (
 			!info ||
-			!maySubstitute(info, digest, featureMask) ||
+			(featureMask && !(info.mask & featureMask)) ||
+			!(slots
+				? mayHaveGlyph(slots, info.glyphId)
+				: digest.mayHave(info.glyphId)) ||
 			(props && shouldSkipGlyph(font, info.glyphId, props)) ||
 			buffer.isDeleted(i)
 		)
@@ -1475,7 +1524,7 @@ function applyChainingContextSubstLookup(
 
 		const subtables = indexMap
 			? applicable(indexMap, lookup, info.glyphId)
-			: lookup.subtables;
+			: all;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			let lookupRecords: SequenceLookupRecord[] | null = null;
@@ -1665,15 +1714,23 @@ function matchContextFormat3(
 	font: Font,
 	buffer: GlyphBuffer,
 	startIndex: number,
-	subtable: ContextSubstFormat3,
+	subtable: ContextSubstFormat3 | ContextPosFormat3,
 	lookupFlag: number,
 ): boolean {
 	const infos = buffer.infos;
 	const coverages = subtable.coverages;
+	if (!lookupFlag && !buffer.ligatureComponents) {
+		if (startIndex + coverages.length > infos.length) return false;
+		for (let c = 0; c < coverages.length; c++)
+			if (coverages[c]!.get(infos[startIndex + c]!.glyphId) === null)
+				return false;
+		return true;
+	}
 	let pos = startIndex;
 	for (let c = 0; c < coverages.length; c++) {
 		const coverage = coverages[c]!;
 		while (
+			lookupFlag &&
 			pos < infos.length &&
 			shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag)
 		) {
@@ -2151,6 +2208,10 @@ function applyGpos(
 			continue;
 		// Skip entire lookup if no glyph in buffer could match
 		if (!bufferDigest.mayIntersect(entry.lookup.digest)) continue;
+		if (entry.lookup.type === GposLookupType.Context) {
+			const required = entry.lookup[lastInput];
+			if (required && !bufferDigest.mayIntersect(required)) continue;
+		}
 
 		applyGposLookup(
 			font,
@@ -3017,7 +3078,7 @@ function applyContextPosLookup(
 					props,
 				);
 			} else if (subtable.format === 3) {
-				if (matchContextPosFormat3(font, buffer, i, subtable, props)) {
+				if (matchContextFormat3(font, buffer, i, subtable, props)) {
 					lookupRecords = subtable.lookupRecords;
 				}
 			}
@@ -3057,7 +3118,7 @@ function applyChainingContextPosLookup(
 	const props = lookupProps(lookup);
 	const infos = buffer.infos;
 
-	const digest = lookup.digest;
+	const { digest, subtables: all } = lookup;
 	const indexMap = target < 0 ? candidates(lookup) : null;
 
 	const end = target < 0 ? infos.length : target + 1;
@@ -3070,7 +3131,7 @@ function applyChainingContextPosLookup(
 
 		const subtables = indexMap
 			? applicable(indexMap, lookup, info.glyphId)
-			: lookup.subtables;
+			: all;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			let lookupRecords: PosLookupRecord[] | null = null;
@@ -3175,36 +3236,6 @@ function matchContextPosFormat2(
 		}
 	}
 	return null;
-}
-
-/** Match Context Pos Format 3 - coverage-based */
-function matchContextPosFormat3(
-	font: Font,
-	buffer: GlyphBuffer,
-	startIndex: number,
-	subtable: ContextPosFormat3,
-	lookupFlag: number,
-): boolean {
-	const infos = buffer.infos;
-	const coverages = subtable.coverages;
-	let pos = startIndex;
-	for (let c = 0; c < coverages.length; c++) {
-		const coverage = coverages[c]!;
-		while (
-			pos < infos.length &&
-			shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag)
-		) {
-			pos++;
-		}
-		if (pos >= infos.length) return false;
-		if (
-			coverage.get(infos[pos]?.glyphId) === null ||
-			!sameInputComponent(buffer, startIndex, pos)
-		)
-			return false;
-		pos++;
-	}
-	return true;
 }
 
 /** Match Chaining Context Pos Format 1 - glyph-based rules */
@@ -3631,7 +3662,7 @@ export const __testing = {
 	matchChainingFormat3,
 	matchContextPosFormat1,
 	matchContextPosFormat2,
-	matchContextPosFormat3,
+	matchContextPosFormat3: matchContextFormat3,
 	matchChainingContextPosFormat1,
 	matchChainingContextPosFormat2: matchChainingFormat2,
 	matchChainingContextPosFormat3: matchChainingFormat3,

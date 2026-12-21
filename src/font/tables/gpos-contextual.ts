@@ -10,6 +10,8 @@ import {
 	parseChainingFormat3,
 	parseLookupRecords,
 } from "../../layout/structures/layout-common.ts";
+import type { lastInput } from "../../layout/structures/lookup.ts";
+import type { SetDigest } from "../../layout/structures/set-digest.ts";
 import type { GlyphId, uint16 } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
 import type { GposLookup } from "./gpos.ts";
@@ -22,6 +24,7 @@ export interface PosLookupRecord {
 
 /** Context positioning lookup (Type 7) */
 export interface ContextPosLookup extends GposLookup {
+	[lastInput]?: SetDigest;
 	type: 7;
 	subtables: ContextPosSubtable[];
 }

@@ -13,17 +13,19 @@ import {
 import {
 	type FeatureList,
 	parseLayoutTable,
-	parseLookupHeader,
 	type ScriptList,
 } from "../../layout/structures/layout-common.ts";
-import { SetDigest } from "../../layout/structures/set-digest.ts";
+import {
+	createLookup,
+	readLookup,
+	SubtableFormats,
+} from "../../layout/structures/lookup.ts";
+import type { SetDigest } from "../../layout/structures/set-digest.ts";
 import type { GlyphId, GlyphPosition, int16, uint16 } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
 import {
 	type ChainingContextPosLookup,
-	type ChainingContextPosSubtable,
 	type ContextPosLookup,
-	type ContextPosSubtable,
 	parseChainingContextPos,
 	parseContextPos,
 } from "./gpos-contextual.ts";
@@ -196,138 +198,50 @@ export function parseGpos(reader: Reader): GposTable {
 }
 
 function parseGposLookup(reader: Reader): AnyGposLookup | null {
-	const { lookupType, lookupFlag, subtableOffsets, markFilteringSet } =
-		parseLookupHeader(reader);
-	const baseProps = { flag: lookupFlag, markFilteringSet };
-
-	// Helper to build digest from subtables with coverage
-	const buildDigest = (subtables: { coverage: Coverage }[]): SetDigest => {
-		const digest = new SetDigest();
-		for (let i = 0; i < subtables.length; i++) {
-			const st = subtables[i]!;
-			digest.addCoverage(st.coverage);
-		}
-		return digest;
-	};
-
-	// Helper for mark lookups (need markCoverage)
-	const buildMarkDigest = (
-		subtables: { markCoverage: Coverage }[],
-	): SetDigest => {
-		const digest = new SetDigest();
-		for (let i = 0; i < subtables.length; i++) {
-			const st = subtables[i]!;
-			digest.addCoverage(st.markCoverage);
-		}
-		return digest;
-	};
-
-	switch (lookupType) {
-		case GposLookupType.Single: {
-			const subtables = parseSinglePos(reader, subtableOffsets);
-			return {
-				type: GposLookupType.Single,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.Pair: {
-			const subtables = parsePairPos(reader, subtableOffsets);
-			return {
-				type: GposLookupType.Pair,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.Cursive: {
-			const subtables = parseCursivePos(reader, subtableOffsets);
-			return {
-				type: GposLookupType.Cursive,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToBase: {
-			const subtables = parseMarkBasePos(reader, subtableOffsets);
-			return {
-				type: GposLookupType.MarkToBase,
-				...baseProps,
-				subtables,
-				digest: buildMarkDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToLigature: {
-			const subtables = parseMarkLigaturePos(reader, subtableOffsets);
-			return {
-				type: GposLookupType.MarkToLigature,
-				...baseProps,
-				subtables,
-				digest: buildMarkDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToMark: {
-			const subtables = parseMarkMarkPos(reader, subtableOffsets);
-			// MarkMark uses mark1Coverage for the first mark
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				digest.addCoverage(st.mark1Coverage);
-			}
-			return {
-				type: GposLookupType.MarkToMark,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		case GposLookupType.Context: {
-			const subtables = parseContextPos(reader, subtableOffsets);
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				}
-			}
-			return {
-				type: GposLookupType.Context,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		case GposLookupType.ChainingContext: {
-			const subtables = parseChainingContextPos(reader, subtableOffsets);
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				} else if ("inputCoverages" in st && st.inputCoverages?.[0]) {
-					digest.addCoverage(st.inputCoverages[0]);
-				}
-			}
-			return {
-				type: GposLookupType.ChainingContext,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		case GposLookupType.Extension:
-			return parseExtensionLookup(reader, subtableOffsets, baseProps);
-
+	const header = readLookup(reader, GposLookupType.Extension);
+	if (!header) return null;
+	const type = header.lookupType;
+	switch (type) {
+		case GposLookupType.Single:
+			return createLookup(
+				reader,
+				header,
+				type,
+				parseSinglePos,
+				SubtableFormats.OneOrTwo,
+			);
+		case GposLookupType.Pair:
+			return createLookup(
+				reader,
+				header,
+				type,
+				parsePairPos,
+				SubtableFormats.OneOrTwo,
+			);
+		case GposLookupType.Cursive:
+			return createLookup(reader, header, type, parseCursivePos);
+		case GposLookupType.MarkToBase:
+			return createLookup(reader, header, type, parseMarkBasePos);
+		case GposLookupType.MarkToLigature:
+			return createLookup(reader, header, type, parseMarkLigaturePos);
+		case GposLookupType.MarkToMark:
+			return createLookup(reader, header, type, parseMarkMarkPos);
+		case GposLookupType.Context:
+			return createLookup(
+				reader,
+				header,
+				type,
+				parseContextPos,
+				SubtableFormats.Context,
+			);
+		case GposLookupType.ChainingContext:
+			return createLookup(
+				reader,
+				header,
+				type,
+				parseChainingContextPos,
+				SubtableFormats.Chaining,
+			);
 		default:
 			return null;
 	}
@@ -486,13 +400,17 @@ function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 	const classDef1 = parseClassDefAt(reader, classDef1Offset);
 	const classDef2 = parseClassDefAt(reader, classDef2Offset);
 
+	const advancesOnly = valueFormat1 === ValueFormat.XAdvance && !valueFormat2;
 	const class1Records: Class1Record[] = new Array(class1Count);
 	for (let i = 0; i < class1Count; i++) {
 		const class2Records: Class2Record[] = new Array(class2Count);
 		for (let j = 0; j < class2Count; j++) {
-			const value1 = parseValueRecord(reader, valueFormat1);
-			const value2 = parseValueRecord(reader, valueFormat2);
-			class2Records[j] = { value1, value2 };
+			class2Records[j] = advancesOnly
+				? { value1: { xAdvance: reader.int16() }, value2: {} }
+				: {
+						value1: parseValueRecord(reader, valueFormat1),
+						value2: parseValueRecord(reader, valueFormat2),
+					};
 		}
 		class1Records[i] = { class2Records };
 	}
@@ -508,192 +426,6 @@ function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 		class2Count,
 		class1Records,
 	};
-}
-
-function parseExtensionLookup(
-	reader: Reader,
-	subtableOffsets: number[],
-	baseProps: { flag: uint16; markFilteringSet?: uint16 },
-): AnyGposLookup | null {
-	if (subtableOffsets.length === 0) return null;
-
-	const extSubtables: Array<{ type: number; reader: Reader }> = [];
-
-	for (let i = 0; i < subtableOffsets.length; i++) {
-		const offset = subtableOffsets[i]!;
-		const extReader = reader.sliceFrom(offset);
-		const format = extReader.uint16();
-		if (format !== 1) continue;
-
-		const extensionLookupType = extReader.uint16();
-		const extensionOffset = extReader.uint32();
-
-		// extensionOffset is relative to start of extension subtable
-		extSubtables.push({
-			type: extensionLookupType,
-			reader: extReader.sliceFrom(extensionOffset),
-		});
-	}
-
-	if (extSubtables.length === 0) return null;
-
-	const actualType = extSubtables[0]?.type;
-
-	// Helper to build digest from subtables with coverage
-	const buildDigest = (subtables: { coverage: Coverage }[]): SetDigest => {
-		const digest = new SetDigest();
-		for (let i = 0; i < subtables.length; i++) {
-			const st = subtables[i]!;
-			digest.addCoverage(st.coverage);
-		}
-		return digest;
-	};
-
-	// Helper for mark lookups (need markCoverage)
-	const buildMarkDigest = (
-		subtables: { markCoverage: Coverage }[],
-	): SetDigest => {
-		const digest = new SetDigest();
-		for (let i = 0; i < subtables.length; i++) {
-			const st = subtables[i]!;
-			digest.addCoverage(st.markCoverage);
-		}
-		return digest;
-	};
-
-	switch (actualType) {
-		case GposLookupType.Single: {
-			const subtables: SinglePosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseSinglePos(ext.reader, [0]));
-			}
-			return {
-				type: GposLookupType.Single,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.Pair: {
-			const subtables: PairPosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parsePairPos(ext.reader, [0]));
-			}
-			return {
-				type: GposLookupType.Pair,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.Cursive: {
-			const subtables: CursivePosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseCursivePos(ext.reader, [0]));
-			}
-			return {
-				type: GposLookupType.Cursive,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToBase: {
-			const subtables: MarkBasePosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseMarkBasePos(ext.reader, [0]));
-			}
-			return {
-				type: GposLookupType.MarkToBase,
-				...baseProps,
-				subtables,
-				digest: buildMarkDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToLigature: {
-			const subtables: MarkLigaturePosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseMarkLigaturePos(ext.reader, [0]));
-			}
-			return {
-				type: GposLookupType.MarkToLigature,
-				...baseProps,
-				subtables,
-				digest: buildMarkDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToMark: {
-			const subtables: MarkMarkPosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseMarkMarkPos(ext.reader, [0]));
-			}
-			// MarkMark uses mark1Coverage for the first mark
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				digest.addCoverage(st.mark1Coverage);
-			}
-			return {
-				type: GposLookupType.MarkToMark,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		case GposLookupType.Context: {
-			const subtables: ContextPosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseContextPos(ext.reader, [0]));
-			}
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				}
-			}
-			return { type: GposLookupType.Context, ...baseProps, subtables, digest };
-		}
-
-		case GposLookupType.ChainingContext: {
-			const subtables: ChainingContextPosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseChainingContextPos(ext.reader, [0]));
-			}
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				} else if ("inputCoverages" in st && st.inputCoverages?.[0]) {
-					digest.addCoverage(st.inputCoverages[0]);
-				}
-			}
-			return {
-				type: GposLookupType.ChainingContext,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		default:
-			return null;
-	}
 }
 
 // Utility functions
@@ -732,8 +464,9 @@ export function getKerning(
 	firstGlyph: GlyphId,
 	secondGlyph: GlyphId,
 ): { xAdvance1: number; xAdvance2: number } | null {
-	for (let i = 0; i < lookup.subtables.length; i++) {
-		const subtable = lookup.subtables[i]!;
+	const subtables = lookup.subtables;
+	for (let i = 0; i < subtables.length; i++) {
+		const subtable = subtables[i]!;
 		const coverageIndex = subtable.coverage.get(firstGlyph);
 		if (coverageIndex === null) continue;
 
@@ -790,8 +523,9 @@ export function applyKerningDirect(
 	pos1: GlyphPosition,
 	pos2: GlyphPosition,
 ): boolean {
-	for (let i = 0; i < lookup.subtables.length; i++) {
-		const subtable = lookup.subtables[i]!;
+	const subtables = lookup.subtables;
+	for (let i = 0; i < subtables.length; i++) {
+		const subtable = subtables[i]!;
 		const coverageIndex = subtable.coverage.get(firstGlyph);
 		if (coverageIndex === null) continue;
 
@@ -829,7 +563,6 @@ export function applyKerningDirect(
 // Export internal functions for testing
 export const __testing = {
 	parseGposLookup,
-	parseExtensionLookup,
 	parseSinglePos,
 	parsePairPos,
 	parseValueRecord,

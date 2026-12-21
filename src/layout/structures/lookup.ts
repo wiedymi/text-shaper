@@ -1,0 +1,167 @@
+import type { Reader } from "../../font/binary/reader.ts";
+import { type LookupHeader, parseLookupHeader } from "./layout-common.ts";
+import { SetDigest } from "./set-digest.ts";
+
+// Extension offsets are relative to each wrapper. Convert them once so
+// direct and extended lookups can use the same subtable parsers.
+export function readLookup(
+	reader: Reader,
+	extension: number,
+): LookupHeader | null {
+	const header = parseLookupHeader(reader);
+	if (header.lookupType !== extension) return header;
+	const offsets = header.subtableOffsets;
+	let size = 0;
+	for (const offset of offsets) {
+		const wrapper = reader.sliceFrom(offset);
+		wrapper.ensureRemaining(2);
+		if (wrapper.uint16() !== 1) continue;
+		wrapper.ensureRemaining(6);
+		const type = wrapper.uint16();
+		if (type === extension || (size && type !== header.lookupType)) return null;
+		header.lookupType = type;
+		offsets[size++] = offset + wrapper.uint32();
+	}
+	offsets.length = size;
+	return size ? header : null;
+}
+
+export enum SubtableFormats {
+	One,
+	OneOrTwo,
+	Context,
+	Chaining,
+}
+
+// For contextual format 3 the first input follows a count and either
+// a lookup count or the backtrack coverage offsets. Backtrack and
+// lookahead glyphs must not decide whether this lookup can start here.
+function firstCoverage(
+	reader: Reader,
+	offset: number,
+	kind: SubtableFormats,
+): number | null {
+	reader.seek(offset);
+	reader.ensureRemaining(2);
+	const format = reader.uint16();
+	if (
+		format === 3 &&
+		(kind === SubtableFormats.Context || kind === SubtableFormats.Chaining)
+	) {
+		if (kind === SubtableFormats.Chaining) {
+			reader.ensureRemaining(2);
+			reader.skip(2 * reader.uint16());
+		}
+		reader.ensureRemaining(2);
+		if (!reader.uint16()) return null;
+		if (kind === SubtableFormats.Context) reader.skip(2);
+	} else if (format !== 1 && (format !== 2 || kind === SubtableFormats.One))
+		return null;
+	reader.ensureRemaining(2);
+	return offset + reader.offset16();
+}
+
+function addCoverage(reader: Reader, offset: number, digest: SetDigest): void {
+	reader.seek(offset);
+	reader.ensureRemaining(4);
+	const format = reader.uint16(),
+		count = reader.uint16();
+	if (format === 1) {
+		reader.ensureRemaining(count * 2);
+		for (let i = 0; i < count; i++) digest.add(reader.uint16());
+	} else if (format === 2) {
+		reader.ensureRemaining(count * 6);
+		// Valid ranges are ordered and disjoint. Bound work on overlapping
+		// records to one glyph space and let the full coverage decide.
+		let previous = -1;
+		for (let i = 0; i < count; i++) {
+			const first = reader.uint16(),
+				last = reader.uint16();
+			reader.skip(2);
+			if (first <= previous || last < first) {
+				digest.addRange(0, 0xffff);
+				return;
+			}
+			previous = last;
+			for (let g = first; g <= last; g++) digest.add(g);
+		}
+	} else throw new Error(`Unknown Coverage format: ${format}`);
+}
+
+// Before the first match, the run must contain at least one possible
+// final input. A rule with a single input or a different format makes
+// this test inapplicable to the whole lookup.
+export const lastInput = Symbol("lastInput");
+function finalCoverage(reader: Reader, offsets: number[]) {
+	let digest: SetDigest | undefined;
+	for (const offset of offsets) {
+		reader.seek(offset);
+		reader.ensureRemaining(4);
+		if (reader.uint16() !== 3) return;
+		const count = reader.uint16();
+		if (count < 2) return;
+		// Skip lookupCount and all but the last coverage offset.
+		reader.skip(count * 2);
+		reader.ensureRemaining(2);
+		const coverage = offset + reader.offset16();
+		digest ??= new SetDigest();
+		addCoverage(reader, coverage, digest);
+	}
+	return digest;
+}
+
+// Share the accessor across lookups. Assigning the array discards
+// the parser and its reader, including when callers replace it directly.
+const lazy = Symbol("subtables");
+type Slots<S> = { [lastInput]?: SetDigest; [lazy]: (() => S[]) | S[] };
+const descriptor = {
+	configurable: true,
+	enumerable: true,
+	get<S>(this: Slots<S>) {
+		const current = this[lazy];
+		if (typeof current !== "function") return current;
+		const tables = current();
+		this[lazy] = tables;
+		return tables;
+	},
+	set<S>(this: Slots<S>, value: S[]) {
+		this[lastInput] = undefined;
+		this[lazy] = value;
+	},
+};
+
+// Build the input filters without expanding the rules. Parse remaining
+// records on first use and keep the normal mutable subtable array.
+export function createLookup<T extends number, S>(
+	reader: Reader,
+	header: LookupHeader,
+	type: T,
+	parse: (reader: Reader, offsets: number[]) => S[],
+	kind = SubtableFormats.One,
+) {
+	const offsets = header.subtableOffsets;
+	const digest = new SetDigest();
+	const seen = offsets.length > 1 ? new Set<number>() : undefined;
+	for (const start of offsets) {
+		const offset = firstCoverage(reader, start, kind);
+		if (offset === null || seen?.has(offset)) continue;
+		seen?.add(offset);
+		addCoverage(reader, offset, digest);
+	}
+	const lookup = {
+		[lastInput]:
+			kind === SubtableFormats.Context
+				? finalCoverage(reader, offsets)
+				: undefined,
+		type,
+		flag: header.lookupFlag,
+		markFilteringSet: header.markFilteringSet,
+		digest,
+		[lazy]: () => parse(reader, offsets),
+	};
+	return Object.defineProperty(
+		lookup,
+		"subtables",
+		descriptor,
+	) as typeof lookup & { subtables: S[] };
+}

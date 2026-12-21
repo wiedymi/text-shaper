@@ -1,0 +1,194 @@
+import { expect, test } from "bun:test";
+import { GlyphBuffer, type Font } from "../../../src/index.ts";
+import { Reader } from "../../../src/font/binary/reader.ts";
+import {
+	__testing as sub,
+	GsubLookupType,
+} from "../../../src/font/tables/gsub.ts";
+import {
+	__testing as pos,
+	GposLookupType,
+} from "../../../src/font/tables/gpos.ts";
+import { __testing as shaper } from "../../../src/shaper/shaper.ts";
+import type { ShapePlan } from "../../../src/shaper/shape-plan.ts";
+
+function words(values: number[], length = values.length * 2): Reader {
+	const bytes = new ArrayBuffer(values.length * 2);
+	const view = new DataView(bytes);
+	values.forEach((word, i) => view.setUint16(i * 2, word));
+	return new Reader(bytes, 0, length);
+}
+
+const font = { gdef: null } as Font;
+function glyphs(second: number) {
+	const buffer = new GlyphBuffer();
+	buffer.initFromCodepoints([7, second], [0, 1], (cp) => cp);
+	return buffer;
+}
+
+for (const extension of [false, true]) {
+	const kind = extension ? "extension" : "direct";
+	// Match [7, 8] and apply lookup 1 at the first input glyph.
+	const context = (type: number, wrapper: number) =>
+		words([
+			...(extension ? [wrapper, 0, 1, 8, 1, type, 0, 8] : [type, 0, 1, 8]),
+			3,
+			2,
+			1,
+			14,
+			20,
+			0,
+			1,
+			1,
+			1,
+			7,
+			1,
+			1,
+			8,
+		]);
+	test(kind + " GSUB format 3 uses the first input coverage", () => {
+		const lookup = sub.parseGsubLookup(
+			context(GsubLookupType.Context, GsubLookupType.Extension),
+		)!;
+		const nested = sub.parseGsubLookup(words([1, 0, 1, 8, 1, 6, 5, 1, 1, 7]))!;
+		const plan = {
+			gsubLookups: [{ index: 0, lookup }],
+			gsubLookupMap: new Map([[1, { index: 1, lookup: nested }]]),
+		} as ShapePlan;
+		for (const second of [8, 9]) {
+			const buffer = glyphs(second);
+			shaper.applyGsub(font, buffer, plan);
+			expect(buffer.infos[0]!.glyphId).toBe(second === 8 ? 12 : 7);
+		}
+	});
+	test(kind + " GPOS format 3 uses the first input coverage", () => {
+		const lookup = pos.parseGposLookup(
+			context(GposLookupType.Context, GposLookupType.Extension),
+		)!;
+		const nested = pos.parseGposLookup(
+			words([1, 0, 1, 8, 1, 8, 4, -25, 1, 1, 7]),
+		)!;
+		const plan = {
+			gposLookupMap: new Map([[1, { index: 1, lookup: nested }]]),
+		} as ShapePlan;
+		for (const second of [8, 9]) {
+			const buffer = glyphs(second);
+			shaper.applyGposLookup(
+				font,
+				buffer,
+				lookup,
+				plan,
+				new Map(),
+				new Int32Array(2),
+				false,
+			);
+			expect(buffer.positions[0]!.xAdvance).toBe(second === 8 ? -25 : 0);
+		}
+	});
+}
+
+test("extension offsets are relative to each wrapper", () => {
+	const lookup = sub.parseGsubLookup(
+		words([
+			7, 0, 2, 10, 18, 1, 1, 0, 16, 1, 1, 0, 20, 1, 6, 1, 1, 1, 7, 1, 6, 2, 1,
+			1, 8,
+		]),
+	)!;
+	expect(lookup.type).toBe(GsubLookupType.Single);
+	expect(lookup.digest.mayHave(7)).toBe(true);
+	expect(lookup.digest.mayHave(8)).toBe(true);
+	const records = lookup.subtables;
+	expect(records).toHaveLength(2);
+	expect(records).toBe(lookup.subtables);
+	expect(Object.keys(lookup)).toContain("subtables");
+	lookup.subtables = [];
+	expect(lookup.subtables).toHaveLength(0);
+});
+
+test("invalid and recursive extension types cannot mix with ordinary records", () => {
+	for (const type of [GsubLookupType.Multiple, GsubLookupType.Extension]) {
+		expect(
+			sub.parseGsubLookup(
+				words([7, 0, 2, 10, 18, 1, 1, 0, 16, 1, type, 0, 20]),
+			),
+		).toBeNull();
+	}
+});
+
+test("a truncated first coverage cannot read past its table", () => {
+	expect(() =>
+		sub.parseGsubLookup(words([5, 0, 1, 8, 3, 1, 0, 8, 1, 1, 7], 20)),
+	).toThrow();
+});
+
+test("deferred pair records respect the table boundary and can be replaced", () => {
+	const lookup = pos.parseGposLookup(
+		words([2, 0, 1, 8, 1, 12, 4, 0, 1, 18, 1, 1, 5, 1, 6, -12], 30),
+	)!;
+	expect(lookup.digest.mayHave(5)).toBe(true);
+	expect(() => lookup.subtables).toThrow();
+	expect(() => lookup.subtables).toThrow();
+	lookup.subtables = [];
+	expect(lookup.subtables).toHaveLength(0);
+});
+
+test("chaining format 3 indexes input, not backtrack or lookahead", () => {
+	const lookup = sub.parseGsubLookup(
+		words([6, 0, 1, 8, 3, 1, 16, 1, 22, 1, 28, 0, 1, 1, 6, 1, 1, 7, 1, 1, 8]),
+	)!;
+	expect(lookup.digest.mayHave(6)).toBe(false);
+	expect(lookup.digest.mayHave(7)).toBe(true);
+	expect(lookup.digest.mayHave(8)).toBe(false);
+	expect(lookup.subtables).toHaveLength(1);
+});
+
+test("the final glyph in a range can be 65535", () => {
+	const lookup = sub.parseGsubLookup(
+		words([1, 0, 1, 8, 1, 6, 1, 2, 1, 65534, 65535, 0]),
+	)!;
+	expect(lookup.digest.mayHave(65534)).toBe(true);
+	expect(lookup.digest.mayHave(65535)).toBe(true);
+	expect(lookup.digest.mayHave(0)).toBe(false);
+});
+
+test("an empty multiple substitution deletes each covered glyph once", () => {
+	const lookup = sub.parseGsubLookup(
+		words([2, 0, 1, 8, 1, 8, 1, 14, 1, 1, 7, 0]),
+	)!;
+	const plan = { gsubLookups: [{ index: 0, lookup }] } as ShapePlan;
+	for (const input of [
+		[7, 7, 8],
+		[7, 7],
+		[8, 7, 9],
+	]) {
+		const buffer = new GlyphBuffer();
+		buffer.initFromCodepoints(
+			input,
+			input.map((_, i) => i),
+			(cp) => cp,
+		);
+		shaper.applyGsub(font, buffer, plan);
+		expect(buffer.infos.map((g) => g.glyphId)).toEqual(
+			input.filter((id) => id !== 7),
+		);
+		expect(buffer.positions.length).toBe(buffer.infos.length);
+		if (buffer.infos.length) expect(buffer.infos[0]!.cluster).toBe(0);
+	}
+});
+
+test("a single input rule does not require the last glyph of a longer alternative", () => {
+	const lookup = sub.parseGsubLookup(
+		words([
+			5, 0, 2, 10, 32, 3, 2, 0, 10, 16, 1, 1, 7, 1, 1, 8, 3, 1, 1, 12, 0, 1, 1,
+			1, 7,
+		]),
+	)!;
+	const nested = sub.parseGsubLookup(words([1, 0, 1, 8, 1, 6, 5, 1, 1, 7]))!;
+	const plan = {
+		gsubLookups: [{ index: 0, lookup }],
+		gsubLookupMap: new Map([[1, { index: 1, lookup: nested }]]),
+	} as ShapePlan;
+	const buffer = glyphs(9);
+	shaper.applyGsub(font, buffer, plan);
+	expect(buffer.infos[0]!.glyphId).toBe(12);
+});

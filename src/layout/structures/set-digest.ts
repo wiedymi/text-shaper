@@ -1,6 +1,14 @@
 import type { GlyphId } from "../../types.ts";
 import type { Coverage } from "./coverage.ts";
 
+/** A hit still requires the full coverage check. */
+export function mayHaveGlyph(
+	slots: ArrayLike<number>,
+	glyphId: GlyphId,
+): boolean {
+	return (slots[(glyphId >>> 5) & 31]! & (1 << (glyphId & 31))) !== 0;
+}
+
 /**
  * Reject impossible lookups before matching glyphs. Low ten bits select a bit
  * in the optional 1024-bit filter. Collisions still require a coverage check.
@@ -14,6 +22,11 @@ export class SetDigest {
 
 	constructor(wide = true) {
 		this.slots = wide ? new Uint32Array(32) : null;
+	}
+
+	/** Read the wide filter once before scanning a run of glyphs. */
+	get glyphSlots(): ArrayLike<number> | null {
+		return this.slots;
 	}
 
 	static forBuffer(length: number): SetDigest {
@@ -58,8 +71,11 @@ export class SetDigest {
 	 * @returns False if glyph is definitely NOT in the set, true if glyph MAY be in the set (false positives possible)
 	 */
 	mayHave(glyphId: GlyphId): boolean {
-		if (this.slots)
-			return (this.slots[(glyphId >>> 5) & 31]! & (1 << (glyphId & 31))) !== 0;
+		const slots = this.slots;
+		return slots ? mayHaveGlyph(slots, glyphId) : this.matchesMasks(glyphId);
+	}
+
+	private matchesMasks(glyphId: GlyphId): boolean {
 		return (
 			(this.mask0 & (1 << (glyphId & 0x1f))) !== 0 &&
 			(this.mask1 & (1 << ((glyphId >> 4) & 0x1f))) !== 0 &&
