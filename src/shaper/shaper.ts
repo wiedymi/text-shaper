@@ -965,7 +965,14 @@ function applyGsub(
 		if (infos.length <= 8 && filter.glyphSlots) {
 			const slots = filter.glyphSlots;
 			let n = 0;
-			while (n < infos.length && !mayHaveGlyph(slots, infos[n]!.glyphId)) n++;
+			// A covered glyph still needs the feature enabled at this position.
+			const mask = entry.featureMask;
+			while (
+				n < infos.length &&
+				((mask && !(infos[n]!.mask & mask)) ||
+					!mayHaveGlyph(slots, infos[n]!.glyphId))
+			)
+				n++;
 			if (n === infos.length) continue;
 		}
 		if (entry.lookup.type === GsubLookupType.Context) {
@@ -2838,7 +2845,7 @@ function applyMarkLigaturePosLookup(
 	const digest = lookup.digest;
 	const infos = buffer.infos;
 	const positions = buffer.positions;
-	const subtables = lookup.subtables;
+	let subtables: typeof lookup.subtables | undefined;
 
 	const end = target < 0 ? infos.length : target + 1;
 	for (let i = target < 0 ? 0 : target; i < end; i++) {
@@ -2864,6 +2871,8 @@ function applyMarkLigaturePosLookup(
 		)
 			continue;
 
+		// Decode the anchors only when a covered mark follows a ligature.
+		subtables ??= lookup.subtables;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			const markCoverageIndex = subtable.markCoverage.get(markInfo.glyphId);
@@ -3039,7 +3048,7 @@ function applyContextPosLookup(
 	const infos = buffer.infos;
 
 	const digest = lookup.digest;
-	const subtables = lookup.subtables;
+	let subtables: typeof lookup.subtables | undefined;
 
 	const end = target < 0 ? infos.length : target + 1;
 	for (let i = target < 0 ? 0 : target; i < end; i++) {
@@ -3049,6 +3058,7 @@ function applyContextPosLookup(
 		if (!digest.mayHave(info.glyphId)) continue;
 		if (props && shouldSkipGlyph(font, info.glyphId, props)) continue;
 
+		subtables ??= lookup.subtables;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			let lookupRecords: PosLookupRecord[] | null = null;
