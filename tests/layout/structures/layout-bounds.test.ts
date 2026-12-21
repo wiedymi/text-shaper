@@ -128,3 +128,15 @@ test("dense ranges preserve the final index on both sides of the byte limit", ()
 		expect(table.get(count)).toBeNull();
 	}
 });
+
+test("single glyph coverage owns its ID and returns independent glyph lists", () => {
+	const bytes = new Uint8Array([0, 1, 0, 1, 255, 255]);
+	const table = parseCoverage(new Reader(bytes.buffer));
+	bytes.fill(0);
+	table.glyphs()[0] = 1;
+	expect(table.glyphs()).toEqual([65535]);
+	expect(table.size).toBe(1);
+	expect(table.get(65535)).toBe(0);
+	expect(table.get(65534)).toBeNull();
+	expect(table.get(65536)).toBeNull();
+});

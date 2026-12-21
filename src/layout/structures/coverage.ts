@@ -3,6 +3,10 @@ import type { GlyphId, uint16 } from "../../types.ts";
 
 import { findRange, fromRanges } from "./glyph-ranges.ts";
 
+// A one-glyph list needs only its first ID. Share its immutable index.
+const singleGlyph = Symbol("singleGlyph");
+const singleIndex = new Uint8Array([1]);
+
 function blockIndex(blocks: Uint32Array, offset: number): number | null {
 	if (offset !== offset >>> 0) return null;
 	const word = blocks[offset >>> 4]!;
@@ -55,6 +59,10 @@ export class Coverage {
 		this.size = size;
 	}
 
+	static [singleGlyph](id: number, glyphs: Uint16Array | null = null) {
+		return new Coverage(null, null, glyphs, 1, id, singleIndex);
+	}
+
 	/**
 	 * Create Format 1 coverage (individual glyphs)
 	 * @param glyphArray - Array of glyph IDs to cover
@@ -65,6 +73,7 @@ export class Coverage {
 		// entries with this encoding. Bound each index to 8 KiB and at
 		// most 16 bytes per glyph for byte indices or 32 for word indices.
 		const size = glyphArray.length;
+		if (size === 1) return Coverage[singleGlyph](glyphArray[0]!, glyphArray);
 		if (size && size <= 0xffff) {
 			const first = glyphArray[0]!;
 			const span = glyphArray[size - 1]! - first + 1;
@@ -214,9 +223,11 @@ export class Coverage {
 			return result;
 		}
 
+		if (!this.ranges) return [this.first];
+
 		// Format 2
 		const result: GlyphId[] = [];
-		const ranges = this.ranges!;
+		const ranges = this.ranges;
 		for (let i = 0; i < ranges.length; i += 3) {
 			for (let g = ranges[i]!; g <= ranges[i + 1]!; g++) result.push(g);
 		}
@@ -236,6 +247,7 @@ export function parseCoverage(reader: Reader): Coverage {
 	if (format === 1) {
 		const glyphCount = reader.uint16();
 		reader.ensureRemaining(glyphCount * 2);
+		if (glyphCount === 1) return Coverage[singleGlyph](reader.uint16());
 		const glyphArray = reader.uint16Array(glyphCount);
 		return Coverage.format1(glyphArray);
 	}

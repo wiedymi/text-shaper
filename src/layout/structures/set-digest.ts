@@ -1,6 +1,17 @@
 import type { GlyphId } from "../../types.ts";
 import type { Coverage } from "./coverage.ts";
 
+export const addCoverageRange = Symbol("addCoverageRange");
+
+// The inclusive interval projects onto a circular 32-bit mask. A run
+// spanning 32 or more consecutive positions sets every bit.
+function rangeBits(first: number, last: number): number {
+	if (last - first >= 31) return -1;
+	const start = -1 << (first & 31),
+		end = 0xffffffff >>> (31 - (last & 31));
+	return (first & 31) <= (last & 31) ? start & end : start | end;
+}
+
 /** A hit still requires the full coverage check. */
 export function mayHaveGlyph(
 	slots: ArrayLike<number>,
@@ -43,6 +54,33 @@ export class SetDigest {
 		this.mask0 |= 1 << (glyphId & 0x1f);
 		this.mask1 |= 1 << ((glyphId >> 4) & 0x1f);
 		this.mask2 |= 1 << ((glyphId >> 9) & 0x1f);
+	}
+
+	// Validated format 2 records need the same filter as individual glyphs.
+	// The public addRange deliberately overestimates long intervals.
+	[addCoverageRange](first: GlyphId, last: GlyphId): void {
+		if (last - first < 4) {
+			for (let i = first; i <= last; i++) this.add(i);
+			return;
+		}
+		this.mask0 |= rangeBits(first, last);
+		this.mask1 |= rangeBits(first >>> 4, last >>> 4);
+		this.mask2 |= rangeBits(first >>> 9, last >>> 9);
+		const slots = this.slots;
+		if (!slots) return;
+		if (last - first >= 1023) {
+			slots.fill(0xffffffff);
+			return;
+		}
+		// Endpoints can wrap onto the same slot after 1024 glyph IDs.
+		const a = first >>> 5,
+			b = last >>> 5;
+		if (a === b) slots[a & 31]! |= rangeBits(first, last);
+		else {
+			slots[a & 31]! |= -1 << (first & 31);
+			for (let i = a + 1; i < b; i++) slots[i & 31] = 0xffffffff;
+			slots[b & 31]! |= 0xffffffff >>> (31 - (last & 31));
+		}
 	}
 
 	/**

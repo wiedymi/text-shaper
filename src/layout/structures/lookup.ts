@@ -1,6 +1,6 @@
 import type { Reader } from "../../font/binary/reader.ts";
 import { type LookupHeader, parseLookupHeader } from "./layout-common.ts";
-import { SetDigest } from "./set-digest.ts";
+import { addCoverageRange, SetDigest } from "./set-digest.ts";
 
 // Extension offsets are relative to each wrapper. Convert them once so
 // direct and extended lookups can use the same subtable parsers.
@@ -83,7 +83,7 @@ function addCoverage(reader: Reader, offset: number, digest: SetDigest): void {
 				return;
 			}
 			previous = last;
-			for (let g = first; g <= last; g++) digest.add(g);
+			digest[addCoverageRange](first, last);
 		}
 	} else throw new Error(`Unknown Coverage format: ${format}`);
 }
