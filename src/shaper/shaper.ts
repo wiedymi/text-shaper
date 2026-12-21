@@ -43,6 +43,7 @@ import {
 	type ChainingContextSubstLookup,
 	type ContextSubstLookup,
 	GsubLookupType,
+	type Ligature,
 	type LigatureSubstLookup,
 	ligatureSetAt,
 	type MultipleSubstLookup,
@@ -1313,11 +1314,8 @@ function applyLigatureSubstLookup(
 	const gdef = filteringGdef(font, props);
 	// Match only components required by a covered ligature. Keep indices as
 	// numbers so that a long paragraph cannot wrap a 16-bit scratch index.
-	nextGlyph: for (
-		let i = target < 0 ? 0 : target;
-		i < (target < 0 ? len : target + 1);
-		i++
-	) {
+	const limit = target < 0 ? len : target + 1;
+	nextGlyph: for (let i = target < 0 ? 0 : target; i < limit; i++) {
 		const info = infos[i];
 		if (
 			!info ||
@@ -1348,85 +1346,147 @@ function applyLigatureSubstLookup(
 			const implicit =
 				autoJoiner && next?.codepoint === 0x200d && isHiddenControl(font, next);
 			const ligatures = set.ligatures;
-			nextLigature: for (let l = 0; l < ligatures.length; l++) {
+			for (let l = 0; l < ligatures.length; l++) {
 				const ligature = ligatures[l]!;
 				const ids = ligature.componentGlyphIds;
 				if (ids.length && !implicit && next?.glyphId !== ids[0]) continue;
-				let end = ids.length ? first : i + 1;
-				for (let k = 0; k < ids.length; k++) {
-					const id = ids[k]!;
-					if (k || implicit) {
-						while (
-							end < len &&
-							(buffer.isDeleted(end) ||
-								(autoJoiner &&
-									infos[end]!.codepoint === 0x200d &&
-									infos[end]!.glyphId !== id &&
-									isHiddenControl(font, infos[end]!)) ||
-								(gdef && skipClass(gdef, infos[end]!.glyphId, props)))
-						)
-							end++;
-						if (end >= len || infos[end]?.glyphId !== id) continue nextLigature;
-					}
-					if (featureMask && !(infos[end]!.mask & featureMask))
-						continue nextLigature;
-					if (
-						sameSyllable &&
-						info.mask >>> 16 !== infos[end]!.mask >>> 16 &&
-						!ligature.componentGlyphIds.includes(font.glyphId(0x200d))
-					)
-						continue nextLigature;
-					end++;
-				}
+				// A plain pair is fully matched here. Joiners, feature masks and
+				// syllable boundaries still require the component checks below.
+				const end =
+					ids.length === 1 && !implicit && !sameSyllable && !featureMask
+						? first + 1
+						: ids.length
+							? matchLigatureComponents(
+									font,
+									buffer,
+									ids,
+									first,
+									implicit,
+									gdef,
+									props,
+									autoJoiner,
+									sameSyllable ? info.mask >>> 16 : -1,
+									featureMask,
+								)
+							: i + 1;
+				if (end < 0) continue;
 
-				if (
-					getGlyphClass(font.gdef, ligature.ligatureGlyph) ===
-						GlyphClass.Mark &&
-					(getGlyphClass(font.gdef, info.glyphId) !== GlyphClass.Mark ||
-						ligature.componentGlyphIds.some(
-							(id) => getGlyphClass(font.gdef, id) !== GlyphClass.Mark,
-						))
-				) {
-					buffer.ligatureComponents ??= new Map();
-					buffer.ligatureComponents.set(info, independentLigature);
-				}
-				info.glyphId = ligature.ligatureGlyph;
-				added?.add(info.glyphId);
-				// Merge the entire last cluster, including marks after a consumed glyph.
-				const last = infos[end - 1]!.cluster;
-				let component = 0;
-				for (let j = i + 1; j < end; j++) {
-					if (buffer.isDeleted(j)) continue;
-					if (
-						(gdef && skipClass(gdef, infos[j]!.glyphId, props)) ||
-						(autoJoiner &&
-							infos[j]!.codepoint === 0x200d &&
-							infos[j]!.glyphId !== ligature.componentGlyphIds[component] &&
-							isHiddenControl(font, infos[j]!))
-					) {
-						buffer.ligatureComponents ??= new Map();
-						buffer.ligatureComponents.set(infos[j]!, component);
-						// A skipped mark survives inside the ligature's source span.
-						if (buffer.clusterLevel !== ClusterLevel.Characters)
-							infos[j]!.cluster = info.cluster;
-						continue;
-					}
-					component++;
-					if (buffer.clusterLevel !== ClusterLevel.Characters)
-						info.cluster = Math.min(info.cluster, infos[j]!.cluster);
-					buffer.markDeleted(j);
-				}
-				if (
-					last !== info.cluster &&
-					buffer.clusterLevel !== ClusterLevel.Characters
-				) {
-					for (let j = end; j < len && infos[j]!.cluster === last; j++)
-						infos[j]!.cluster = info.cluster;
-				}
+				commitLigature(
+					font,
+					buffer,
+					i,
+					end,
+					ligature,
+					gdef,
+					props,
+					autoJoiner,
+					added,
+				);
 				i = end - 1;
 				continue nextGlyph;
 			}
 		}
+	}
+}
+
+// Return the exclusive end of the match, or -1 without changing the buffer.
+// The caller checked the first component unless a hidden joiner intervened.
+function matchLigatureComponents(
+	font: Font,
+	buffer: GlyphBuffer,
+	ids: GlyphId[],
+	end: number,
+	implicit: boolean,
+	gdef: GdefTable | null,
+	props: number,
+	autoJoiner: boolean,
+	syllable: number,
+	featureMask: number,
+): number {
+	const infos = buffer.infos,
+		len = infos.length;
+	if (ids.length > len - end) return -1;
+	for (let k = 0; k < ids.length; k++) {
+		const id = ids[k]!;
+		if (k || implicit) {
+			while (
+				end < len &&
+				(buffer.isDeleted(end) ||
+					(autoJoiner &&
+						infos[end]!.codepoint === 0x200d &&
+						infos[end]!.glyphId !== id &&
+						isHiddenControl(font, infos[end]!)) ||
+					(gdef && skipClass(gdef, infos[end]!.glyphId, props)))
+			)
+				end++;
+			if (end >= len || infos[end]?.glyphId !== id) return -1;
+		}
+		if (featureMask && !(infos[end]!.mask & featureMask)) return -1;
+		if (
+			syllable >= 0 &&
+			syllable !== infos[end]!.mask >>> 16 &&
+			!ids.includes(font.glyphId(0x200d))
+		)
+			return -1;
+		end++;
+	}
+	return end;
+}
+
+// Only the winning alternative may change glyphs, clusters or mark ownership.
+function commitLigature(
+	font: Font,
+	buffer: GlyphBuffer,
+	i: number,
+	end: number,
+	ligature: Ligature,
+	gdef: GdefTable | null,
+	props: number,
+	autoJoiner: boolean,
+	added?: SetDigest,
+): void {
+	const infos = buffer.infos,
+		len = infos.length,
+		info = infos[i]!,
+		ids = ligature.componentGlyphIds;
+	const classes = (gdef ?? font.gdef)?.glyphClassDef;
+	if (classes?.get(ligature.ligatureGlyph) === GlyphClass.Mark) {
+		let independent = classes.get(info.glyphId) !== GlyphClass.Mark;
+		for (let k = 0; !independent && k < ids.length; k++)
+			independent = classes.get(ids[k]!) !== GlyphClass.Mark;
+		if (independent) {
+			buffer.ligatureComponents ??= new Map();
+			buffer.ligatureComponents.set(info, independentLigature);
+		}
+	}
+	info.glyphId = ligature.ligatureGlyph;
+	added?.add(info.glyphId);
+	// Merge the entire last cluster, including marks after a consumed glyph.
+	const last = infos[end - 1]!.cluster;
+	const merge = buffer.clusterLevel !== ClusterLevel.Characters;
+	let component = 0;
+	for (let j = i + 1; j < end; j++) {
+		if (buffer.isDeleted(j)) continue;
+		if (
+			(gdef && skipClass(gdef, infos[j]!.glyphId, props)) ||
+			(autoJoiner &&
+				infos[j]!.codepoint === 0x200d &&
+				infos[j]!.glyphId !== ids[component] &&
+				isHiddenControl(font, infos[j]!))
+		) {
+			buffer.ligatureComponents ??= new Map();
+			buffer.ligatureComponents.set(infos[j]!, component);
+			// A skipped mark survives inside the ligature's source span.
+			if (merge) infos[j]!.cluster = info.cluster;
+			continue;
+		}
+		component++;
+		if (merge) info.cluster = Math.min(info.cluster, infos[j]!.cluster);
+		buffer.markDeleted(j);
+	}
+	if (merge && last !== info.cluster) {
+		for (let j = end; j < len && infos[j]!.cluster === last; j++)
+			infos[j]!.cluster = info.cluster;
 	}
 }
 

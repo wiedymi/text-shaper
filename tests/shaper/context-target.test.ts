@@ -312,3 +312,84 @@ test("a single-component ligature leaves the following ignored mark outside its 
 		[3, 2],
 	]);
 });
+
+test("failed ligature alternatives leave marks and clusters for the winning match", () => {
+	const font = {
+		gdef: { glyphClassDef: { get: (id: number) => (id === 9 ? 3 : 1) } },
+	} as unknown as Font;
+	const buffer = new GlyphBuffer();
+	buffer.initFromCodepoints([1, 9, 2, 3], [0, 1, 2, 3], (cp) => cp);
+	const digest = new SetDigest();
+	digest.add(1);
+	const added = new SetDigest();
+	__testing.applyLigatureSubstLookup(
+		font,
+		buffer,
+		{
+			type: GsubLookupType.Ligature,
+			flag: LookupFlag.IgnoreMarks,
+			digest,
+			subtables: [
+				{
+					coverage: Coverage.format1(Uint16Array.of(1)),
+					ligatureSets: [
+						{
+							ligatures: [
+								{ ligatureGlyph: 41, componentGlyphIds: [2, 3, 4] },
+								{ ligatureGlyph: 42, componentGlyphIds: [2, 4] },
+								{ ligatureGlyph: 43, componentGlyphIds: [2, 3] },
+							],
+						},
+					],
+				},
+			],
+		},
+		added,
+	);
+	buffer.compact();
+	expect(buffer.infos.map((info) => [info.glyphId, info.cluster])).toEqual([
+		[43, 0],
+		[9, 0],
+	]);
+	expect(buffer.ligatureComponents?.get(buffer.infos[1]!)).toBe(0);
+	expect(added.mayHave(43)).toBe(true);
+});
+
+test("two-glyph ligatures still check feature masks and syllable boundaries", () => {
+	const font = { gdef: null, glyphId: (cp: number) => cp } as unknown as Font;
+	const digest = new SetDigest();
+	digest.add(1);
+	function match(featureMask: number, sameSyllable: boolean) {
+		const buffer = new GlyphBuffer();
+		buffer.initFromCodepoints([1, 2], [0, 1], (cp) => cp);
+		buffer.infos[0]!.mask = 0x10001;
+		buffer.infos[1]!.mask = 0x20000;
+		__testing.applyLigatureSubstLookup(
+			font,
+			buffer,
+			{
+				type: GsubLookupType.Ligature,
+				flag: 0,
+				digest,
+				subtables: [
+					{
+						coverage: Coverage.format1(Uint16Array.of(1)),
+						ligatureSets: [
+							{ ligatures: [{ ligatureGlyph: 42, componentGlyphIds: [2] }] },
+						],
+					},
+				],
+			},
+			undefined,
+			featureMask,
+			-1,
+			false,
+			sameSyllable,
+		);
+		buffer.compact();
+		return buffer.infos.map((info) => info.glyphId);
+	}
+	expect(match(0, false)).toEqual([42]);
+	expect(match(1, false)).toEqual([1, 2]);
+	expect(match(0, true)).toEqual([1, 2]);
+});
