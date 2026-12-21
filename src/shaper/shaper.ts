@@ -84,6 +84,7 @@ import { getCombiningClass } from "../unicode/normalize.ts";
 import { getScript, getScriptTag, type Script } from "../unicode/script.ts";
 import { isArabic, setupArabicMasks } from "./complex/arabic.ts";
 import {
+	isHangulJamo,
 	isKorean,
 	normalizeHangul,
 	setupHangulMasks,
@@ -799,7 +800,7 @@ function shapeBuffer(
 		mayHaveSelectors && applyVariationSelectors(font, glyphBuffer);
 
 	// Pre-shaping: Apply complex script analysis
-	preShape(glyphBuffer, script, buffer.clusterLevel, indic);
+	preShape(glyphBuffer, script, buffer.clusterLevel, indic, font);
 
 	// Apply GSUB
 	const digest = applyGsub(font, glyphBuffer, plan);
@@ -863,6 +864,7 @@ function preShape(
 	script: string,
 	clusterLevel: ClusterLevel,
 	indic: boolean,
+	font: Font,
 ): void {
 	// Arabic joining analysis
 	if (
@@ -883,12 +885,15 @@ function preShape(
 
 	// Hangul (Korean)
 	if (script === "hang" || script === "kore") {
-		// Normalize Jamo sequences into precomposed syllables
-		const normalized = normalizeHangul(buffer.infos);
-		if (normalized.length !== buffer.infos.length) {
-			buffer.initFromInfos(normalized);
+		// Precomposed text needs neither composition nor Jamo feature masks.
+		for (let i = 0; i < buffer.infos.length; i++) {
+			if (!isHangulJamo(buffer.infos[i]!.codepoint)) continue;
+			const normalized = normalizeHangul(buffer.infos, font);
+			if (normalized.length !== buffer.infos.length)
+				buffer.initFromInfos(normalized);
+			setupHangulMasks(buffer.infos);
+			break;
 		}
-		setupHangulMasks(buffer.infos);
 		return;
 	}
 

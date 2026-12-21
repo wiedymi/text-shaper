@@ -1,3 +1,4 @@
+import type { Font } from "../../font/font.ts";
 import type { GlyphInfo } from "../../types.ts";
 
 /**
@@ -187,102 +188,51 @@ export function setupHangulMasks(infos: GlyphInfo[]): void {
 /**
  * Normalize Hangul - compose Jamo sequences into syllables where possible
  */
-export function normalizeHangul(infos: GlyphInfo[]): GlyphInfo[] {
+export function normalizeHangul(
+	infos: GlyphInfo[],
+	font?: Pick<Font, "glyphId">,
+): GlyphInfo[] {
 	const result: GlyphInfo[] = [];
-	let i = 0;
-
-	while (i < infos.length) {
+	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
-		if (!info) {
-			i++;
-			continue;
+		if (!info) continue;
+		const cp = info.codepoint;
+		const next = infos[i + 1]?.codepoint;
+		let composed: number | null = null;
+		let consumed = 2;
+		if (next !== undefined && isJamoL(cp) && isJamoV(next)) {
+			const third = infos[i + 2]?.codepoint;
+			if (third !== undefined && isJamoT(third)) {
+				composed = composeHangul(cp, next, third);
+				consumed = 3;
+			} else {
+				composed = composeHangul(cp, next);
+			}
+		} else if (
+			next !== undefined &&
+			next > JAMO_T_BASE &&
+			next < JAMO_T_BASE + JAMO_T_COUNT &&
+			isHangulSyllable(cp) &&
+			(cp - HANGUL_BASE) % JAMO_T_COUNT === 0
+		) {
+			// Every LV syllable is followed by its 27 modern trailing forms.
+			composed = cp + (next - JAMO_T_BASE);
 		}
-		const type = getHangulSyllableType(info.codepoint);
-
-		// Try to compose L + V [+ T]
-		if (type === HangulSyllableType.LeadingJamo && i + 1 < infos.length) {
-			const nextInfo = infos[i + 1];
-			if (!nextInfo) {
-				result.push(info);
-				i++;
+		if (composed !== null) {
+			const glyphId = font ? font.glyphId(composed) : info.glyphId;
+			if (!font || glyphId) {
+				result.push({
+					glyphId,
+					cluster: info.cluster,
+					mask: info.mask,
+					codepoint: composed,
+				});
+				i += consumed - 1;
 				continue;
 			}
-			const nextType = getHangulSyllableType(nextInfo.codepoint);
-
-			if (nextType === HangulSyllableType.VowelJamo) {
-				// Check for trailing jamo
-				let t = 0;
-				let consumed = 2;
-
-				if (i + 2 < infos.length) {
-					const thirdInfo = infos[i + 2];
-					if (thirdInfo) {
-						const thirdType = getHangulSyllableType(thirdInfo.codepoint);
-
-						if (thirdType === HangulSyllableType.TrailingJamo) {
-							t = thirdInfo.codepoint;
-							consumed = 3;
-						}
-					}
-				}
-
-				const composed = composeHangul(info.codepoint, nextInfo.codepoint, t);
-				if (composed !== null) {
-					result.push({
-						glyphId: info.glyphId, // Will be remapped
-						cluster: info.cluster,
-						mask: info.mask,
-						codepoint: composed,
-					});
-					i += consumed;
-					continue;
-				}
-			}
 		}
-
-		// Try to compose LV + T
-		if (type === HangulSyllableType.LVSyllable && i + 1 < infos.length) {
-			const nextInfo = infos[i + 1];
-			if (!nextInfo) {
-				result.push(info);
-				i++;
-				continue;
-			}
-			const nextType = getHangulSyllableType(nextInfo.codepoint);
-
-			if (nextType === HangulSyllableType.TrailingJamo) {
-				// Decompose LV, add T, recompose
-				const decomposed = decomposeHangul(info.codepoint);
-				const [firstJamo, secondJamo] = decomposed;
-				if (
-					decomposed.length === 2 &&
-					firstJamo !== undefined &&
-					secondJamo !== undefined
-				) {
-					const composed = composeHangul(
-						firstJamo,
-						secondJamo,
-						nextInfo.codepoint,
-					);
-					if (composed !== null) {
-						result.push({
-							glyphId: info.glyphId,
-							cluster: info.cluster,
-							mask: info.mask,
-							codepoint: composed,
-						});
-						i += 2;
-						continue;
-					}
-				}
-			}
-		}
-
-		// No composition, keep as-is
 		result.push(info);
-		i++;
 	}
-
 	return result;
 }
 
