@@ -190,23 +190,23 @@ function parseCmapFormat0(reader: Reader): CmapFormat0 {
 	};
 }
 
-// Cache non-ASCII lookups, including missing mappings. Keep a separate key
-// for each slot because unrelated code points can share their low bits.
+// The low nine bits select a slot. Store the remaining code point bits
+// and glyph + 1 together. A zero key is empty and a zero value is missing.
 function cacheLookup(search: (cp: number) => GlyphId | undefined) {
-	const keys = new Uint32Array(512),
-		values = new Uint32Array(512);
+	const entries = new Uint32Array(512);
 	return (cp: number): GlyphId | undefined => {
+		if (!Number.isInteger(cp) || cp > 0x10ffff) return search(cp);
 		const slot = cp & 511;
-		if (keys[slot] === cp) {
-			const stored = values[slot]!;
+		const key = (cp >>> 9) + 1;
+		const entry = entries[slot]!;
+		if (entry >>> 17 === key) {
+			const stored = entry & 0x1ffff;
 			return stored === 0 ? undefined : stored - 1;
 		}
-		if (!Number.isInteger(cp) || cp > 0x10ffff) return search(cp);
 		const glyph = search(cp);
-		if (glyph === undefined || glyph < 0xffffffff) {
-			keys[slot] = cp;
-			values[slot] = glyph === undefined ? 0 : glyph + 1;
-		}
+		// Format 12 may produce a value outside the 16-bit glyph space.
+		if (glyph === undefined || (glyph >= 0 && glyph <= 0xffff))
+			entries[slot] = (key << 17) | (glyph === undefined ? 0 : glyph + 1);
 		return glyph;
 	};
 }
@@ -311,7 +311,7 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 		for (let cp = start; cp <= end; cp++)
 			asciiCache[cp] = glyph + cp - start + 1;
 	}
-	const lookupNonAscii = cacheLookup((cp) => {
+	function search(cp: number): GlyphId | undefined {
 		let low = 0;
 		let high = (Array.isArray(data) ? data.length : count) - 1;
 		while (low <= high) {
@@ -331,7 +331,8 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 			}
 		}
 		return undefined;
-	});
+	}
+	const lookupNonAscii = cacheLookup(search);
 	return {
 		format: 12,
 		get groups() {
@@ -353,6 +354,9 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 			data = value;
 		},
 		lookup(codepoint: number) {
+			// Once exposed, the caller can edit or replace any group. Cached hits
+			// and misses both describe the original packed data.
+			if (Array.isArray(data)) return search(codepoint);
 			if (codepoint < 128) {
 				const cached = asciiCache[codepoint]!;
 				return cached === 0 ? undefined : cached - 1;

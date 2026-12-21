@@ -2277,10 +2277,41 @@ test("format 12 shares mappings and preserves the font snapshot", () => {
 	expect(table.lookup(0x10001)).toBe(18);
 	expect(table.lookup(0x10006)).toBeUndefined();
 	expect(table.groups).toBe(table.groups);
+	table.groups[0]!.startGlyphId = 9;
 	table.groups[1]!.startGlyphId = 27;
+	expect(table.lookup(65)).toBe(9);
+	expect(table.lookup(0x10001)).toBe(28);
 	expect(table.lookup(0x10005)).toBe(32);
+	table.groups[1]!.endCharCode = 0x10006;
+	expect(table.lookup(0x10006)).toBe(33);
 	table.groups = [];
+	expect(table.lookup(65)).toBeUndefined();
+	expect(table.lookup(0x10001)).toBeUndefined();
 	expect(table.lookup(0x10004)).toBeUndefined();
+});
+
+test("format 12 lookup distinguishes empty slots, missing glyphs and high code points", () => {
+	// All these code points have the same low nine bits.
+	const rows = [
+		[0x1ff, 0],
+		[0x3ff, 0xffff],
+		[0x5ff, 0x10000],
+		[0x10ffff, 42],
+	];
+	const data = new DataView(new ArrayBuffer(28 + rows.length * 12));
+	[0, 1, 3, 10, 0, 12, 12, 0].forEach((v, i) => data.setUint16(2 * i, v));
+	data.setUint32(16, data.byteLength - 12);
+	data.setUint32(24, rows.length);
+	for (const [i, [cp, id]] of rows.entries()) {
+		data.setUint32(28 + i * 12, cp!);
+		data.setUint32(32 + i * 12, cp!);
+		data.setUint32(36 + i * 12, id!);
+	}
+	const table = parseCmap(new Reader(data), data.byteLength).bestSubtable!;
+	for (const [cp, id] of [...rows, [0x7ff, undefined], ...rows]) {
+		expect(table.lookup(cp!)).toBe(id);
+		expect(table.lookup(cp!)).toBe(id);
+	}
 });
 
 test("format 14 selector records and mappings stay inside the subtable", () => {
