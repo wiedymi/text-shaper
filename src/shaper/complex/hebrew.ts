@@ -33,6 +33,15 @@ export function isHebrew(cp: number): boolean {
 	);
 }
 
+// Mask setup only needs to know whether the glyph starts a base.
+function isHebrewBase(cp: number): boolean {
+	return (
+		(cp >= 0x05d0 && cp <= 0x05ea) ||
+		(cp >= 0x05f0 && cp <= 0x05f4) ||
+		(cp >= HEBREW_EXTENDED_START && cp <= HEBREW_EXTENDED_END)
+	);
+}
+
 /**
  * Get Hebrew category for a codepoint
  */
@@ -61,17 +70,7 @@ export function getHebrewCategory(cp: number): HebrewCategory {
 	// Meteg
 	if (cp === 0x05bd) return HebrewCategory.Point;
 
-	// Letters (05D0-05EA)
-	if (cp >= 0x05d0 && cp <= 0x05ea) return HebrewCategory.Letter;
-
-	// Final letters are handled the same
-	if (cp >= 0x05f0 && cp <= 0x05f4) return HebrewCategory.Letter;
-
-	// Extended forms (FB1D-FB4F)
-	if (cp >= 0xfb1d && cp <= 0xfb4f) return HebrewCategory.Letter;
-
-	if (isHebrew(cp)) return HebrewCategory.Other;
-	return HebrewCategory.Other;
+	return isHebrewBase(cp) ? HebrewCategory.Letter : HebrewCategory.Other;
 }
 
 /**
@@ -90,12 +89,7 @@ export function setupHebrewMasks(infos: GlyphInfo[]): void {
 		const info = infos[i];
 		if (!info) continue;
 
-		const cat = getHebrewCategory(info.codepoint);
-
-		// Letters start new clusters
-		if (cat === HebrewCategory.Letter) {
-			baseIndex = i;
-		}
+		if (isHebrewBase(info.codepoint)) baseIndex = i;
 
 		// Store base index for mark attachment
 		info.mask = (info.mask & 0xffff0000) | (baseIndex & 0xffff);
