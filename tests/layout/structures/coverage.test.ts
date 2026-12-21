@@ -277,8 +277,9 @@ describe("Coverage", () => {
 });
 
 test("format 1 keeps coverage indices and gaps across the byte index limit", () => {
-	for (const count of [2, 127, 128, 255, 256]) {
-		for (const span of [Math.min(4096, count * 32), Math.min(4096, count * 32) + 1]) {
+	for (const count of [2, 15, 16, 127, 128, 255, 256]) {
+		const limit = Math.min(4096, count * (count < 16 ? 16 : 32));
+		for (const span of [limit, limit + 1]) {
 			const ids = Array.from({ length: count }, (_, i) =>
 				0xffff - span + 1 + Math.floor(i * (span - 1) / (count - 1)),
 			);

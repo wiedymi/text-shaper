@@ -78,7 +78,9 @@ export class Coverage {
 		if (size && size <= 0xffff) {
 			const first = glyphArray[0]!;
 			const span = glyphArray[size - 1]! - first + 1;
-			if (span > 0 && span <= 4096 && span <= size * 32) {
+			// For short lists, allocating a sparse byte array can cost more
+			// than building a small map when a font is first used.
+			if (span > 0 && span <= 4096 && span <= size * (size < 16 ? 16 : 32)) {
 				const indices =
 					size <= 255 ? new Uint8Array(span) : new Uint16Array(span);
 				let i = 0;
