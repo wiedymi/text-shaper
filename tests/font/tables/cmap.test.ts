@@ -2306,6 +2306,29 @@ test("format 12 shares mappings and preserves the font snapshot", () => {
 	expect(table.lookup(0x10004)).toBeUndefined();
 });
 
+test("format 12 keeps valid keys and glyph widths consistent after exposing groups", () => {
+	// One continuous group across printable ASCII, with a glyph beyond 16 bits.
+	const words = [
+		0, 1, 3, 10, 0, 12, 12, 0, 0, 28, 0, 0, 0, 1, 0, 30, 0, 127, 0, 65533,
+	];
+	const data = new DataView(new ArrayBuffer(words.length * 2));
+	words.forEach((word, i) => data.setUint16(i * 2, word));
+	const table = parseCmap(new Reader(data), data.byteLength).bestSubtable;
+	if (table?.format !== 12) throw new Error("expected format 12");
+	const lookup = table.lookup;
+	function check(first: number) {
+		for (const cp of [30, 31, 32, 33, 65, 126, 127])
+			expect(lookup(cp)).toBe(first + cp - 30);
+		for (const cp of [29, 128, 65.5, Number.NaN, -1, 0x110000])
+			expect(lookup(cp)).toBeUndefined();
+	}
+	check(65533);
+	table.groups[0]!.startGlyphId = 0;
+	check(0);
+	table.groups = [{ startCharCode: 30, endCharCode: 127, startGlyphId: 9 }];
+	check(9);
+});
+
 test("format 12 lookup distinguishes empty slots, missing glyphs and high code points", () => {
 	// Exercise colliding keys, Latin-1, and values too wide for the cache.
 	const rows = [

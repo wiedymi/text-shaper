@@ -291,6 +291,7 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 {
 		reader.bytes(count * 12).slice().buffer,
 	);
 	function search(cp: number): GlyphId | undefined {
+		if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return undefined;
 		let low = 0;
 		let high = (Array.isArray(data) ? data.length : count) - 1;
 		while (low <= high) {
