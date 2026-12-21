@@ -137,3 +137,55 @@ test("positioning filter includes every glyph produced by nested substitutions",
 			expect(filter?.mayHave(glyph.glyphId)).toBe(true);
 	}
 });
+
+test("coverage indices preserve holes, duplicates and nonascending input", () => {
+	for (const glyphs of [
+		[0, 2, 4, 5],
+		[65533, 65535],
+		[5, 9, 6],
+		[1, 3, 3, 4],
+		[0, 65535],
+		[],
+	]) {
+		const coverage = Coverage.format1(Uint16Array.from(glyphs));
+		expect(coverage.glyphs()).toEqual(glyphs);
+		for (const glyph of [
+			0, 1, 2, 3, 4, 5, 6, 7, 9, 65532, 65533, 65534, 65535,
+		]) {
+			const index = glyphs.lastIndexOf(glyph);
+			expect(coverage.get(glyph)).toBe(index === -1 ? null : index);
+		}
+	}
+});
+
+test("a coverage index at the 16-bit limit cannot wrap to a gap", () => {
+	const glyphs = Uint16Array.from({ length: 65536 }, (_, i) => i);
+	expect(Coverage.format1(glyphs).get(65535)).toBe(65535);
+	const repeated = new Uint16Array(65535).fill(13);
+	expect(Coverage.format1(repeated).get(13)).toBe(65534);
+});
+
+test("dense coverage ranges retain gaps and sparse coverage indices", () => {
+	const ranges = [
+		{ startGlyphId: 65528, endGlyphId: 65529, startCoverageIndex: 0 },
+		{ startGlyphId: 65533, endGlyphId: 65535, startCoverageIndex: 2 },
+	];
+	const dense = Coverage.format2(ranges);
+	expect(dense.glyphs()).toEqual([65528, 65529, 65533, 65534, 65535]);
+	expect(dense.get(65529)).toBe(1);
+	expect(dense.get(65530)).toBeNull();
+	expect(dense.get(65535)).toBe(4);
+	const sparse = Coverage.format2([
+		ranges[0]!,
+		{ ...ranges[1]!, startCoverageIndex: 65534 },
+	]);
+	expect(sparse.get(65535)).toBe(65536);
+});
+
+test("noninteger range bounds use the original range lookup", () => {
+	const coverage = Coverage.format2([
+		{ startGlyphId: 1, endGlyphId: 2, startCoverageIndex: 0 },
+		{ startGlyphId: 3.5, endGlyphId: 4.5, startCoverageIndex: 2 },
+	]);
+	expect(coverage.get(3.5)).toBe(2);
+});

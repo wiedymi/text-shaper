@@ -15,9 +15,9 @@ interface RangeRecord {
  * monomorphic call sites in V8. Polymorphic calls can be 7-8x slower!
  */
 export class Coverage {
-	// Format 1: hash map for O(1) lookup
+	// Format 1: direct index for dense spans, hash map for sparse lists.
 	private readonly glyphMap: Map<GlyphId, number> | null;
-	// Format 2: ranges for binary search
+	// Format 2: retain ranges for enumeration and sparse binary search.
 	private readonly ranges: RangeRecord[] | null;
 	// Glyph array for Format 1 (used by glyphs())
 	private readonly glyphArray: Uint16Array | null;
@@ -29,6 +29,8 @@ export class Coverage {
 		ranges: RangeRecord[] | null,
 		glyphArray: Uint16Array | null,
 		size: number,
+		private readonly first = 0,
+		private readonly indices: Uint16Array | null = null,
 	) {
 		this.glyphMap = glyphMap;
 		this.ranges = ranges;
@@ -39,9 +41,29 @@ export class Coverage {
 	/**
 	 * Create Format 1 coverage (individual glyphs)
 	 * @param glyphArray - Array of glyph IDs to cover
-	 * @returns Coverage instance using hash map for O(1) lookup
+	 * @returns Coverage instance with O(1) lookup
 	 */
 	static format1(glyphArray: Uint16Array): Coverage {
+		// Reserve zero for gaps. A 16-bit index can store up to 65,535
+		// entries with this encoding. Bound each index to 8 KiB and at
+		// most eight bytes per input glyph.
+		const size = glyphArray.length;
+		if (size && size <= 0xffff) {
+			const first = glyphArray[0]!;
+			const span = glyphArray[size - 1]! - first + 1;
+			if (span > 0 && span <= 4096 && span <= size * 4) {
+				const indices = new Uint16Array(span);
+				let i = 0;
+				for (; i < size; i++) {
+					const offset = glyphArray[i]! - first;
+					// The public factory also accepts unsorted input.
+					if (offset < 0 || offset >= span) break;
+					indices[offset] = i + 1;
+				}
+				if (i === size)
+					return new Coverage(null, null, glyphArray, size, first, indices);
+			}
+		}
 		const glyphMap = new Map<GlyphId, number>();
 		for (let i = 0; i < glyphArray.length; i++) {
 			glyphMap.set(glyphArray[i]!, i);
@@ -52,17 +74,43 @@ export class Coverage {
 	/**
 	 * Create Format 2 coverage (ranges)
 	 * @param ranges - Array of range records defining covered glyph ranges
-	 * @returns Coverage instance using binary search for range lookup
+	 * @returns Coverage with a bounded direct index or binary search
 	 */
 	static format2(ranges: RangeRecord[]): Coverage {
-		let size = 0;
-		if (ranges.length > 0) {
-			const lastRange = ranges[ranges.length - 1];
-			if (lastRange) {
-				size =
-					lastRange.startCoverageIndex +
-					(lastRange.endGlyphId - lastRange.startGlyphId + 1);
+		const last = ranges[ranges.length - 1];
+		if (!last) return new Coverage(null, ranges, null, 0);
+		const size =
+			last.startCoverageIndex + (last.endGlyphId - last.startGlyphId + 1);
+		const first = ranges[0]!.startGlyphId;
+		const span = last.endGlyphId - first + 1;
+		// Bound work by the encoded record count, even for a range covering
+		// the entire font. Fall back for nonconsecutive or overlapping records.
+		if (
+			ranges.length > 1 &&
+			first >= 0 &&
+			last.endGlyphId <= 0xffff &&
+			span > 0 &&
+			span <= 4096 &&
+			span <= ranges.length * 16
+		) {
+			const indices = new Uint16Array(span);
+			let end = first - 1,
+				index = 0;
+			for (const range of ranges) {
+				if (
+					!Number.isInteger(range.startGlyphId) ||
+					!Number.isInteger(range.endGlyphId) ||
+					range.startGlyphId <= end ||
+					range.startGlyphId > range.endGlyphId ||
+					range.endGlyphId > last.endGlyphId ||
+					range.startCoverageIndex !== index
+				)
+					return new Coverage(null, ranges, null, size);
+				end = range.endGlyphId;
+				for (let g = range.startGlyphId; g <= end; g++)
+					indices[g - first] = ++index;
 			}
+			return new Coverage(null, ranges, null, size, first, indices);
 		}
 		return new Coverage(null, ranges, null, size);
 	}
@@ -73,7 +121,11 @@ export class Coverage {
 	 * @returns Coverage index (0-based) if glyph is covered, null otherwise
 	 */
 	get(glyphId: GlyphId): number | null {
-		// Format 1: O(1) hash lookup
+		if (this.indices) {
+			const index = this.indices[glyphId - this.first];
+			return index ? index - 1 : null;
+		}
+
 		if (this.glyphMap) {
 			return this.glyphMap.get(glyphId) ?? null;
 		}
