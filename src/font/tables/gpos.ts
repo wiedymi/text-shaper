@@ -108,9 +108,14 @@ export interface PairPosLookup extends GposLookup {
 
 export type PairPosSubtable = PairPosFormat1 | PairPosFormat2;
 
-const pairAdvances = Symbol("pairAdvances");
+const packedPairs = Symbol("packedPairs");
 export interface PairPosFormat1 {
-	[pairAdvances]?: { offsets: Uint16Array; data: DataView };
+	[packedPairs]?: {
+		offsets: Uint16Array;
+		data: DataView;
+		stride: number;
+		advanceOnly: boolean;
+	};
 	format: 1;
 	coverage: Coverage;
 	valueFormat1: uint16;
@@ -363,13 +368,17 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 	const pairSetOffsets = reader.uint16Array(pairSetCount);
 
 	const coverage = parseCoverageAt(reader, coverageOffset);
-	// A horizontal pair is exactly four bytes. Keep a single bounded snapshot
-	// even if the rows are out of order, shared or on odd byte boundaries.
-	if (valueFormat1 === ValueFormat.XAdvance && !valueFormat2) {
+	// The low four bits store inline adjustments. Keep one bounded snapshot
+	// for these rows, including shared, unordered and unaligned rows.
+	// Device offsets still need the original pair set as their origin.
+	if (((valueFormat1 | valueFormat2) & ~0xf) === 0) {
+		const advanceOnly = valueFormat1 === ValueFormat.XAdvance && !valueFormat2;
+		const stride =
+			2 + valueRecordSize(valueFormat1) + valueRecordSize(valueFormat2);
 		let end = 0;
 		for (const offset of pairSetOffsets) {
 			reader.seek(offset);
-			const size = reader.uint16() * 4;
+			const size = reader.uint16() * stride;
 			reader.ensureRemaining(size);
 			end = Math.max(end, reader.offset + size);
 		}
@@ -380,7 +389,7 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 			coverage,
 			valueFormat1,
 			valueFormat2,
-			[pairAdvances]: { offsets: pairSetOffsets, data },
+			[packedPairs]: { offsets: pairSetOffsets, data, stride, advanceOnly },
 			get pairSets() {
 				const rows = readPairSets(
 					new Reader(data),
@@ -392,7 +401,7 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 				return rows;
 			},
 			set pairSets(value: PairSet[]) {
-				this[pairAdvances] = undefined;
+				this[packedPairs] = undefined;
 				Object.defineProperty(this, "pairSets", {
 					value,
 					enumerable: true,
@@ -554,7 +563,7 @@ export function explicitPair(
 	index: number,
 	second: GlyphId,
 ): number | PairValueRecord | undefined {
-	const packed = table[pairAdvances];
+	const packed = table[packedPairs];
 	if (!packed) {
 		const set = table.pairSets[index];
 		return set
@@ -568,11 +577,17 @@ export function explicitPair(
 		high = data.getUint16(start) - 1;
 	while (low <= high) {
 		const mid = (low + high) >>> 1;
-		const offset = start + 2 + mid * 4;
+		const offset = start + 2 + mid * packed.stride;
 		const glyph = data.getUint16(offset);
 		if (glyph < second) low = mid + 1;
 		else if (glyph > second) high = mid - 1;
-		else return data.getInt16(offset + 2);
+		else {
+			// Keep plain advances packed. For a more complex match, switch
+			// to the mutable records and reuse the index we already found.
+			return packed.advanceOnly
+				? data.getInt16(offset + 2)
+				: table.pairSets[index]!.pairValueRecords[mid];
+		}
 	}
 }
 

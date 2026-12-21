@@ -244,3 +244,23 @@ test("ligature sets use their own offsets and retain public edits", () => {
 		expect(match()).toBeUndefined();
 	}
 });
+
+test("a failed lookup can retry its subtable read or accept a replacement", () => {
+	const data = [1, 0, 1, 8, 2, 8, 1, 9, 1, 1, 7];
+	const reader = words(data);
+	const bytes = reader.bytes(data.length * 2);
+	reader.seek(0);
+	const lookup = sub.parseGsubLookup(reader);
+	if (lookup?.type !== GsubLookupType.Single)
+		throw new Error("expected single");
+	const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+	view.setUint16(12, 65535);
+	expect(() => lookup.subtables).toThrow();
+	view.setUint16(12, 1);
+	expect(lookup.subtables[0]?.coverage.get(7)).toBe(0);
+	const parsed = lookup.subtables;
+	expect(lookup.subtables).toBe(parsed);
+	expect(Object.keys(lookup)).toContain("subtables");
+	lookup.subtables = [];
+	expect(lookup.subtables).toEqual([]);
+});

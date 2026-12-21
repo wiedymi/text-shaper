@@ -110,26 +110,6 @@ function finalCoverage(reader: Reader, offsets: number[]) {
 	return digest;
 }
 
-// Share the accessor across lookups. Assigning the array discards
-// the parser and its reader, including when callers replace it directly.
-const lazy = Symbol("subtables");
-type Slots<S> = { [lastInput]?: SetDigest; [lazy]: (() => S[]) | S[] };
-const descriptor = {
-	configurable: true,
-	enumerable: true,
-	get<S>(this: Slots<S>) {
-		const current = this[lazy];
-		if (typeof current !== "function") return current;
-		const tables = current();
-		this[lazy] = tables;
-		return tables;
-	},
-	set<S>(this: Slots<S>, value: S[]) {
-		this[lastInput] = undefined;
-		this[lazy] = value;
-	},
-};
-
 // Build the input filters without expanding the rules. Parse remaining
 // records on first use and keep the normal mutable subtable array.
 export function createLookup<T extends number, S>(
@@ -148,20 +128,42 @@ export function createLookup<T extends number, S>(
 		seen?.add(offset);
 		addCoverage(reader, offset, digest);
 	}
-	const lookup = {
-		[lastInput]:
-			kind === SubtableFormats.Context
-				? finalCoverage(reader, offsets)
-				: undefined,
+	return lookupObject(
 		type,
-		flag: header.lookupFlag,
-		markFilteringSet: header.markFilteringSet,
+		header.lookupFlag,
+		header.markFilteringSet,
 		digest,
-		[lazy]: () => parse(reader, offsets),
+		kind === SubtableFormats.Context
+			? finalCoverage(reader, offsets)
+			: undefined,
+		() => parse(reader, offsets),
+	);
+}
+
+// Keep the lazy accessor outside the parser's scope. Replacing the loader
+// with the decoded array releases its reader and offsets. A thrown parse
+// leaves the loader intact so callers can retry or replace the subtables.
+function lookupObject<T extends number, S>(
+	type: T,
+	flag: number,
+	markFilteringSet: number | undefined,
+	digest: SetDigest,
+	last: SetDigest | undefined,
+	storage: (() => S[]) | S[],
+) {
+	return {
+		[lastInput]: last,
+		type,
+		flag,
+		markFilteringSet,
+		digest,
+		get subtables(): S[] {
+			if (typeof storage === "function") storage = storage();
+			return storage;
+		},
+		set subtables(value: S[]) {
+			this[lastInput] = undefined;
+			storage = value;
+		},
 	};
-	return Object.defineProperty(
-		lookup,
-		"subtables",
-		descriptor,
-	) as typeof lookup & { subtables: S[] };
 }

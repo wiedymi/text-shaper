@@ -327,3 +327,30 @@ test("GDEF mark filtering only reads the set when queried and retries after erro
 	table.markGlyphSets!.has = () => false;
 	expect(table.markGlyphSets![markSetCoverage]?.(0)).toBeUndefined();
 });
+
+test("inline pairs keep their stride and snapshot until the first matching record", () => {
+	// Two pairs with the same first glyph, both with placements and advances.
+	const values = [
+		2, 0, 1, 8, 1, 12, 5, 10, 1, 18, 1, 1, 5, 2, 7, 1, 2, 3, 4, 9, -10, -20,
+		-30, -40,
+	];
+	const reader = words(values);
+	const lookup = __testing.parseGposLookup(reader);
+	if (lookup?.type !== GposLookupType.Pair) throw new Error("expected a pair");
+	const table = lookup.subtables[0]!;
+	if (table.format !== 1) throw new Error("expected explicit pairs");
+	reader.seek(0);
+	reader.bytes(values.length * 2).fill(0);
+	expect(getKerning(lookup, 5, 8)).toBeNull();
+	expect(Object.getOwnPropertyDescriptor(table, "pairSets")?.get).toBeDefined();
+	const buffer = new GlyphBuffer();
+	buffer.initFromCodepoints([5, 9], [0, 1], (cp) => cp);
+	const [a, b] = buffer.positions;
+	expect(applyKerningDirect(lookup, 5, 9, a!, b!)).toBe(true);
+	expect([a!.xOffset, a!.xAdvance, b!.yOffset, b!.yAdvance]).toEqual([
+		-10, -20, -30, -40,
+	]);
+	table.pairSets[0]!.pairValueRecords[1]!.value1.xAdvance = 11;
+	expect(getKerning(lookup, 5, 9)?.xAdvance1).toBe(11);
+	expect(getKerning(lookup, 5, 7)?.xAdvance1).toBe(2);
+});
