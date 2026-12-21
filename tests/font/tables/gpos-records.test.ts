@@ -384,3 +384,54 @@ test("packed and editable pair records agree for all inline value formats", () =
 		}).toThrow();
 	}
 });
+
+test("empty class pairs match without expanding the matrix and still allow edits", () => {
+	// The first table covers glyph 5 but stores no adjustment bytes. A match
+	// must stop the search before the second table applies its advance.
+	const lookup = __testing.parseGposLookup(words([
+		2, 0, 2, 10, 32,
+		2, 16, 0, 0, 0, 0, 16, 32, 1, 1, 5,
+		2, 18, 4, 0, 0, 0, 1, 1, -124, 1, 1, 5,
+	]));
+	if (lookup?.type !== GposLookupType.Pair) throw new Error("expected pairs");
+	const table = lookup.subtables[0];
+	if (table?.format !== 2) throw new Error("expected class pairs");
+	const zero = { xAdvance1: 0, xAdvance2: 0 };
+	expect(getKerning(lookup, 5, 7)).toEqual(zero);
+	expect(Object.getOwnPropertyDescriptor(table, "class1Records")?.get).toBeDefined();
+	const rows = table.class1Records;
+	expect(rows.length).toBe(16);
+	expect(rows).toBe(table.class1Records);
+	expect(Object.getOwnPropertyDescriptor(rows[1]!, "class2Records")?.get).toBeDefined();
+	const cells = rows[0]!.class2Records;
+	expect(cells.length).toBe(32);
+	expect(cells[0]).toEqual({ value1: {}, value2: {} });
+	cells[0]!.value2.xAdvance = 42;
+	expect(cells[1]!.value2).toEqual({});
+	expect(rows[1]!.class2Records[0]!.value2).toEqual({});
+	expect(getKerning(lookup, 5, 7)).toEqual({ xAdvance1: 0, xAdvance2: 42 });
+	rows[0]!.class2Records = [];
+	expect(getKerning(lookup, 5, 7)?.xAdvance1).toBe(-124);
+	table.class1Records = [rows[1]!];
+	expect(getKerning(lookup, 5, 7)).toEqual(zero);
+});
+
+test("class pairs with no value fields respect the declared bounds", () => {
+	// Verify lazy storage on a small table before exercising the maximum.
+	for (const [rows, columns] of [[2, 3], [0xffff, 0xffff], [0, 1], [1, 0]] as const) {
+		const lookup = __testing.parseGposLookup(words([
+			2, 0, 1, 8, 2, 16, 0, 0, 0, 0, rows, columns, 1, 1, 5,
+		]));
+		if (lookup?.type !== GposLookupType.Pair) throw new Error("expected pairs");
+		const table = lookup.subtables[0]!;
+		expect(Object.getOwnPropertyDescriptor(table, "class1Records")?.get).toBeDefined();
+		const buffer = new GlyphBuffer();
+		buffer.initFromCodepoints([5, 7], [0, 1], (cp) => cp);
+		const [left, right] = buffer.positions;
+		left!.xAdvance = 50;
+		expect(applyKerningDirect(lookup, 5, 7, left!, right!)).toBe(!!(rows && columns));
+		shaper.applyPairPosLookup({ gdef: null } as Font, buffer, lookup, false);
+		expect(left!.xAdvance).toBe(50);
+		expect(getKerning(lookup, 6, 7)).toBeNull();
+	}
+});

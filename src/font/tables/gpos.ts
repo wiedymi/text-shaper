@@ -461,6 +461,10 @@ function readPairSets(
 	return pairSets;
 }
 
+// A pair with no value fields still matches and suppresses later subtables.
+// Its dimensions are independent of the byte length of the font.
+const emptyAdvances = new Int16Array(0);
+
 function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 	const coverageOffset = reader.offset16();
 	const valueFormat1 = reader.uint16();
@@ -488,16 +492,20 @@ function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 	};
 	// The common kerning matrix needs only two bytes per cell. Switch to
 	// writable records on first public access so later edits stay visible.
-	if (valueFormat1 === ValueFormat.XAdvance && !valueFormat2) {
-		const advances = reader.int16Array(class1Count * class2Count);
+	if (!stride || (valueFormat1 === ValueFormat.XAdvance && !valueFormat2)) {
+		const advances = stride
+			? reader.int16Array(class1Count * class2Count)
+			: emptyAdvances;
 		return {
 			...table,
 			[classAdvances]: advances,
 			get class1Records() {
-				const rows = readClassRows(class1Count, class2Count, (index) => ({
-					value1: { xAdvance: advances[index]! },
-					value2: {},
-				}));
+				const rows = !stride
+					? emptyClassRows(class1Count, class2Count)
+					: readClassRows(class1Count, class2Count, (index) => ({
+							value1: { xAdvance: advances[index]! },
+							value2: {},
+						}));
 				this.class1Records = rows;
 				return rows;
 			},
@@ -517,6 +525,26 @@ function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 		value2: parseValueRecord(reader, valueFormat2),
 	}));
 	return { ...table, class1Records };
+}
+
+// Even a tiny table can declare 65,535 rows of 65,535 empty cells.
+// Create independent writable cells only for explicitly requested rows.
+function emptyClassRows(rows: number, columns: number): Class1Record[] {
+	return Array.from({ length: rows }, () => {
+		let cells: Class2Record[] | undefined;
+		return {
+			get class2Records() {
+				cells ??= Array.from({ length: columns }, () => ({
+					value1: {},
+					value2: {},
+				}));
+				return cells;
+			},
+			set class2Records(value: Class2Record[]) {
+				cells = value;
+			},
+		};
+	});
 }
 
 function readClassRows(
@@ -647,7 +675,7 @@ function classPair(
 	const matrix = table[classAdvances];
 	if (!matrix) return table.class1Records[row]?.class2Records[col];
 	if (row >= table.class1Count || col >= table.class2Count) return;
-	return matrix[row * table.class2Count + col];
+	return matrix === emptyAdvances ? 0 : matrix[row * table.class2Count + col];
 }
 
 export function getKerning(
