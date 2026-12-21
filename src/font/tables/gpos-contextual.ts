@@ -1,3 +1,7 @@
+import type {
+	ChainingContextSubtable as ChainingContextPosSubtable,
+	SequenceLookupRecord as PosLookupRecord,
+} from "../../layout/structures/chaining.ts";
 import {
 	type ClassDef,
 	parseClassDefAt,
@@ -6,21 +10,23 @@ import {
 	type Coverage,
 	parseCoverageAt,
 } from "../../layout/structures/coverage.ts";
-import {
-	parseChainingFormat3,
-	parseLookupRecords,
-} from "../../layout/structures/layout-common.ts";
+import { parseLookupRecords } from "../../layout/structures/layout-common.ts";
 import type { lastInput } from "../../layout/structures/lookup.ts";
 import type { SetDigest } from "../../layout/structures/set-digest.ts";
 import type { GlyphId, uint16 } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
 import type { GposLookup } from "./gpos.ts";
 
-/** Position lookup record - applies a lookup at a position */
-export interface PosLookupRecord {
-	sequenceIndex: uint16; // Position in input sequence
-	lookupListIndex: uint16; // Lookup to apply
-}
+export {
+	type ChainClassRule as PosChainClassRule,
+	type ChainingContextFormat1 as ChainingContextPosFormat1,
+	type ChainingContextFormat2 as ChainingContextPosFormat2,
+	type ChainingContextFormat3 as ChainingContextPosFormat3,
+	type ChainingContextSubtable as ChainingContextPosSubtable,
+	type ChainRule as PosChainRule,
+	parseChainingContext as parseChainingContextPos,
+	type SequenceLookupRecord as PosLookupRecord,
+} from "../../layout/structures/chaining.ts";
 
 /** Context positioning lookup (Type 7) */
 export interface ContextPosLookup extends GposLookup {
@@ -72,51 +78,6 @@ export interface ContextPosFormat3 {
 export interface ChainingContextPosLookup extends GposLookup {
 	type: 8;
 	subtables: ChainingContextPosSubtable[];
-}
-
-export type ChainingContextPosSubtable =
-	| ChainingContextPosFormat1
-	| ChainingContextPosFormat2
-	| ChainingContextPosFormat3;
-
-/** Format 1: Simple chaining context */
-export interface ChainingContextPosFormat1 {
-	format: 1;
-	coverage: Coverage;
-	chainRuleSets: (PosChainRule[] | null)[];
-}
-
-export interface PosChainRule {
-	backtrackSequence: GlyphId[];
-	inputSequence: GlyphId[]; // Excludes first glyph
-	lookaheadSequence: GlyphId[];
-	lookupRecords: PosLookupRecord[];
-}
-
-/** Format 2: Class-based chaining context */
-export interface ChainingContextPosFormat2 {
-	format: 2;
-	coverage: Coverage;
-	backtrackClassDef: ClassDef;
-	inputClassDef: ClassDef;
-	lookaheadClassDef: ClassDef;
-	chainClassRuleSets: (PosChainClassRule[] | null)[];
-}
-
-export interface PosChainClassRule {
-	backtrackClasses: uint16[];
-	inputClasses: uint16[]; // Excludes first class
-	lookaheadClasses: uint16[];
-	lookupRecords: PosLookupRecord[];
-}
-
-/** Format 3: Coverage-based chaining context */
-export interface ChainingContextPosFormat3 {
-	format: 3;
-	backtrackCoverages: Coverage[];
-	inputCoverages: Coverage[];
-	lookaheadCoverages: Coverage[];
-	lookupRecords: PosLookupRecord[];
 }
 
 export function parseContextPos(
@@ -236,148 +197,4 @@ function parseContextPosFormat3(reader: Reader): ContextPosFormat3 {
 	const lookupRecords = parseLookupRecords(reader, lookupCount);
 
 	return { format: 3, coverages, lookupRecords };
-}
-
-export function parseChainingContextPos(
-	reader: Reader,
-	subtableOffsets: number[],
-): ChainingContextPosSubtable[] {
-	const subtables: ChainingContextPosSubtable[] = [];
-
-	// Format 3 subtables can point at the same coverage in the lookup.
-	let shared: Map<number, Coverage> | undefined;
-	for (let i = 0; i < subtableOffsets.length; i++) {
-		const offset = subtableOffsets[i]!;
-		const r = reader.sliceFrom(offset);
-		const format = r.uint16();
-
-		switch (format) {
-			case 1:
-				subtables.push(parseChainingPosFormat1(r));
-				break;
-			case 2:
-				subtables.push(parseChainingPosFormat2(r));
-				break;
-			case 3:
-				if (subtableOffsets.length > 1) shared ??= new Map();
-				subtables.push(parseChainingFormat3(r, offset, shared));
-				break;
-		}
-	}
-
-	return subtables;
-}
-
-function parseChainingPosFormat1(reader: Reader): ChainingContextPosFormat1 {
-	const coverageOffset = reader.offset16();
-	const chainRuleSetCount = reader.uint16();
-	const chainRuleSetOffsets = reader.uint16Array(chainRuleSetCount);
-
-	const coverage = parseCoverageAt(reader, coverageOffset);
-	const chainRuleSets: (PosChainRule[] | null)[] = [];
-
-	for (let i = 0; i < chainRuleSetOffsets.length; i++) {
-		const crsOffset = chainRuleSetOffsets[i]!;
-		if (crsOffset === 0) {
-			chainRuleSets.push(null);
-			continue;
-		}
-
-		const crsReader = reader.sliceFrom(crsOffset);
-		const ruleCount = crsReader.uint16();
-		const ruleOffsets = crsReader.uint16Array(ruleCount);
-
-		const rules: PosChainRule[] = [];
-		for (let j = 0; j < ruleOffsets.length; j++) {
-			const ruleOffset = ruleOffsets[j]!;
-			const ruleReader = crsReader.sliceFrom(ruleOffset);
-
-			const backtrackCount = ruleReader.uint16();
-			const backtrackSequence = ruleReader.uint16List(backtrackCount);
-
-			const inputCount = ruleReader.uint16();
-			const inputSequence = ruleReader.uint16List(inputCount - 1);
-
-			const lookaheadCount = ruleReader.uint16();
-			const lookaheadSequence = ruleReader.uint16List(lookaheadCount);
-
-			const lookupCount = ruleReader.uint16();
-			const lookupRecords = parseLookupRecords(ruleReader, lookupCount);
-
-			rules.push({
-				backtrackSequence,
-				inputSequence,
-				lookaheadSequence,
-				lookupRecords,
-			});
-		}
-
-		chainRuleSets.push(rules);
-	}
-
-	return { format: 1, coverage, chainRuleSets };
-}
-
-function parseChainingPosFormat2(reader: Reader): ChainingContextPosFormat2 {
-	const coverageOffset = reader.offset16();
-	const backtrackClassDefOffset = reader.offset16();
-	const inputClassDefOffset = reader.offset16();
-	const lookaheadClassDefOffset = reader.offset16();
-	const chainClassRuleSetCount = reader.uint16();
-	const chainClassRuleSetOffsets = reader.uint16Array(chainClassRuleSetCount);
-
-	const coverage = parseCoverageAt(reader, coverageOffset);
-	const backtrackClassDef = parseClassDefAt(reader, backtrackClassDefOffset);
-	const inputClassDef = parseClassDefAt(reader, inputClassDefOffset);
-	const lookaheadClassDef = parseClassDefAt(reader, lookaheadClassDefOffset);
-
-	const chainClassRuleSets: (PosChainClassRule[] | null)[] = [];
-
-	for (let i = 0; i < chainClassRuleSetOffsets.length; i++) {
-		const ccrsOffset = chainClassRuleSetOffsets[i]!;
-		if (ccrsOffset === 0) {
-			chainClassRuleSets.push(null);
-			continue;
-		}
-
-		const ccrsReader = reader.sliceFrom(ccrsOffset);
-		const ruleCount = ccrsReader.uint16();
-		const ruleOffsets = ccrsReader.uint16Array(ruleCount);
-
-		const rules: PosChainClassRule[] = [];
-		for (let j = 0; j < ruleOffsets.length; j++) {
-			const ruleOffset = ruleOffsets[j]!;
-			const ruleReader = ccrsReader.sliceFrom(ruleOffset);
-
-			const backtrackCount = ruleReader.uint16();
-			const backtrackClasses = ruleReader.uint16List(backtrackCount);
-
-			const inputCount = ruleReader.uint16();
-			const inputClasses = ruleReader.uint16List(inputCount - 1);
-
-			const lookaheadCount = ruleReader.uint16();
-			const lookaheadClasses = ruleReader.uint16List(lookaheadCount);
-
-			const lookupCount = ruleReader.uint16();
-			const lookupRecords = parseLookupRecords(ruleReader, lookupCount);
-
-			rules.push({
-				backtrackClasses,
-				inputClasses,
-				lookaheadClasses,
-				lookupRecords,
-			});
-		}
-
-		chainClassRuleSets.push(rules);
-	}
-
-	return {
-		format: 2,
-		coverage,
-		backtrackClassDef,
-		inputClassDef,
-		lookaheadClassDef,
-		chainClassRuleSets,
-	};
 }

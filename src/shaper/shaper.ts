@@ -24,8 +24,6 @@ import {
 	type SinglePosLookup,
 } from "../font/tables/gpos.ts";
 import type {
-	ChainingContextPosFormat1,
-	ChainingContextPosFormat2,
 	ChainingContextPosLookup,
 	ContextPosFormat1,
 	ContextPosFormat2,
@@ -65,6 +63,7 @@ import {
 	type MorxRearrangementSubtable,
 	MorxSubtableType,
 } from "../font/tables/morx.ts";
+import { chainingRows } from "../layout/structures/chaining.ts";
 import type { ClassDef } from "../layout/structures/class-def.ts";
 import {
 	getMarkAttachmentType,
@@ -1779,7 +1778,10 @@ function matchChainingFormat1(
 	const coverageIndex = subtable.coverage.get(firstGlyph);
 	if (coverageIndex === null) return null;
 
-	const chainRuleSet = subtable.chainRuleSets[coverageIndex];
+	const sets = subtable[chainingRows];
+	const chainRuleSet = sets
+		? (sets.rows[coverageIndex] ?? sets.read(coverageIndex))
+		: subtable.chainRuleSets[coverageIndex];
 	if (!chainRuleSet) return null;
 
 	for (let r = 0; r < chainRuleSet.length; r++) {
@@ -1846,7 +1848,7 @@ function matchChainingFormat2(
 	font: Font,
 	buffer: GlyphBuffer,
 	startIndex: number,
-	subtable: ChainingContextFormat2 | ChainingContextPosFormat2,
+	subtable: ChainingContextFormat2,
 	lookupFlag: number,
 ): SequenceLookupRecord[] | null {
 	const firstGlyph = buffer.infos[startIndex]?.glyphId;
@@ -1854,7 +1856,10 @@ function matchChainingFormat2(
 	if (coverageIndex === null) return null;
 
 	const firstClass = subtable.inputClassDef.get(firstGlyph);
-	const chainClassRuleSet = subtable.chainClassRuleSets[firstClass];
+	const sets = subtable[chainingRows];
+	const chainClassRuleSet = sets
+		? (sets.rows[firstClass] ?? sets.read(firstClass))
+		: subtable.chainClassRuleSets[firstClass];
 	if (!chainClassRuleSet) return null;
 
 	// Every rule starts at the same preceding glyph after lookup filtering.
@@ -3124,13 +3129,7 @@ function applyChainingContextPosLookup(
 			let lookupRecords: PosLookupRecord[] | null = null;
 
 			if (subtable.format === 1) {
-				lookupRecords = matchChainingContextPosFormat1(
-					font,
-					buffer,
-					i,
-					subtable,
-					props,
-				);
+				lookupRecords = matchChainingFormat1(font, buffer, i, subtable, props);
 			} else if (subtable.format === 2) {
 				lookupRecords = matchChainingFormat2(font, buffer, i, subtable, props);
 			} else if (subtable.format === 3) {
@@ -3221,80 +3220,6 @@ function matchContextPosFormat2(
 		) {
 			return rule.lookupRecords;
 		}
-	}
-	return null;
-}
-
-/** Match Chaining Context Pos Format 1 - glyph-based rules */
-function matchChainingContextPosFormat1(
-	font: Font,
-	buffer: GlyphBuffer,
-	startIndex: number,
-	subtable: ChainingContextPosFormat1,
-	lookupFlag: number,
-): PosLookupRecord[] | null {
-	const firstGlyph = buffer.infos[startIndex]?.glyphId;
-	const coverageIndex = subtable.coverage.get(firstGlyph);
-	if (coverageIndex === null) return null;
-
-	const chainRuleSet = subtable.chainRuleSets[coverageIndex];
-	if (!chainRuleSet) return null;
-
-	for (let r = 0; r < chainRuleSet.length; r++) {
-		const rule = chainRuleSet[r]!;
-		// Check backtrack (reversed order, before startIndex)
-		if (
-			!matchGlyphSequenceBackward(
-				font,
-				buffer,
-				startIndex - 1,
-				rule.backtrackSequence,
-				lookupFlag,
-			)
-		) {
-			continue;
-		}
-
-		// Check input (excluding first glyph which is in coverage)
-		if (
-			!matchGlyphSequence(
-				font,
-				buffer,
-				startIndex + 1,
-				rule.inputSequence,
-				lookupFlag,
-			)
-		) {
-			continue;
-		}
-
-		// Find where input sequence ends
-		let inputEnd = startIndex + 1;
-		for (let i = 0; i < rule.inputSequence.length; i++) {
-			while (
-				inputEnd < buffer.infos.length &&
-				shouldSkipGlyph(font, buffer.infos[inputEnd]?.glyphId, lookupFlag)
-			) {
-				inputEnd++;
-			}
-			inputEnd++;
-		}
-
-		// Check lookahead
-		if (
-			!matchGlyphSequence(
-				font,
-				buffer,
-				inputEnd,
-				rule.lookaheadSequence,
-				lookupFlag,
-				true,
-			)
-		) {
-			continue;
-		}
-
-		return rule.lookupRecords;
 	}
 	return null;
 }
@@ -3650,7 +3575,7 @@ export const __testing = {
 	matchContextPosFormat1,
 	matchContextPosFormat2,
 	matchContextPosFormat3: matchContextFormat3,
-	matchChainingContextPosFormat1,
+	matchChainingContextPosFormat1: matchChainingFormat1,
 	matchChainingContextPosFormat2: matchChainingFormat2,
 	matchChainingContextPosFormat3: matchChainingFormat3,
 	matchGlyphSequence,
