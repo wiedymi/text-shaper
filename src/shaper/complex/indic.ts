@@ -895,7 +895,8 @@ function setSyllableMasks(
 	infos: GlyphInfo[],
 	syllable: Syllable,
 	index: number,
-): void {
+): boolean {
+	let hasPreBase = false;
 	// Mark syllable boundaries in mask
 	for (let j = syllable.start; j < syllable.end; j++) {
 		const info = infos[j];
@@ -970,6 +971,7 @@ function setSyllableMasks(
 				const matraPos = getMatraPosition(info.codepoint);
 				switch (matraPos) {
 					case MatraPosition.PreBase:
+						hasPreBase = true;
 						info.mask |= IndicFeatureMask.pref | IndicFeatureMask.pres;
 						break;
 					case MatraPosition.AboveBase:
@@ -990,6 +992,11 @@ function setSyllableMasks(
 			}
 		}
 	}
+	return (
+		hasPreBase ||
+		syllable.hasReph ||
+		infos[syllable.end - 1]?.codepoint === 0x200c
+	);
 }
 
 /**
@@ -1022,8 +1029,9 @@ export function shapeIndic(infos: GlyphInfo[], mergeClusters: boolean): void {
 		afterFinalHalant =
 			infos[syllable.end]?.codepoint === 0x930 &&
 			endsInHalant(infos, syllable.end);
-		setSyllableMasks(infos, syllable, index++);
-		if (syllable.end > start + 1)
+		// Only a pre-base sign, reph or final non-joiner can change glyph order.
+		const moves = setSyllableMasks(infos, syllable, index++);
+		if (moves && syllable.end > start + 1)
 			reorderSyllable(infos, syllable, preBase, mergeClusters);
 		start = syllable.end;
 	}
