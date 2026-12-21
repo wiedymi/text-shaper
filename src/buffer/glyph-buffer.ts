@@ -256,13 +256,17 @@ export class GlyphBuffer {
 		if (!deleted) return;
 		// Everything before the first deletion is already in place.
 		let writeIdx = deleted.indexOf(1);
+		// Fresh shaping runs compact glyphs before allocating positions.
+		const positions = this.positions;
+		const hasPositions = positions.length > 0;
 		for (let readIdx = writeIdx + 1; readIdx < this.infos.length; readIdx++) {
 			if (deleted[readIdx]) continue;
 			this.infos[writeIdx] = this.infos[readIdx];
-			this.positions[writeIdx++] = this.positions[readIdx];
+			if (hasPositions) positions[writeIdx] = positions[readIdx];
+			writeIdx++;
 		}
 		this.infos.length = writeIdx;
-		this.positions.length = writeIdx;
+		if (hasPositions) positions.length = writeIdx;
 		this._deleted = null;
 	}
 

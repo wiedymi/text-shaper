@@ -19,10 +19,14 @@ function hasAnyMarks(infos: GlyphInfo[]): boolean {
 			if (cp >= 0x0300 && cp < 0x0370) return true; // Latin combining
 			continue;
 		}
+		// Above Kana, this fallback checks only the Combining Half Marks block.
+		if (cp >= 0x309b) {
+			if (cp >= 0xfe20 && cp < 0xfe30) return true;
+			continue;
+		}
 		if (cp >= 0x1e00) {
 			if (cp >= 0x302a && cp < 0x3030) return true; // Hangul combining
-			if (cp >= 0x3099 && cp < 0x309b) return true; // Kana voicing
-			if (cp >= 0xfe20 && cp < 0xfe30) return true; // Combining Half Marks
+			if (cp >= 0x3099) return true; // Kana voicing
 			continue;
 		}
 		if (cp >= 0x0591 && cp < 0x05c8) return true; // Hebrew

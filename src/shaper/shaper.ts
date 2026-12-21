@@ -687,9 +687,6 @@ function mapFresh(
 	const cmap =
 		length && font.glyphId === defaultGlyphId ? font.cmap.bestSubtable : null;
 	const infos = new Array<GlyphInfo>(length);
-	// Substitutions move or remove slots. Fill the records only once the
-	// surviving glyphs and their advances are known.
-	const positions = new Array<GlyphPosition>(length);
 	for (let i = 0; i < length; i++) {
 		const cp = input.codepoints[i]!;
 		if (cp >= 0xfe00) mayHaveSelectors = true;
@@ -701,7 +698,6 @@ function mapFresh(
 		};
 	}
 	glyphBuffer.infos = infos;
-	glyphBuffer.positions = positions;
 	return mayHaveSelectors;
 }
 
@@ -2167,8 +2163,10 @@ function initializePositions(
 	reuse: boolean,
 ): boolean {
 	const infos = buffer.infos;
-	const positions = buffer.positions;
 	const len = infos.length;
+	// Fresh buffers only need positions for glyphs that survived substitution.
+	if (!reuse) buffer.positions = new Array<GlyphPosition>(len);
+	const positions = buffer.positions;
 	const font = face.font;
 	if (!len) {
 		// Preserve required-table validation even if substitutions removed every glyph.

@@ -393,3 +393,14 @@ test("two-glyph ligatures still check feature masks and syllable boundaries", ()
 	expect(match(1, false)).toEqual([1, 2]);
 	expect(match(0, true)).toEqual([1, 2]);
 });
+
+test("compaction can precede positioning without creating empty slots", () => {
+	const buffer = new GlyphBuffer();
+	buffer.initFromCodepoints([1, 2, 3], [0, 1, 2], (cp) => cp);
+	buffer.positions.length = 0;
+	buffer.markDeleted(1);
+	buffer.compact();
+	expect(buffer.infos.map((info) => info.glyphId)).toEqual([1, 3]);
+	expect(buffer.positions).toEqual([]);
+	expect(buffer.hasPendingDeletions()).toBe(false);
+});

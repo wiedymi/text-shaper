@@ -53,3 +53,19 @@ test.skipIf(!(await Bun.file(path).exists()))(
 		expect(out.infos.map((g) => g.cluster)).toEqual([0, 0]);
 	},
 );
+
+test("fallback retains Kana voicing and both ends of the combining half marks", () => {
+	const font = {
+		gdef: null,
+		unitsPerEm: 1000,
+		advanceWidth: () => 500,
+	} as unknown as Font;
+	for (const cp of [0x3099, 0x309a, 0x309b, 0xfe1f, 0xfe20, 0xfe2f, 0xfe30]) {
+		const buffer = new GlyphBuffer();
+		buffer.initFromCodepoints([0x304b, cp], [0, 1], (c) => c);
+		buffer.positions[1]!.xAdvance = 500;
+		applyFallbackMarkPositioning(font, buffer.infos, buffer.positions);
+		const mark = cp <= 0x309a || (cp >= 0xfe20 && cp <= 0xfe2f);
+		expect(buffer.positions[1]!.xAdvance).toBe(mark ? 0 : 500);
+	}
+});
