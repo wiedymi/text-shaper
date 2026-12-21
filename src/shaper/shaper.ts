@@ -245,12 +245,11 @@ function precomputeSkipMarkers(
 		return markers;
 	}
 
-	const classes = gdef.glyphClassDef;
 	for (let i = 0; i < buffer.infos.length; i++) {
 		const info = buffer.infos[i];
 		if (!info) continue;
 		const id = info.glyphId;
-		if (skipClass(gdef, id, classes.get(id), lookupFlag)) markers[i] = 1;
+		if (skipClass(gdef, id, lookupFlag)) markers[i] = 1;
 	}
 
 	return markers;
@@ -1311,6 +1310,7 @@ function applyLigatureSubstLookup(
 	const { subtables, digest } = lookup;
 	const slots = digest.glyphSlots;
 	const props = lookupProps(lookup);
+	const gdef = filteringGdef(font, props);
 	// Match only components required by a covered ligature. Keep indices as
 	// numbers so that a long paragraph cannot wrap a 16-bit scratch index.
 	nextGlyph: for (
@@ -1325,7 +1325,7 @@ function applyLigatureSubstLookup(
 			!(slots
 				? mayHaveGlyph(slots, info.glyphId)
 				: digest.mayHave(info.glyphId)) ||
-			(props && shouldSkipGlyph(font, info.glyphId, props))
+			(gdef && skipClass(gdef, info.glyphId, props))
 		)
 			continue;
 		for (let si = 0; si < subtables.length; si++) {
@@ -1341,7 +1341,7 @@ function applyLigatureSubstLookup(
 			while (
 				first < len &&
 				(buffer.isDeleted(first) ||
-					(props && shouldSkipGlyph(font, infos[first]!.glyphId, props)))
+					(gdef && skipClass(gdef, infos[first]!.glyphId, props)))
 			)
 				first++;
 			const next = infos[first];
@@ -1363,7 +1363,7 @@ function applyLigatureSubstLookup(
 									infos[end]!.codepoint === 0x200d &&
 									infos[end]!.glyphId !== id &&
 									isHiddenControl(font, infos[end]!)) ||
-								(props && shouldSkipGlyph(font, infos[end]!.glyphId, props)))
+								(gdef && skipClass(gdef, infos[end]!.glyphId, props)))
 						)
 							end++;
 						if (end >= len || infos[end]?.glyphId !== id) continue nextLigature;
@@ -1398,7 +1398,7 @@ function applyLigatureSubstLookup(
 				for (let j = i + 1; j < end; j++) {
 					if (buffer.isDeleted(j)) continue;
 					if (
-						(props && shouldSkipGlyph(font, infos[j]!.glyphId, props)) ||
+						(gdef && skipClass(gdef, infos[j]!.glyphId, props)) ||
 						(autoJoiner &&
 							infos[j]!.codepoint === 0x200d &&
 							infos[j]!.glyphId !== ligature.componentGlyphIds[component] &&
@@ -1439,6 +1439,7 @@ function applyContextSubstLookup(
 	featureMask = 0,
 ): void {
 	const props = lookupProps(lookup);
+	const gdef = filteringGdef(font, props);
 	const infos = buffer.infos;
 
 	const digest = lookup.digest;
@@ -1458,7 +1459,7 @@ function applyContextSubstLookup(
 			buffer.isDeleted(i)
 		)
 			continue;
-		if (props && shouldSkipGlyph(font, info.glyphId, props)) continue;
+		if (gdef && skipClass(gdef, info.glyphId, props)) continue;
 
 		const subtables = indexMap
 			? applicable(indexMap, lookup, info.glyphId)
@@ -1547,6 +1548,7 @@ function applyChainingContextSubstLookup(
 	featureMask = 0,
 ): void {
 	const props = lookupProps(lookup);
+	const gdef = filteringGdef(font, props);
 	const infos = buffer.infos;
 
 	const { digest, subtables: all } = lookup;
@@ -1561,7 +1563,7 @@ function applyChainingContextSubstLookup(
 			!(slots
 				? mayHaveGlyph(slots, info.glyphId)
 				: digest.mayHave(info.glyphId)) ||
-			(props && shouldSkipGlyph(font, info.glyphId, props)) ||
+			(gdef && skipClass(gdef, info.glyphId, props)) ||
 			buffer.isDeleted(i)
 		)
 			continue;
@@ -2664,11 +2666,7 @@ function applyPairPosLookup(
 		const startsPair = digest.mayHave(info.glyphId);
 		if (left < 0 && !startsPair) continue;
 		if (info.codepoint === 0x200c || info.codepoint === 0x200d) continue;
-		if (gdef) {
-			const id = info.glyphId;
-			const cls = gdef.glyphClassDef.get(id);
-			if (skipClass(gdef, id, cls, props)) continue;
-		}
+		if (gdef && skipClass(gdef, info.glyphId, props)) continue;
 		if (left >= 0) {
 			const glyphId = infos[left]!.glyphId;
 			applyKerningDirect(
@@ -3145,6 +3143,7 @@ function applyChainingContextPosLookup(
 	attachments?: MarkAttachments,
 ): void {
 	const props = lookupProps(lookup);
+	const gdef = filteringGdef(font, props);
 	const infos = buffer.infos;
 
 	const { digest, subtables: all } = lookup;
@@ -3156,7 +3155,7 @@ function applyChainingContextPosLookup(
 		if (!info) continue;
 		// Fast digest check before expensive Coverage lookup
 		if (!digest.mayHave(info.glyphId)) continue;
-		if (props && shouldSkipGlyph(font, info.glyphId, props)) continue;
+		if (gdef && skipClass(gdef, info.glyphId, props)) continue;
 
 		const subtables = indexMap
 			? applicable(indexMap, lookup, info.glyphId)
@@ -3462,22 +3461,21 @@ function shouldSkipGlyph(
 	glyphId: GlyphId,
 	lookupFlag: number,
 ): boolean {
-	// Fast path: if no ignore flags are set, nothing to skip
-	// This avoids GDEF lookup for the common case of lookupFlag === 0
-	if ((lookupFlag & 0xff1e) === 0) return false;
+	const gdef = filteringGdef(font, lookupFlag);
+	return gdef ? skipClass(gdef, glyphId, lookupFlag) : false;
+}
 
-	const gdef = font.gdef;
-	if (!gdef) return false;
-
-	return skipClass(gdef, glyphId, getGlyphClass(gdef, glyphId), lookupFlag);
+// Only ignore flags, mark filters and attachment types need glyph classes.
+function filteringGdef(font: Font, props: number) {
+	return props & 0xff1e ? font.gdef : null;
 }
 
 function skipClass(
 	gdef: GdefTable,
 	glyphId: GlyphId,
-	glyphClass: number,
 	lookupFlag: number,
 ): boolean {
+	const glyphClass = gdef.glyphClassDef.get(glyphId);
 	if (
 		lookupFlag & LookupFlag.IgnoreBaseGlyphs &&
 		glyphClass === GlyphClass.Base

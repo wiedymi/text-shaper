@@ -61,24 +61,42 @@ export class ClassDef {
 	static [fromRanges](ranges: ArrayLike<number>): ClassDef {
 		if (!ranges.length) return ClassDef.empty();
 		const first = ranges[0]!;
+		const last = ranges[ranges.length - 2]!;
+		const span = last - first + 1;
+		// Every valid range covers at least one glyph. If that lower bound
+		// already guarantees a dense index, fill it during validation.
+		const limit = 10000;
+		const maxExpansion = 12;
+		let values =
+			span > 0 && span <= limit && span <= (ranges.length / 3) * maxExpansion
+				? new Uint16Array(span)
+				: null;
 		let end = first - 1,
 			covered = 0;
 		for (let i = 0; i < ranges.length; i += 3) {
 			const start = ranges[i]!;
-			if (start <= end || ranges[i + 1]! < start)
+			const stop = ranges[i + 1]!;
+			if (start <= end || stop < start || stop > last)
 				throw new Error("Invalid ClassDef range order");
-			end = ranges[i + 1]!;
-			covered += end - start + 1;
-		}
-		const span = end - first + 1;
-		if (span > 10000 || span > covered * 12)
-			return new ClassDef(0, null, ranges);
-		const values = new Uint16Array(span);
-		for (let i = 0; i < ranges.length; i += 3) {
-			const last = ranges[i + 1]! - first;
+			end = stop;
+			if (!values) {
+				covered += stop - start + 1;
+				continue;
+			}
 			const value = ranges[i + 2]!;
-			for (let glyph = ranges[i]! - first; glyph <= last; glyph++)
+			for (let glyph = start - first; glyph <= stop - first; glyph++)
 				values[glyph] = value;
+		}
+		if (!values) {
+			if (span > limit || span > covered * maxExpansion)
+				return new ClassDef(0, null, ranges);
+			values = new Uint16Array(span);
+			for (let i = 0; i < ranges.length; i += 3) {
+				const stop = ranges[i + 1]! - first;
+				const value = ranges[i + 2]!;
+				for (let glyph = ranges[i]! - first; glyph <= stop; glyph++)
+					values[glyph] = value;
+			}
 		}
 		return new ClassDef(first, values, ranges);
 	}

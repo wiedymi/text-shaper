@@ -33,6 +33,18 @@ test("class zero distinguishes explicit entries from gaps when enumerating glyph
 	expect(table.glyphsInClass(65535)).toEqual([65529, 65530, 65531]);
 });
 
+test("class ranges validate the final bound and keep wide dense runs intact", () => {
+	const first = { startGlyphId: 10, endGlyphId: 100, classValue: 65535 };
+	const last = { startGlyphId: 200, endGlyphId: 210, classValue: 3 };
+	const table = ClassDef.format2([first, last]);
+	expect([10, 100, 101, 199, 200, 210, 211].map((id) => table.get(id))).toEqual([
+		65535, 65535, 0, 0, 3, 3, 0,
+	]);
+	expect(() =>
+		ClassDef.format2([first, { ...last, startGlyphId: 11, endGlyphId: 12 }]),
+	).toThrow();
+});
+
 test("sparse class lookup covers both limits and rejects overlapping ranges", () => {
 	const low = { startGlyphId: 0, endGlyphId: 1, classValue: 7 };
 	const high = { startGlyphId: 65535, endGlyphId: 65535, classValue: 8 };
