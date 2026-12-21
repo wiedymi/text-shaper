@@ -2647,14 +2647,17 @@ function applyPairPosLookup(
 		return;
 	}
 
-	// Each position is visited once. Filter as we advance instead of
-	// allocating and filling a second array for every pair lookup.
+	// A glyph needs filtering only if it can start a pair or finish one.
+	// Skipped glyphs leave a pending pair open. An eligible glyph ends it
+	// even if it cannot start another pair.
 	const props = lookupProps(lookup);
 	const gdef = props ? font.gdef : null;
 	const classes = gdef ? classesForFont(font) : _emptyGlyphClassCache;
 	let left = -1;
 	for (let right = 0; right < len; right++) {
 		const info = infos[right]!;
+		const startsPair = digest.mayHave(info.glyphId);
+		if (left < 0 && !startsPair) continue;
 		if (info.codepoint === 0x200c || info.codepoint === 0x200d) continue;
 		if (gdef) {
 			const id = info.glyphId;
@@ -2665,16 +2668,15 @@ function applyPairPosLookup(
 		}
 		if (left >= 0) {
 			const glyphId = infos[left]!.glyphId;
-			if (digest.mayHave(glyphId))
-				applyKerningDirect(
-					lookup,
-					glyphId,
-					info.glyphId,
-					positions[left]!,
-					positions[right]!,
-				);
+			applyKerningDirect(
+				lookup,
+				glyphId,
+				info.glyphId,
+				positions[left]!,
+				positions[right]!,
+			);
 		}
-		left = right;
+		left = startsPair ? right : -1;
 	}
 }
 

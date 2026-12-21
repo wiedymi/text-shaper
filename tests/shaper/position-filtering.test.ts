@@ -136,3 +136,36 @@ test("cursive attachment skips ligatures even when no marks are present", () => 
 	);
 	expect(buffer.positions.map((p) => p.yOffset)).toEqual([0, 0, 12]);
 });
+
+test("an uncovered base ends a pair while an ignored ligature keeps it open", () => {
+	// 4 cannot start a pair. It interrupts 1–3, but it can finish 3–4.
+	const { font, buffer, coverage } = run([4, 1, 2, 4, 3, 1, 2, 3, 2, 4]);
+	const digest = new SetDigest();
+	digest.addCoverage(coverage);
+	__testing.applyPairPosLookup(
+		font,
+		buffer,
+		{
+			type: GposLookupType.Pair,
+			flag: LookupFlag.IgnoreLigatures,
+			digest,
+			subtables: [
+				{
+					format: 1,
+					coverage,
+					valueFormat1: 4,
+					valueFormat2: 0,
+					pairSets: [3, 4, 4].map((secondGlyph) => ({
+						pairValueRecords: [
+							{ secondGlyph, value1: { xAdvance: -5 }, value2: {} },
+						],
+					})),
+				},
+			],
+		},
+		false,
+	);
+	expect(buffer.positions.map((p) => p.xAdvance)).toEqual([
+		0, 0, 0, 0, 0, -5, 0, -5, 0, 0,
+	]);
+});
