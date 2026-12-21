@@ -969,12 +969,19 @@ function applyGsub(
 		// Short runs use coarse masks. Probe the lookup's wider filter before
 		// decoding a possible match. Cap this extra scan at eight glyphs.
 		if (infos.length <= 8 && filter.glyphSlots) {
+			const slots = filter.glyphSlots;
+			const mask = entry.featureMask;
 			let n = 0;
-			while (
-				n < infos.length &&
-				!maySubstitute(infos[n]!, filter, entry.featureMask ?? 0)
-			)
-				n++;
+			// Unrestricted lookups only need the glyph ID.
+			if (!mask) {
+				while (n < infos.length && !mayHaveGlyph(slots, infos[n]!.glyphId)) n++;
+			} else {
+				while (n < infos.length) {
+					const info = infos[n]!;
+					if (mayHaveGlyph(slots, info.glyphId) && info.mask & mask) break;
+					n++;
+				}
+			}
 			if (n === infos.length) continue;
 		}
 		if (entry.lookup.type === GsubLookupType.Context) {
