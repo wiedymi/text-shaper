@@ -12,8 +12,8 @@ import {
 } from "../../layout/structures/device.ts";
 import {
 	type FeatureList,
-	LookupFlag,
 	parseFeatureList,
+	parseLookupHeader,
 	parseScriptList,
 	type ScriptList,
 } from "../../layout/structures/layout-common.ts";
@@ -230,19 +230,8 @@ export function parseGpos(reader: Reader): GposTable {
 }
 
 function parseGposLookup(reader: Reader): AnyGposLookup | null {
-	const lookupType = reader.uint16();
-	const lookupFlag = reader.uint16();
-	const subtableCount = reader.uint16();
-	const typedOffsets = reader.uint16Array(subtableCount);
-	const subtableOffsets = new Array(typedOffsets.length);
-	for (let i = 0; i < typedOffsets.length; i++)
-		subtableOffsets[i] = typedOffsets[i];
-
-	let markFilteringSet: uint16 | undefined;
-	if (lookupFlag & LookupFlag.UseMarkFilteringSet) {
-		markFilteringSet = reader.uint16();
-	}
-
+	const { lookupType, lookupFlag, subtableOffsets, markFilteringSet } =
+		parseLookupHeader(reader);
 	const baseProps = { flag: lookupFlag, markFilteringSet };
 
 	// Helper to build digest from subtables with coverage

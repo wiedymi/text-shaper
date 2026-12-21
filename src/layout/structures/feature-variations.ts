@@ -1,5 +1,6 @@
 import type { Reader } from "../../font/binary/reader.ts";
 import type { Tag, uint16, uint32 } from "../../types.ts";
+import { parseFeature } from "./layout-common.ts";
 
 /**
  * FeatureVariations table
@@ -161,20 +162,9 @@ function parseFeatureTableSubstitution(
 	for (let i = 0; i < substitutionRecords.length; i++) {
 		const record = substitutionRecords[i]!;
 		const featureReader = reader.sliceFrom(record.offset);
-		const featureParamsOffset = featureReader.offset16();
-		const lookupIndexCount = featureReader.uint16();
-		const uint16Array = featureReader.uint16Array(lookupIndexCount);
-		const lookupListIndices: uint16[] = new Array(lookupIndexCount);
-		for (let j = 0; j < lookupIndexCount; j++) {
-			lookupListIndices[j] = uint16Array[j]!;
-		}
-
 		substitutions.push({
 			featureIndex: record.featureIndex,
-			alternateFeature: {
-				featureParamsOffset,
-				lookupListIndices,
-			},
+			alternateFeature: parseFeature(featureReader),
 		});
 	}
 

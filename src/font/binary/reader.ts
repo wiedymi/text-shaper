@@ -22,18 +22,11 @@ export class Reader {
 	private pos: number;
 
 	constructor(buffer: ArrayBuffer | DataView, offset = 0, length?: number) {
-		if (buffer instanceof ArrayBuffer) {
-			this.data = new DataView(buffer);
-			this.start = offset;
-			this.end = length !== undefined ? offset + length : buffer.byteLength;
-		} else {
-			this.data = buffer;
-			this.start = buffer.byteOffset + offset;
-			this.end =
-				length !== undefined
-					? this.start + length
-					: buffer.byteOffset + buffer.byteLength;
-		}
+		// DataView accessors take offsets relative to the view. Only bytes()
+		// needs the underlying ArrayBuffer offset.
+		this.data = buffer instanceof DataView ? buffer : new DataView(buffer);
+		this.start = offset;
+		this.end = length === undefined ? this.data.byteLength : offset + length;
 		this.pos = this.start;
 	}
 
@@ -268,6 +261,7 @@ export class Reader {
 
 	/** Get raw bytes as Uint8Array (zero-copy view) */
 	bytes(length: number): Uint8Array {
+		this.ensureRemaining(length);
 		const result = new Uint8Array(
 			this.data.buffer,
 			this.data.byteOffset + this.pos,

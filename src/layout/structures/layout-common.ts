@@ -139,15 +139,20 @@ function parseScript(reader: Reader): Script {
 	};
 }
 
+// Feature indices, offsets and glyph sequences are plain arrays in the
+// parsed tables. Read into their final storage after checking the full span.
+export function readUint16List(reader: Reader, count: number): uint16[] {
+	reader.ensureRemaining(count * 2);
+	const values = new Array<uint16>(count);
+	for (let i = 0; i < count; i++) values[i] = reader.uint16();
+	return values;
+}
+
 function parseLangSys(reader: Reader): LangSys {
 	const _lookupOrderOffset = reader.offset16(); // Reserved, always 0
 	const requiredFeatureIndex = reader.uint16();
 	const featureIndexCount = reader.uint16();
-	const uint16Array = reader.uint16Array(featureIndexCount);
-	const featureIndices: uint16[] = new Array(featureIndexCount);
-	for (let i = 0; i < featureIndexCount; i++) {
-		featureIndices[i] = uint16Array[i]!;
-	}
+	const featureIndices = readUint16List(reader, featureIndexCount);
 
 	return {
 		requiredFeatureIndex,
@@ -181,14 +186,10 @@ export function parseFeatureList(reader: Reader): FeatureList {
 	return { features };
 }
 
-function parseFeature(reader: Reader): Feature {
+export function parseFeature(reader: Reader): Feature {
 	const featureParamsOffset = reader.offset16();
 	const lookupIndexCount = reader.uint16();
-	const uint16Array = reader.uint16Array(lookupIndexCount);
-	const lookupListIndices: uint16[] = new Array(lookupIndexCount);
-	for (let i = 0; i < lookupIndexCount; i++) {
-		lookupListIndices[i] = uint16Array[i]!;
-	}
+	const lookupListIndices = readUint16List(reader, lookupIndexCount);
 
 	return {
 		featureParamsOffset,
@@ -211,18 +212,16 @@ export function parseLookupHeaders(reader: Reader): LookupHeader[] {
 	return headers;
 }
 
-function parseLookupHeader(reader: Reader): LookupHeader {
+export function parseLookupHeader(reader: Reader): LookupHeader {
+	reader.ensureRemaining(6);
 	const lookupType = reader.uint16();
 	const lookupFlag = reader.uint16();
 	const subtableCount = reader.uint16();
-	const uint16Array = reader.uint16Array(subtableCount);
-	const subtableOffsets: uint16[] = new Array(subtableCount);
-	for (let i = 0; i < subtableCount; i++) {
-		subtableOffsets[i] = uint16Array[i]!;
-	}
+	const subtableOffsets = readUint16List(reader, subtableCount);
 
 	let markFilteringSet: uint16 | undefined;
 	if (lookupFlag & LookupFlag.UseMarkFilteringSet) {
+		reader.ensureRemaining(2);
 		markFilteringSet = reader.uint16();
 	}
 

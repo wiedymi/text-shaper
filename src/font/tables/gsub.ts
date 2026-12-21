@@ -4,9 +4,10 @@ import {
 } from "../../layout/structures/coverage.ts";
 import {
 	type FeatureList,
-	LookupFlag,
 	parseFeatureList,
+	parseLookupHeader,
 	parseScriptList,
+	readUint16List,
 	type ScriptList,
 } from "../../layout/structures/layout-common.ts";
 import { SetDigest } from "../../layout/structures/set-digest.ts";
@@ -187,19 +188,8 @@ function parseGsubLookup(
 	_lookupListReader: Reader,
 	_lookupOffset: number,
 ): AnyGsubLookup | null {
-	const lookupType = reader.uint16();
-	const lookupFlag = reader.uint16();
-	const subtableCount = reader.uint16();
-	const typedOffsets = reader.uint16Array(subtableCount);
-	const subtableOffsets = new Array(typedOffsets.length);
-	for (let i = 0; i < typedOffsets.length; i++)
-		subtableOffsets[i] = typedOffsets[i];
-
-	let markFilteringSet: uint16 | undefined;
-	if (lookupFlag & LookupFlag.UseMarkFilteringSet) {
-		markFilteringSet = reader.uint16();
-	}
-
+	const { lookupType, lookupFlag, subtableOffsets, markFilteringSet } =
+		parseLookupHeader(reader);
 	const baseProps = { flag: lookupFlag, markFilteringSet };
 
 	// Helper to build digest from subtables with coverage
@@ -331,10 +321,7 @@ function parseSingleSubst(
 		} else if (format === 2) {
 			const coverageOffset = r.offset16();
 			const glyphCount = r.uint16();
-			const typedIds = r.uint16Array(glyphCount);
-			const substituteGlyphIds = new Array(typedIds.length);
-			for (let j = 0; j < typedIds.length; j++)
-				substituteGlyphIds[j] = typedIds[j];
+			const substituteGlyphIds = readUint16List(r, glyphCount);
 			const coverage = parseCoverageAt(r, coverageOffset);
 			subtables.push({ format: 2, coverage, substituteGlyphIds });
 		}
@@ -366,9 +353,7 @@ function parseMultipleSubst(
 				const seqOffset = sequenceOffsets[j]!;
 				const seqReader = r.sliceFrom(seqOffset);
 				const glyphCount = seqReader.uint16();
-				const typedSeq = seqReader.uint16Array(glyphCount);
-				const seq = new Array(typedSeq.length);
-				for (let k = 0; k < typedSeq.length; k++) seq[k] = typedSeq[k];
+				const seq = readUint16List(seqReader, glyphCount);
 				sequences.push(seq);
 			}
 
@@ -402,9 +387,7 @@ function parseAlternateSubst(
 				const altOffset = alternateSetOffsets[j]!;
 				const altReader = r.sliceFrom(altOffset);
 				const glyphCount = altReader.uint16();
-				const typedAlts = altReader.uint16Array(glyphCount);
-				const alts = new Array(typedAlts.length);
-				for (let k = 0; k < typedAlts.length; k++) alts[k] = typedAlts[k];
+				const alts = readUint16List(altReader, glyphCount);
 				alternateSets.push(alts);
 			}
 
@@ -446,10 +429,10 @@ function parseLigatureSubst(
 					const ligReader = setReader.sliceFrom(ligOffset);
 					const ligatureGlyph = ligReader.uint16();
 					const componentCount = ligReader.uint16();
-					const typedComps = ligReader.uint16Array(componentCount - 1);
-					const componentGlyphIds = new Array(typedComps.length);
-					for (let m = 0; m < typedComps.length; m++)
-						componentGlyphIds[m] = typedComps[m];
+					const componentGlyphIds = readUint16List(
+						ligReader,
+						componentCount - 1,
+					);
 					ligatures.push({ ligatureGlyph, componentGlyphIds });
 				}
 
@@ -484,10 +467,7 @@ function parseReverseChainingSingleSubst(
 			const lookaheadCoverageOffsets = r.uint16Array(lookaheadCount);
 
 			const glyphCount = r.uint16();
-			const typedIds = r.uint16Array(glyphCount);
-			const substituteGlyphIds = new Array(typedIds.length);
-			for (let j = 0; j < typedIds.length; j++)
-				substituteGlyphIds[j] = typedIds[j];
+			const substituteGlyphIds = readUint16List(r, glyphCount);
 
 			const coverage = parseCoverageAt(r, coverageOffset);
 

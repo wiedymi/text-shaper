@@ -306,3 +306,19 @@ describe("Reader", () => {
 		});
 	});
 });
+
+test("slice offsets are relative to a nonzero DataView, including raw bytes", () => {
+	const bytes = new Uint8Array([0xaa, 0xbb, 0xcc, 0, 2, 0, 3, 0xdd, 0xee]);
+	const reader = new Reader(new DataView(bytes.buffer, 2, 5), 1);
+	expect(reader.uint16()).toBe(2);
+	const nested = reader.sliceFrom(1).slice(1, 2);
+	expect(nested.uint16()).toBe(3);
+	expect([...reader.bytes(2)]).toEqual([0, 3]);
+	expect(reader.remaining).toBe(0);
+});
+
+test("raw bytes cannot cross the end of a font table", () => {
+	const reader = new Reader(createBuffer(1, 2, 3, 4), 1, 2);
+	expect(() => reader.bytes(3)).toThrow();
+	expect(reader.offset).toBe(0);
+});

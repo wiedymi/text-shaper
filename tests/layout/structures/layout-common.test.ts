@@ -725,3 +725,13 @@ describe("getFeature", () => {
 		expect(result).toBeNull();
 	});
 });
+
+test("lookup offsets must fit in the owning table", () => {
+	const bytes = createBuffer(0, 1, 0, 4, 0, 1, 0, 0, 0, 2, 0, 12, 0, 18);
+	expect(() => parseLookupHeaders(new Reader(bytes, 0, 12))).toThrow();
+});
+
+test("the optional mark filtering set must stay inside the lookup", () => {
+	const bytes = createBuffer(0, 1, 0, 4, 0, 1, 0, 16, 0, 0, 0, 3);
+	expect(() => parseLookupHeaders(new Reader(bytes, 0, 10))).toThrow();
+});
