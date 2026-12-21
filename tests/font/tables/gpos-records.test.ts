@@ -12,7 +12,7 @@ import {
 } from "../../../src/font/tables/gpos-mark.ts";
 import { parseChainingContextSubst } from "../../../src/font/tables/gsub-contextual.ts";
 import { parseChainingContextPos } from "../../../src/font/tables/gpos-contextual.ts";
-import { parseGdef } from "../../../src/font/tables/gdef.ts";
+import { markSetCoverage, parseGdef } from "../../../src/font/tables/gdef.ts";
 import { expect, test } from "bun:test";
 import { Reader } from "../../../src/font/binary/reader.ts";
 import {
@@ -323,4 +323,7 @@ test("GDEF mark filtering only reads the set when queried and retries after erro
 	expect(table.markGlyphSets!.has(0, 5)).toBe(true);
 	expect(table.markGlyphSets!.has(0, 9)).toBe(true);
 	expect(table.markGlyphSets!.has(1, 9)).toBe(false);
+	expect(table.markGlyphSets![markSetCoverage]?.(0)?.covers(5)).toBe(true);
+	table.markGlyphSets!.has = () => false;
+	expect(table.markGlyphSets![markSetCoverage]?.(0)).toBeUndefined();
 });

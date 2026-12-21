@@ -9,7 +9,11 @@ import { GlyphBuffer } from "../buffer/glyph-buffer.ts";
 import type { UnicodeBuffer } from "../buffer/unicode-buffer.ts";
 import { Face } from "../font/face.ts";
 import { Font, packedMetrics, packedWidth } from "../font/font.ts";
-import { type GdefTable, getGlyphClass } from "../font/tables/gdef.ts";
+import {
+	type GdefTable,
+	getGlyphClass,
+	markSetCoverage,
+} from "../font/tables/gdef.ts";
 import {
 	type AnyGposLookup,
 	applyKerningDirect,
@@ -65,6 +69,7 @@ import {
 } from "../font/tables/morx.ts";
 import { chainingRows } from "../layout/structures/chaining.ts";
 import type { ClassDef } from "../layout/structures/class-def.ts";
+import type { Coverage } from "../layout/structures/coverage.ts";
 import {
 	getMarkAttachmentType,
 	LookupFlag,
@@ -2239,9 +2244,13 @@ function applyGpos(
 		if (!bufferDigest.mayIntersect(entry.lookup.digest)) continue;
 		// Short runs only have the coarse buffer filter. Check actual IDs
 		// before decoding the positioning rules. A final glyph cannot start a pair.
-		if (len <= 8 && entry.lookup.digest.glyphSlots) {
+		if (
+			len <= 8 &&
+			entry.lookup.type === GposLookupType.Pair &&
+			entry.lookup.digest.glyphSlots
+		) {
 			const slots = entry.lookup.digest.glyphSlots;
-			const stop = entry.lookup.type === GposLookupType.Pair ? len - 1 : len;
+			const stop = len - 1;
 			let n = 0;
 			while (n < stop && !mayHaveGlyph(slots, infos[n]!.glyphId)) n++;
 			if (n >= stop) continue;
@@ -2941,6 +2950,13 @@ function applyMarkMarkPosLookup(
 	// Only adjacent visible marks can start a stack. The index was
 	// built once while classifying glyphs, independently of lookup filters.
 	const indices = target < 0 ? attachments?.indices : undefined;
+	// Resolve a shared filter only after the first candidate passes the digest.
+	let filter: Coverage | null | undefined =
+		indices &&
+		props & LookupFlag.UseMarkFilteringSet &&
+		!(props & LookupFlag.IgnoreMarks)
+			? undefined
+			: null;
 	const end = target < 0 ? (indices?.length ?? infos.length) : target + 1;
 	for (let n = target < 0 ? 0 : target; n < end; n++) {
 		const i = indices ? indices[n]! : n;
@@ -2951,9 +2967,16 @@ function applyMarkMarkPosLookup(
 		if (!digest.mayHave(mark1Info.glyphId)) continue;
 
 		if (
-			(!indices &&
-				classOf(font, mark1Info.glyphId, glyphClasses) !== GlyphClass.Mark) ||
-			(gdef && skipMark(gdef, mark1Info.glyphId, props))
+			!indices &&
+			classOf(font, mark1Info.glyphId, glyphClasses) !== GlyphClass.Mark
+		)
+			continue;
+		if (filter === undefined)
+			filter = gdef?.markGlyphSets?.[markSetCoverage]?.(props >>> 16) ?? null;
+		if (
+			filter
+				? !filter.covers(mark1Info.glyphId)
+				: gdef && skipMark(gdef, mark1Info.glyphId, props)
 		)
 			continue;
 
@@ -2971,7 +2994,12 @@ function applyMarkMarkPosLookup(
 				mark2Index = -1;
 				break;
 			}
-			if (!gdef || !skipMark(gdef, prev.glyphId, props)) break;
+			if (
+				filter
+					? filter.covers(prev.glyphId)
+					: !gdef || !skipMark(gdef, prev.glyphId, props)
+			)
+				break;
 		}
 		if (mark2Index < 0) continue;
 		const mark2Info = infos[mark2Index];

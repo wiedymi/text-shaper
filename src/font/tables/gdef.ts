@@ -20,8 +20,12 @@ export interface LigatureCaret {
 	caretValues: number[];
 }
 
+/** Internal access to a parsed filter for the duration of one lookup. */
+export const markSetCoverage = Symbol("markSetCoverage");
+
 /** Mark glyph sets */
 export interface MarkGlyphSets {
+	[markSetCoverage]?(index: number): Coverage | undefined;
 	/** Check if glyph is in mark set */
 	has(setIndex: number, glyphId: GlyphId): boolean;
 }
@@ -73,14 +77,8 @@ export function parseGdef(reader: Reader): GdefTable {
 
 	// A font may define many mark sets even if no active lookup filters marks.
 	// Keep the public field writable and only retain a successfully parsed table.
-	let sets: MarkGlyphSets | undefined;
 	const markGlyphSets = markGlyphSetsDefOffset
-		? {
-				has(setIndex: number, id: GlyphId) {
-					sets ??= parseMarkGlyphSets(reader.sliceFrom(markGlyphSetsDefOffset));
-					return sets.has(setIndex, id);
-				},
-			}
+		? deferredMarkSets(reader, markGlyphSetsDefOffset)
 		: null;
 
 	return {
@@ -224,7 +222,25 @@ export function parseLigCaretList(reader: Reader): Map<GlyphId, LigatureCaret> {
 	return result;
 }
 
-export function parseMarkGlyphSets(reader: Reader): MarkGlyphSets {
+function deferredMarkSets(reader: Reader, offset: number): MarkGlyphSets {
+	let sets: (Coverage | undefined)[] | undefined;
+	function coverage(index: number) {
+		sets ??= readMarkSets(reader.sliceFrom(offset));
+		return sets[index];
+	}
+	function has(index: number, id: GlyphId) {
+		return coverage(index)?.covers(id) ?? false;
+	}
+	return {
+		has,
+		[markSetCoverage](index) {
+			// A caller can override membership on a parsed font.
+			return this.has === has ? coverage(index) : undefined;
+		},
+	};
+}
+
+function readMarkSets(reader: Reader) {
 	const _format = reader.uint16();
 	const markSetCount = reader.uint16();
 
@@ -239,6 +255,11 @@ export function parseMarkGlyphSets(reader: Reader): MarkGlyphSets {
 		if (format === 1 || format === 2) markSets[i] = parseCoverage(table);
 	}
 
+	return markSets;
+}
+
+export function parseMarkGlyphSets(reader: Reader): MarkGlyphSets {
+	const markSets = readMarkSets(reader);
 	return {
 		has(setIndex: number, glyphId: GlyphId): boolean {
 			return markSets[setIndex]?.covers(glyphId) ?? false;
