@@ -234,24 +234,12 @@ function precomputeSkipMarkers(
 	}
 
 	const classes = classesForFont(font);
-	const ignoreBase = lookupFlag & LookupFlag.IgnoreBaseGlyphs;
-	const ignoreLig = lookupFlag & LookupFlag.IgnoreLigatures;
 	for (let i = 0; i < buffer.infos.length; i++) {
 		const info = buffer.infos[i];
 		if (!info) continue;
-
-		const glyphClass = getCachedGlyphClass(font, info.glyphId, classes);
-
-		if (ignoreBase && glyphClass === GlyphClass.Base) {
+		const id = info.glyphId;
+		if (skipClass(gdef, id, getCachedGlyphClass(font, id, classes), lookupFlag))
 			markers[i] = 1;
-		} else if (ignoreLig && glyphClass === GlyphClass.Ligature) {
-			markers[i] = 1;
-		} else if (
-			glyphClass === GlyphClass.Mark &&
-			skipMark(gdef, info.glyphId, lookupFlag)
-		) {
-			markers[i] = 1;
-		}
 	}
 
 	return markers;
@@ -2097,11 +2085,13 @@ function applyGpos(
 			: getCachedGlyphClass(font, id, glyphClassCache);
 		if (cls === GlyphClass.Mark) {
 			if (zeroMarks) buffer.positions[i]!.xAdvance = 0;
+			else if (!spacingMarks && buffer.positions[i]!.xAdvance)
+				spacingMarks = true;
 			if (lastMark < 0) baseIndexArray = new Int32Array(len).fill(-1);
 			baseIndexArray[i] = lastBase;
 			if (lastJoiner > lastBase) manualBases ??= baseIndexArray.slice();
 			if (manualBases) manualBases[i] = lastJoiner > lastBase ? -1 : lastBase;
-			if (buffer.positions[i]!.xAdvance) spacingMarks = true;
+
 			// Hidden controls between two marks do not interrupt attachment.
 			if (
 				lastMark === i - 1 ||
@@ -2574,13 +2564,22 @@ function applyPairPosLookup(
 		return;
 	}
 
-	// Pair consecutive eligible glyphs in order, without a second index array.
-	const skip = precomputeSkipMarkers(font, buffer, lookupProps(lookup));
+	// Each position is visited once. Filter as we advance instead of
+	// allocating and filling a second array for every pair lookup.
+	const props = lookupProps(lookup);
+	const gdef = props ? font.gdef : null;
+	const classes = gdef ? classesForFont(font) : _emptyGlyphClassCache;
 	let left = -1;
 	for (let right = 0; right < len; right++) {
 		const info = infos[right]!;
-		if (skip[right] || info.codepoint === 0x200c || info.codepoint === 0x200d)
-			continue;
+		if (info.codepoint === 0x200c || info.codepoint === 0x200d) continue;
+		if (gdef) {
+			const id = info.glyphId;
+			const cls = classes[id]
+				? classes[id]! - 1
+				: getCachedGlyphClass(font, id, classes);
+			if (skipClass(gdef, id, cls, props)) continue;
+		}
 		if (left >= 0) {
 			const glyphId = infos[left]!.glyphId;
 			if (digest.mayHave(glyphId))
@@ -3517,8 +3516,15 @@ function shouldSkipGlyph(
 	const gdef = font.gdef;
 	if (!gdef) return false;
 
-	const glyphClass = getGlyphClass(gdef, glyphId);
+	return skipClass(gdef, glyphId, getGlyphClass(gdef, glyphId), lookupFlag);
+}
 
+function skipClass(
+	gdef: GdefTable,
+	glyphId: GlyphId,
+	glyphClass: number,
+	lookupFlag: number,
+): boolean {
 	if (
 		lookupFlag & LookupFlag.IgnoreBaseGlyphs &&
 		glyphClass === GlyphClass.Base
