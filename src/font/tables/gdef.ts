@@ -71,13 +71,17 @@ export function parseGdef(reader: Reader): GdefTable {
 	// Parse mark attachment class definitions
 	const markAttachClassDef = parseClassDefAt(reader, markAttachClassDefOffset);
 
-	// Parse mark glyph sets (version 1.2+)
-	let markGlyphSets: MarkGlyphSets | null = null;
-	if (markGlyphSetsDefOffset !== 0) {
-		markGlyphSets = parseMarkGlyphSets(
-			reader.sliceFrom(markGlyphSetsDefOffset),
-		);
-	}
+	// A font may define many mark sets even if no active lookup filters marks.
+	// Keep the public field writable and only retain a successfully parsed table.
+	let sets: MarkGlyphSets | undefined;
+	const markGlyphSets = markGlyphSetsDefOffset
+		? {
+				has(setIndex: number, id: GlyphId) {
+					sets ??= parseMarkGlyphSets(reader.sliceFrom(markGlyphSetsDefOffset));
+					return sets.has(setIndex, id);
+				},
+			}
+		: null;
 
 	return {
 		version: { major: majorVersion, minor: minorVersion },

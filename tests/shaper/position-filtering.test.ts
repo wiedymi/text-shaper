@@ -3,10 +3,12 @@ import { GlyphBuffer } from "../../src/buffer/glyph-buffer.ts";
 import { UnicodeBuffer } from "../../src/buffer/unicode-buffer.ts";
 import { Font } from "../../src/font/font.ts";
 import { GposLookupType } from "../../src/font/tables/gpos.ts";
+import { ClassDef } from "../../src/layout/structures/class-def.ts";
 import { Coverage } from "../../src/layout/structures/coverage.ts";
 import { LookupFlag } from "../../src/layout/structures/layout-common.ts";
 import { SetDigest } from "../../src/layout/structures/set-digest.ts";
 import { feature } from "../../src/shaper/features.ts";
+import { createShapePlan } from "../../src/shaper/shape-plan.ts";
 import { __testing, shape } from "../../src/shaper/shaper.ts";
 import { GlyphClass } from "../../src/types.ts";
 
@@ -168,4 +170,91 @@ test("an uncovered base ends a pair while an ignored ligature keeps it open", ()
 	expect(buffer.positions.map((p) => p.xAdvance)).toEqual([
 		0, 0, 0, 0, 0, -5, 0, -5, 0, 0,
 	]);
+});
+
+test("positioning uses the current glyph classes after a replacement or edit", () => {
+	const { font, buffer, digest, coverage } = run([1, 2, 3]);
+	const gdef = font.gdef!;
+	gdef.glyphClassDef = ClassDef.format2([
+		{ startGlyphId: 1, endGlyphId: 3, classValue: GlyphClass.Base },
+	]);
+	function adjust() {
+		__testing.applySinglePosLookup(
+			font,
+			buffer,
+			{
+				type: GposLookupType.Single,
+				flag: LookupFlag.IgnoreBaseGlyphs,
+				digest,
+				subtables: [
+					{ format: 1, coverage, valueFormat: 4, value: { xAdvance: 10 } },
+				],
+			},
+			false,
+		);
+		return buffer.positions.map((p) => p.xAdvance);
+	}
+	expect(adjust()).toEqual([0, 0, 0]);
+	const classes = Uint16Array.of(
+		GlyphClass.Base,
+		GlyphClass.Ligature,
+		GlyphClass.Base,
+	);
+	gdef.glyphClassDef = ClassDef.format1(1, classes);
+	expect(adjust()).toEqual([0, 10, 0]);
+	classes[0] = GlyphClass.Ligature;
+	classes[1] = GlyphClass.Base;
+	expect(adjust()).toEqual([10, 10, 0]);
+});
+
+test("an isolated mark does not read attachment anchors", () => {
+	const { font, buffer, digest } = run([1]);
+	function lookup<T extends GposLookupType>(type: T) {
+		return {
+			type,
+			flag: 0,
+			digest,
+			get subtables(): never {
+				throw new Error("unreachable anchor data");
+			},
+		};
+	}
+	__testing.applyMarkBasePosLookup(
+		font,
+		buffer,
+		lookup(GposLookupType.MarkToBase),
+		Int32Array.of(-1),
+		"ltr",
+	);
+	__testing.applyMarkMarkPosLookup(
+		font,
+		buffer,
+		lookup(GposLookupType.MarkToMark),
+		new Map([[1, GlyphClass.Mark]]),
+	);
+});
+
+test("a pair requires a covered glyph before the last position", async () => {
+	const font = await Font.fromFile("tests/fixtures/Inter-Regular.woff2");
+	const plan = createShapePlan(font, "latn", null, "ltr");
+	const digest = new SetDigest();
+	digest.add(font.glyphId(86));
+	plan.gposLookups = [
+		{
+			index: 0,
+			lookup: {
+				type: GposLookupType.Pair,
+				digest,
+				flag: 0,
+				get subtables(): never {
+					throw new Error("read pair records");
+				},
+			},
+		},
+	];
+	const run = (text: string) =>
+		shape(font, new UnicodeBuffer().addStr(text), { script: "latn" });
+	expect(run("V").length).toBe(1);
+	expect(run("AAAAAAAV").length).toBe(8);
+	expect(() => run("AAAAAAVA")).toThrow("read pair records");
 });

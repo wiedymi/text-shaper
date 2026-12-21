@@ -311,3 +311,16 @@ test("packed pair rows handle odd, shared and reversed offsets without aliasing 
 	expect(getKerning(lookup, 5, 4)?.xAdvance1).toBe(0);
 	expect(getKerning(lookup, 3, 2)?.xAdvance1).toBe(-32768);
 });
+
+test("GDEF mark filtering only reads the set when queried and retries after errors", () => {
+	// The mark set header is valid, but the coverage ends before its last glyph.
+	const data = [1, 2, 0, 0, 0, 0, 14, 1, 1, 0, 8, 1, 2, 5, 9];
+	const table = parseGdef(words(data, data.length * 2 - 2));
+	expect(table.glyphClassDef.get(5)).toBe(0);
+	expect(() => table.markGlyphSets!.has(0, 5)).toThrow();
+	expect(() => table.markGlyphSets!.has(0, 5)).toThrow();
+	table.markGlyphSets = parseGdef(words(data)).markGlyphSets;
+	expect(table.markGlyphSets!.has(0, 5)).toBe(true);
+	expect(table.markGlyphSets!.has(0, 9)).toBe(true);
+	expect(table.markGlyphSets!.has(1, 9)).toBe(false);
+});

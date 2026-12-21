@@ -240,13 +240,12 @@ function precomputeSkipMarkers(
 		return markers;
 	}
 
-	const classes = classesForFont(font);
+	const classes = gdef.glyphClassDef;
 	for (let i = 0; i < buffer.infos.length; i++) {
 		const info = buffer.infos[i];
 		if (!info) continue;
 		const id = info.glyphId;
-		if (skipClass(gdef, id, getCachedGlyphClass(font, id, classes), lookupFlag))
-			markers[i] = 1;
+		if (skipClass(gdef, id, classes.get(id), lookupFlag)) markers[i] = 1;
 	}
 
 	return markers;
@@ -626,10 +625,13 @@ function normalizeLatin(
 	return result;
 }
 
+const defaultGlyphId = Font.prototype.glyphId;
+
 function canRender(font: Font, text: string): boolean {
+	const cmap = font.glyphId === defaultGlyphId ? font.cmap.bestSubtable : null;
 	for (let i = 0; i < text.length; ) {
 		const cp = text.codePointAt(i)!;
-		if (!font.glyphId(cp)) return false;
+		if (!(cmap ? cmap.lookup(cp) : font.glyphId(cp))) return false;
 		i += cp > 0xffff ? 2 : 1;
 	}
 	return true;
@@ -665,8 +667,6 @@ function prepareInput(
 		input = insertDottedCircles(font, buffer, script, indic, input);
 	return input;
 }
-
-const defaultGlyphId = Font.prototype.glyphId;
 
 // Fresh and pooled results both fill their arrays in a single pass.
 // Only the fresh path can rule out variation selectors while mapping.
@@ -772,7 +772,9 @@ function shapeBuffer(
 	}
 
 	if (direction === "rtl") {
-		for (const info of glyphBuffer.infos) {
+		const infos = glyphBuffer.infos;
+		for (let j = 0; j < infos.length; j++) {
+			const info = infos[j]!;
 			if (info.codepoint < 0 || info.codepoint > 0x10ffff) continue;
 			const mirror = mirrorCached(info.codepoint);
 			if (mirror !== info.codepoint)
@@ -2128,36 +2130,11 @@ function initializePositions(
 	return hasIgnorables;
 }
 
-// Store class + 1 so zero is always a miss. Large glyph IDs fall back to
-// GDEF directly, keeping storage bounded even for fonts with 65k glyphs.
-const fontClasses = new WeakMap<Font, Uint8Array>();
-function classesForFont(font: Font): Uint8Array {
-	let classes = fontClasses.get(font);
-	if (!classes) {
-		classes = new Uint8Array(Math.min(font.numGlyphs, 4096));
-		fontClasses.set(font, classes);
-	}
-	return classes;
-}
-
-type GlyphClassCache = Uint8Array | Map<GlyphId, number>;
-function getCachedGlyphClass(
-	font: Font,
-	glyphId: GlyphId,
-	cache: GlyphClassCache,
-): number {
-	if (cache instanceof Map) {
-		const entry = cache.get(glyphId);
-		if (entry !== undefined) return entry;
-		const cls = getGlyphClass(font.gdef, glyphId);
-		cache.set(glyphId, cls);
-		return cls;
-	}
-	const entry = cache[glyphId];
-	if (entry) return entry - 1;
-	const cls = getGlyphClass(font.gdef, glyphId);
-	if (cls < 255) cache[glyphId] = cls + 1;
-	return cls;
+// Use the current GDEF index directly. Caching a second copy on the font
+// would hide replacements and edits to the class array.
+type GlyphClasses = ClassDef | Map<GlyphId, number> | undefined;
+function classOf(font: Font, glyphId: GlyphId, classes: GlyphClasses) {
+	return classes?.get(glyphId) ?? getGlyphClass(font.gdef, glyphId);
 }
 
 // A child mark may be positioned before another lookup moves its parent.
@@ -2183,8 +2160,7 @@ function applyGpos(
 	// A removed glyph can only cause an extra check. AAT and runs without
 	// GSUB build their own filter from the final IDs.
 	const bufferDigest = substitutions ?? SetDigest.forBuffer(len);
-	const gdef = font.gdef;
-	const glyphClassCache = gdef ? classesForFont(font) : _emptyGlyphClassCache;
+	const glyphClasses = font.gdef?.glyphClassDef;
 	let baseIndexArray = _emptyBaseIndex;
 	let manualBases: Int32Array | undefined;
 	let lastJoiner = -1;
@@ -2197,18 +2173,16 @@ function applyGpos(
 	for (let i = 0; i < len; i++) {
 		const id = infos[i]!.glyphId;
 		if (!substitutions) bufferDigest.add(id);
-		if (!gdef) continue;
+		if (!glyphClasses) continue;
 		if (hasIgnorables && isHiddenControl(font, infos[i]!)) {
 			if (
 				infos[i]!.codepoint === 0x200d &&
-				getCachedGlyphClass(font, id, glyphClassCache) !== GlyphClass.Mark
+				glyphClasses.get(id) !== GlyphClass.Mark
 			)
 				lastJoiner = i;
 			continue;
 		}
-		const cls = glyphClassCache[id]
-			? glyphClassCache[id]! - 1
-			: getCachedGlyphClass(font, id, glyphClassCache);
+		const cls = glyphClasses.get(id);
 		if (cls === GlyphClass.Mark) {
 			if (zeroMarks) buffer.positions[i]!.xAdvance = 0;
 			else if (!spacingMarks && buffer.positions[i]!.xAdvance)
@@ -2249,6 +2223,15 @@ function applyGpos(
 			continue;
 		// Skip entire lookup if no glyph in buffer could match
 		if (!bufferDigest.mayIntersect(entry.lookup.digest)) continue;
+		// Short runs only have the coarse buffer filter. Check actual IDs
+		// before decoding the positioning rules. A final glyph cannot start a pair.
+		if (len <= 8 && entry.lookup.digest.glyphSlots) {
+			const slots = entry.lookup.digest.glyphSlots;
+			const stop = entry.lookup.type === GposLookupType.Pair ? len - 1 : len;
+			let n = 0;
+			while (n < stop && !mayHaveGlyph(slots, infos[n]!.glyphId)) n++;
+			if (n >= stop) continue;
+		}
 		if (entry.lookup.type === GposLookupType.Context) {
 			const required = entry.lookup[lastInput];
 			if (required && !bufferDigest.mayIntersect(required)) continue;
@@ -2259,7 +2242,7 @@ function applyGpos(
 			buffer,
 			entry.lookup,
 			plan,
-			glyphClassCache,
+			glyphClasses,
 			entry.joinerPolicy === JoinerPolicy.Block && manualBases
 				? manualBases
 				: baseIndexArray,
@@ -2293,16 +2276,15 @@ function applyGpos(
 	}
 }
 
-// Empty placeholders for non-mark text to avoid allocation
+// Empty placeholder for non-mark text to avoid allocation
 const _emptyBaseIndex = new Int32Array(0);
-const _emptyGlyphClassCache = new Uint8Array();
 
 function applyGposLookup(
 	font: Font,
 	buffer: GlyphBuffer,
 	lookup: AnyGposLookup,
 	plan: ShapePlan,
-	glyphClassCache: GlyphClassCache,
+	glyphClasses: GlyphClasses,
 	baseIndexArray: Int16Array | Int32Array,
 	hasMarks: boolean,
 	target = -1,
@@ -2342,7 +2324,7 @@ function applyGposLookup(
 				font,
 				buffer,
 				lookup,
-				glyphClassCache,
+				glyphClasses,
 				baseIndexArray,
 				target,
 				plan.direction,
@@ -2356,7 +2338,7 @@ function applyGposLookup(
 				font,
 				buffer,
 				lookup,
-				glyphClassCache,
+				glyphClasses,
 				target,
 				attachments,
 			);
@@ -2367,7 +2349,7 @@ function applyGposLookup(
 				buffer,
 				lookup as ContextPosLookup,
 				plan,
-				glyphClassCache,
+				glyphClasses,
 				baseIndexArray,
 				hasMarks,
 				target,
@@ -2381,7 +2363,7 @@ function applyGposLookup(
 				buffer,
 				lookup as ChainingContextPosLookup,
 				plan,
-				glyphClassCache,
+				glyphClasses,
 				baseIndexArray,
 				hasMarks,
 				target,
@@ -2653,7 +2635,7 @@ function applyPairPosLookup(
 	// even if it cannot start another pair.
 	const props = lookupProps(lookup);
 	const gdef = props ? font.gdef : null;
-	const classes = gdef ? classesForFont(font) : _emptyGlyphClassCache;
+
 	let left = -1;
 	for (let right = 0; right < len; right++) {
 		const info = infos[right]!;
@@ -2662,9 +2644,7 @@ function applyPairPosLookup(
 		if (info.codepoint === 0x200c || info.codepoint === 0x200d) continue;
 		if (gdef) {
 			const id = info.glyphId;
-			const cls = classes[id]
-				? classes[id]! - 1
-				: getCachedGlyphClass(font, id, classes);
+			const cls = gdef.glyphClassDef.get(id);
 			if (skipClass(gdef, id, cls, props)) continue;
 		}
 		if (left >= 0) {
@@ -2775,7 +2755,7 @@ function applyMarkBasePosLookup(
 	const digest = lookup.digest;
 	const infos = buffer.infos;
 	const positions = buffer.positions;
-	const subtables = lookup.subtables;
+	let subtables: typeof lookup.subtables | undefined;
 
 	const end = target < 0 ? infos.length : target + 1;
 	for (let i = target < 0 ? 0 : target; i < end; i++) {
@@ -2794,6 +2774,7 @@ function applyMarkBasePosLookup(
 		const baseInfo = infos[baseIndex];
 		if (!baseInfo) continue;
 
+		subtables ??= lookup.subtables;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			const markCoverageIndex = subtable.markCoverage.get(markInfo.glyphId);
@@ -2843,7 +2824,7 @@ function applyMarkLigaturePosLookup(
 	font: Font,
 	buffer: GlyphBuffer,
 	lookup: MarkLigaturePosLookup,
-	glyphClassCache: GlyphClassCache,
+	glyphClasses: GlyphClasses,
 	baseIndexArray: Int16Array | Int32Array,
 	target = -1,
 	direction: "ltr" | "rtl" = "ltr",
@@ -2874,10 +2855,7 @@ function applyMarkLigaturePosLookup(
 		if (!ligInfo) continue;
 
 		// Must be a ligature
-		if (
-			getCachedGlyphClass(font, ligInfo.glyphId, glyphClassCache) !==
-			GlyphClass.Ligature
-		)
+		if (classOf(font, ligInfo.glyphId, glyphClasses) !== GlyphClass.Ligature)
 			continue;
 
 		// Decode the anchors only when a covered mark follows a ligature.
@@ -2935,7 +2913,7 @@ function applyMarkMarkPosLookup(
 	font: Font,
 	buffer: GlyphBuffer,
 	lookup: MarkMarkPosLookup,
-	glyphClassCache: GlyphClassCache,
+	glyphClasses: GlyphClasses,
 	target = -1,
 	attachments?: MarkAttachments,
 ): void {
@@ -2944,7 +2922,7 @@ function applyMarkMarkPosLookup(
 	const digest = lookup.digest;
 	const infos = buffer.infos;
 	const positions = buffer.positions;
-	const subtables = lookup.subtables;
+	let subtables: typeof lookup.subtables | undefined;
 
 	// Only adjacent visible marks can start a stack. The index was
 	// built once while classifying glyphs, independently of lookup filters.
@@ -2960,8 +2938,7 @@ function applyMarkMarkPosLookup(
 
 		if (
 			(!indices &&
-				getCachedGlyphClass(font, mark1Info.glyphId, glyphClassCache) !==
-					GlyphClass.Mark) ||
+				classOf(font, mark1Info.glyphId, glyphClasses) !== GlyphClass.Mark) ||
 			(gdef && skipMark(gdef, mark1Info.glyphId, props))
 		)
 			continue;
@@ -2975,8 +2952,7 @@ function applyMarkMarkPosLookup(
 			if (
 				!prev ||
 				((!indices || mark2Index !== i - 1) &&
-					getCachedGlyphClass(font, prev.glyphId, glyphClassCache) !==
-						GlyphClass.Mark)
+					classOf(font, prev.glyphId, glyphClasses) !== GlyphClass.Mark)
 			) {
 				mark2Index = -1;
 				break;
@@ -3000,6 +2976,7 @@ function applyMarkMarkPosLookup(
 				continue;
 		}
 
+		subtables ??= lookup.subtables;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			const mark1CoverageIndex = subtable.mark1Coverage.get(mark1Info.glyphId);
@@ -3046,7 +3023,7 @@ function applyContextPosLookup(
 	buffer: GlyphBuffer,
 	lookup: ContextPosLookup,
 	plan: ShapePlan,
-	glyphClassCache: GlyphClassCache,
+	glyphClasses: GlyphClasses,
 	baseIndexArray: Int16Array | Int32Array,
 	hasMarks: boolean,
 	target = -1,
@@ -3101,7 +3078,7 @@ function applyContextPosLookup(
 					i,
 					lookupRecords,
 					plan,
-					glyphClassCache,
+					glyphClasses,
 					baseIndexArray,
 					hasMarks,
 					props,
@@ -3119,7 +3096,7 @@ function applyChainingContextPosLookup(
 	buffer: GlyphBuffer,
 	lookup: ChainingContextPosLookup,
 	plan: ShapePlan,
-	glyphClassCache: GlyphClassCache,
+	glyphClasses: GlyphClasses,
 	baseIndexArray: Int16Array | Int32Array,
 	hasMarks: boolean,
 	target = -1,
@@ -3164,7 +3141,7 @@ function applyChainingContextPosLookup(
 					i,
 					lookupRecords,
 					plan,
-					glyphClassCache,
+					glyphClasses,
 					baseIndexArray,
 					hasMarks,
 					props,
@@ -3250,7 +3227,7 @@ function applyNestedPosLookups(
 	startIndex: number,
 	lookupRecords: PosLookupRecord[],
 	plan: ShapePlan,
-	glyphClassCache: GlyphClassCache,
+	glyphClasses: GlyphClasses,
 	baseIndexArray: Int16Array | Int32Array,
 	hasMarks: boolean,
 	parentFlag = 0,
@@ -3282,7 +3259,7 @@ function applyNestedPosLookups(
 			buffer,
 			lookup,
 			plan,
-			glyphClassCache,
+			glyphClasses,
 			baseIndexArray,
 			hasMarks,
 			pos,
