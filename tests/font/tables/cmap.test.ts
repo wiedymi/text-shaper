@@ -2253,8 +2253,8 @@ describe("cmap table - coverage for remaining lines", () => {
 test("format 4 rejects invalid keys without losing a Latin-1 mapping", () => {
 	const words = [
 		0, 1, 3, 1, 0, 12,
-		4, 40, 0, 6, 4, 1, 2, 65, 577, 0xffff, 0,
-		65, 577, 0xffff, 0xffbe, 1, 1, 0, 0, 0,
+		4, 40, 0, 6, 4, 1, 2, 65, 2113, 0xffff, 0,
+		65, 2113, 0xffff, 0xffbe, 1, 1, 0, 0, 0,
 	];
 	const view = new DataView(new ArrayBuffer(words.length * 2));
 	words.forEach((word, i) => view.setUint16(i * 2, word));
@@ -2262,7 +2262,7 @@ test("format 4 rejects invalid keys without losing a Latin-1 mapping", () => {
 	for (const cp of [65.5, -1, 65 - 2 ** 24, 65 + 2 ** 32, 0x10041]) {
 		expect(table.lookup(cp)).toBeUndefined();
 		expect(table.lookup(65)).toBe(0xffff);
-		expect(table.lookup(577)).toBe(578);
+		expect(table.lookup(2113)).toBe(2114);
 	}
 });
 
@@ -2316,6 +2316,9 @@ test("format 12 lookup distinguishes empty slots, missing glyphs and high code p
 		[0x242, 0],
 		[0x3ff, 0xffff],
 		[0x5ff, 0x10000],
+		[0x841, 0x7fff],
+		[0x842, 1],
+		[0x9ff, 0xffff],
 		[0x10ffff, 42],
 	];
 	const data = new DataView(new ArrayBuffer(28 + rows.length * 12));
@@ -2328,7 +2331,7 @@ test("format 12 lookup distinguishes empty slots, missing glyphs and high code p
 		data.setUint32(36 + i * 12, id!);
 	}
 	const table = parseCmap(new Reader(data), data.byteLength).bestSubtable!;
-	for (const [cp, id] of [...rows, [0x7ff, undefined], ...rows]) {
+	for (const [cp, id] of [...rows, [0x11ff, undefined], ...rows]) {
 		expect(table.lookup(cp!)).toBe(id);
 		expect(table.lookup(cp!)).toBe(id);
 		expect(table.lookup(cp! + 0.5)).toBeUndefined();

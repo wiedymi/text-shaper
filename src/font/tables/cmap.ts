@@ -190,23 +190,27 @@ function parseCmapFormat0(reader: Reader): CmapFormat0 {
 	};
 }
 
-// All code points share one on-demand index. The low nine bits select a
+// All code points share one on-demand index. The low 11 bits select a
 // slot. A zero key means empty. Store glyph + 1 in 17 bits so a missing
 // glyph, glyph zero and glyph 0xffff remain distinct.
 function cacheLookup(search: (cp: number) => GlyphId | undefined) {
-	const entries = new Uint32Array(512);
+	// Keep the index bounded at 8 KiB while reducing collisions between
+	// common punctuation and characters in other scripts.
+	const slotBits = 11;
+	const slotCount = 1 << slotBits;
+	const entries = new Uint32Array(slotCount);
 	return (cp: number): GlyphId | undefined => {
-		const slot = cp & 511;
+		const slot = cp & (slotCount - 1);
 		const entry = entries[slot]!;
 		// Rebuild the full key so a fractional or oversized input cannot
 		// alias a cached code point. An empty slot decodes to a negative key.
 		const cachedKey = (entry >>> 17) - 1;
-		if (((cachedKey << 9) | slot) === cp) {
+		if (((cachedKey << slotBits) | slot) === cp) {
 			const stored = entry & 0x1ffff;
 			return stored === 0 ? undefined : stored - 1;
 		}
 		if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return undefined;
-		const key = (cp >>> 9) + 1;
+		const key = (cp >>> slotBits) + 1;
 		const glyph = search(cp);
 		// Format 12 may produce a value outside the 16-bit glyph space.
 		if (glyph === undefined || (glyph >= 0 && glyph <= 0xffff))
