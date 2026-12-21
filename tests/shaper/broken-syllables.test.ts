@@ -55,6 +55,26 @@ test("beginning-of-text marks respect preceding context and caller clusters", ()
 });
 
 for (const [script, name, text, ids] of [
+	["mymr", "Myanmar", [0x102b, 0x103e, 0x103a, 0x103a], [386, 174, 384, 381]],
+	[
+		"deva",
+		"Devanagari",
+		[0x930, 0x94d, 0x930, 0x94d, 0x200d],
+		[209, 52, 81, 3],
+	],
+	["deva", "Devanagari", [0x930, 0x94d, 0x915, 0x93c, 0x200d], [92, 181, 3]],
+	[
+		"deva",
+		"Devanagari",
+		[0x905, 0x93c, 0x94d, 0x200d, 0x930, 0x93f],
+		[598, 137, 81, 3, 52],
+	],
+	[
+		"deva",
+		"Devanagari",
+		[0x93f, 0x94d, 0x200d, 0x902, 0x903],
+		[134, 81, 598, 3, 6, 7],
+	],
 	["deva", "Devanagari", [0x915, 0x94d, 0x930, 0x94d], [254, 81]],
 	["deva", "Devanagari", [0x915, 0x93c, 0x94d, 0x200d], [221, 3]],
 	["mymr", "Myanmar", [0x102b, 0x102d, 0x102f], [386, 367, 369, 386, 209]],
@@ -244,6 +264,47 @@ test("COENG cannot take an explicit dotted circle as its subscript", () => {
 
 const myanmarPath =
 	"reference/rustybuzz/benches/fonts/NotoSansMyanmar-Regular.ttf";
+test.skipIf(!(await Bun.file(myanmarPath).exists()))(
+	"a contextual adjustment cannot cross a skipped ligature component",
+	async () => {
+		const f = await Font.fromFile(myanmarPath);
+		const input = new UnicodeBuffer().addCodepoints([
+			0x1018, 0x103c, 0x103d, 0x102b, 0x102b,
+		]);
+		const out = shape(f, input, { script: "mymr" });
+		expect(out.infos.map((g) => g.glyphId)).toEqual([195, 28, 367, 367]);
+		expect(out.positions.map((p) => p.xAdvance)).toEqual([229, 1124, 267, 267]);
+	},
+);
+
+const devaPath =
+	"reference/rustybuzz/benches/fonts/NotoSansDevanagari-Regular.ttf";
+test.skipIf(!(await Bun.file(devaPath).exists()))(
+	"a joined final halant keeps the base and trailing non-joiner clusters separate",
+	async () => {
+		const f = await Font.fromFile(devaPath);
+		for (const [text, clusters] of [
+			[
+				[0x930, 0x94d, 0x915, 0x94d, 0x200d],
+				[0, 0, 2, 2, 2],
+			],
+			[
+				[0x915, 0x94d, 0x200d, 0x902, 0x200c],
+				[0, 0, 0, 0, 4],
+			],
+			[
+				[0x915, 0x200c, 0x93f, 0x94d, 0x200d, 0x947],
+				[0, 1, 1, 1, 1, 1],
+			],
+		] as const) {
+			const input = new UnicodeBuffer().addCodepoints([...text]);
+			expect(
+				shape(f, input, { script: "deva" }).infos.map((g) => g.cluster),
+			).toEqual([...clusters]);
+		}
+	},
+);
+
 test.skipIf(!(await Bun.file(myanmarPath).exists()))(
 	"kinzi cannot stack the next syllable",
 	async () => {

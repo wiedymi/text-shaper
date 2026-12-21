@@ -315,10 +315,24 @@ export function startsBrokenDevanagariRun(
 	const next = getIndicCategory(cp);
 	const prev = getIndicCategory(cps[at - 1] ?? 0);
 	const afterHalant = prev === IndicCategory.H && !followsMatra(cps, at - 1);
+	// Only a consonant takes an optional ZWJ before the final halant.
+	// Else that joiner belongs to the halant and the next sign needs a base.
+	const beforeJoiner = getIndicCategory(cps[at - 3] ?? 0);
+	const attached =
+		beforeJoiner === IndicCategory.C || beforeJoiner === IndicCategory.Ra;
+	if (
+		prev === IndicCategory.N &&
+		at > syllableStart + 1 &&
+		cps[at - 2] === 0x200d &&
+		cps[at - 3] === 0x94d &&
+		next === IndicCategory.M
+	)
+		return i === at;
 	if (
 		afterHalant &&
 		!(next === IndicCategory.H && cps[at - 3] === 0x94d) &&
 		(syllableStart === at - 2 ||
+			(cps[at - 2] === 0x200d && !attached) ||
 			(cps[at - 2] === 0x200c &&
 				getIndicCategory(cps[at - 3] ?? 0) !== IndicCategory.SM)) &&
 		isJoiner(cps[at - 2] ?? 0) &&
@@ -357,7 +371,7 @@ export function startsBrokenDevanagariRun(
 		return (
 			next === IndicCategory.H ||
 			i > at + 1 ||
-			(cps[at] === 0x200c && isJoiner(cps[at - 2] ?? 0))
+			(cps[at] === 0x200c && isJoiner(cps[at - 2] ?? 0) && !attached)
 		);
 	if (
 		prev === IndicCategory.C ||
@@ -517,7 +531,6 @@ function parseSyllable(
 			next === IndicCategory.Ra ||
 			next === IndicCategory.V ||
 			(first === 0x930 &&
-				infos[start - 1]?.codepoint !== 0x94d &&
 				next === IndicCategory.Dotted_Circle &&
 				!(
 					infos[start + 3]?.codepoint === 0x94d &&
@@ -568,7 +581,11 @@ function parseSyllable(
 		) {
 			lastConsonant = pos;
 			pos++;
-			if (joinedPlaceholder && isJoiner(infos[pos]?.codepoint ?? 0)) pos++;
+			if (
+				(joinedPlaceholder && isJoiner(infos[pos]?.codepoint ?? 0)) ||
+				(hasReph && infos[pos]?.codepoint === 0x200d)
+			)
+				pos++;
 			// Read the category once unless a nukta separates the halant.
 			let next = getIndicCategory(infos[pos]?.codepoint ?? 0);
 			while (next === IndicCategory.N) {
@@ -577,6 +594,15 @@ function parseSyllable(
 			}
 			if (next === IndicCategory.H) {
 				pos++;
+				// A Ra after an orphan halant is a separate base. Its own
+				// halant still permits a following Ra ligature.
+				if (
+					cp === 0x930 &&
+					((afterFinalHalant && pos === start + 2) ||
+						(hasReph && pos === start + 4)) &&
+					getIndicCategory(infos[pos]?.codepoint ?? 0) === IndicCategory.C
+				)
+					break;
 
 				// ZWNJ ends a conjunct. ZWJ requests a half form.
 				if (infos[pos]?.codepoint === 0x200c) {
@@ -591,8 +617,16 @@ function parseSyllable(
 		} else if (cat === IndicCategory.V) {
 			if (lastConsonant >= 0) break;
 			lastConsonant = pos;
-			// Independent vowel as syllable base
+			// An independent vowel can take a nukta before a joined halant.
 			pos++;
+			if (infos[pos]?.codepoint === 0x93c) pos++;
+			if (infos[pos]?.codepoint === 0x94d) {
+				if (infos[pos + 1]?.codepoint === 0x200d) {
+					pos += 2;
+					continue;
+				}
+				if (hasReph && infos[pos + 1]?.codepoint === 0x200c) pos += 2;
+			}
 			break;
 		} else if (cat === IndicCategory.N) {
 			// Standalone nukta - skip
@@ -606,7 +640,17 @@ function parseSyllable(
 		}
 	}
 
-	const baseConsonant = lastConsonant >= 0 ? lastConsonant : start;
+	let baseConsonant = lastConsonant >= 0 ? lastConsonant : start;
+	// A terminal halant plus ZWJ requests a half form. When no full
+	// consonant follows it the leading Ra must remain the base.
+	if (
+		hasReph &&
+		infos[pos - 1]?.codepoint === 0x200d &&
+		infos[pos - 2]?.codepoint === 0x94d
+	) {
+		hasReph = false;
+		baseConsonant = start;
+	}
 
 	// Consume matras, anusvara, visarga
 	while (pos < n) {
@@ -647,15 +691,20 @@ function parseSyllable(
 				pos = next;
 				continue;
 			}
+			if (hasReph && mark === IndicCategory.H && next === pos + 1) {
+				pos = next + 1;
+				break;
+			}
 			if (isJoiner(infos[start]?.codepoint ?? 0)) pos = next;
 			else if (
 				cp === 0x200d &&
 				hasReph &&
+				getIndicCategory(infos[baseConsonant]?.codepoint ?? 0) ===
+					IndicCategory.V &&
 				pos ===
 					baseConsonant +
 						1 +
-						Number(infos[baseConsonant + 1]?.codepoint === 0x93c) &&
-				infos[baseConsonant]?.codepoint !== 0x25cc
+						Number(infos[baseConsonant + 1]?.codepoint === 0x93c)
 			)
 				pos++;
 			break;
@@ -674,8 +723,13 @@ function parseSyllable(
 				pos++;
 				continue;
 			}
-			// Halant at end (final form)
+			// A final joined halant still accepts a modifier group.
 			pos++;
+			if (
+				infos[pos]?.codepoint === 0x200d &&
+				getIndicCategory(infos[pos + 1]?.codepoint ?? 0) === IndicCategory.SM
+			)
+				continue;
 			break;
 		} else {
 			break;
@@ -874,13 +928,13 @@ function setSyllableMasks(
 
 			// Consonant handling
 			if (cat === IndicCategory.C || cat === IndicCategory.Ra) {
+				const halant = j + 1 + Number(infos[j + 1]?.codepoint === 0x93c);
 				if (
 					j < syllable.baseConsonant ||
-					(infos[j + 1]?.codepoint === 0x94d &&
-						infos[j + 2]?.codepoint === 0x200d) ||
-					(infos[j + 1]?.codepoint === 0x93c &&
-						infos[j + 2]?.codepoint === 0x94d &&
-						infos[j + 3]?.codepoint === 0x200d)
+					((j === syllable.baseConsonant ||
+						infos[syllable.baseConsonant]?.codepoint === 0x25cc) &&
+						infos[halant]?.codepoint === 0x94d &&
+						infos[halant + 1]?.codepoint === 0x200d)
 				) {
 					// Pre-base consonant
 					info.mask |= IndicFeatureMask.half | IndicFeatureMask.cjct;
@@ -890,6 +944,19 @@ function setSyllableMasks(
 						IndicFeatureMask.blwf |
 						IndicFeatureMask.pstf |
 						IndicFeatureMask.vatu;
+				}
+			}
+
+			// A non-joiner cancels a requested half form on the nearest consonant.
+			if (cat === IndicCategory.ZWNJ) {
+				for (let k = j - 1; k >= syllable.start; k--) {
+					const previous = infos[k]!;
+					const kind = getIndicCategory(previous.codepoint);
+					if (kind === IndicCategory.ZWNJ) break;
+					if (kind === IndicCategory.C || kind === IndicCategory.Ra) {
+						previous.mask &= ~IndicFeatureMask.half;
+						break;
+					}
 				}
 			}
 
@@ -969,14 +1036,16 @@ function reorderSyllable(
 	mergeClusters: boolean,
 ): void {
 	const { start, end, baseConsonant, hasReph } = syllable;
+	let rephTail: number | undefined;
 	if (mergeClusters && hasReph) {
 		const cluster = infos[start]!.cluster;
-		const tail =
-			infos[end - 1]!.codepoint === 0x200c ? cluster : infos[end - 1]!.cluster;
+		const last = infos[end - 1]!;
+		if (
+			last.cluster !== cluster &&
+			(last.codepoint !== 0x200c || infos[end - 2]?.codepoint === 0x94d)
+		)
+			rephTail = last.cluster;
 		for (let j = start + 1; j < end; j++) infos[j]!.cluster = cluster;
-		if (tail !== cluster)
-			for (let j = end; j < infos.length && infos[j]!.cluster === tail; j++)
-				infos[j]!.cluster = cluster;
 	}
 	// A final non-joiner precedes the modifier group in visual order.
 	const last = infos[end - 1];
@@ -987,13 +1056,16 @@ function reorderSyllable(
 			getIndicCategory(infos[at - 1]?.codepoint ?? 0) === IndicCategory.SM
 		)
 			at--;
-		if (
-			at < end - 1 &&
-			!(
-				infos[at - 1]?.codepoint === 0x200d &&
-				infos[at - 2]?.codepoint === 0x94d
-			)
-		) {
+		// A ZWJ attached to a halant starts the final group. A closing
+		// non-joiner cannot move back across that group.
+		let joined = false;
+		for (let j = at - 1; j > baseConsonant; j--) {
+			if (infos[j]!.codepoint === 0x200d && infos[j - 1]!.codepoint === 0x94d) {
+				joined = true;
+				break;
+			}
+		}
+		if (at < end - 1 && !joined) {
 			if (mergeClusters) {
 				const from =
 					at > start &&
@@ -1013,6 +1085,7 @@ function reorderSyllable(
 	// reverse order. Reversing the complete list below preserves each group.
 	let write = baseConsonant + 1;
 	let crossed = start;
+	let tailCluster: number | undefined;
 	let grouped = false;
 	let joinedHalant = false;
 	let nonJoiner = false;
@@ -1044,18 +1117,7 @@ function reorderSyllable(
 				if (infos[j]!.codepoint !== 0x94d) preBase.push(infos[j]!);
 			preBase.push(info);
 			crossed = write;
-			if (mergeClusters) {
-				const tail = infos[i]!.cluster;
-
-				if (!nonJoiner && tail !== infos[start]!.cluster) {
-					for (
-						let j = i + 1;
-						j < infos.length && infos[j]!.cluster === tail;
-						j++
-					)
-						infos[j]!.cluster = infos[start]!.cluster;
-				}
-			}
+			tailCluster = nonJoiner && !joinedHalant ? undefined : infos[i]!.cluster;
 		} else {
 			if (nonJoiner && getIndicCategory(info!.codepoint) === IndicCategory.M)
 				nonJoiner = false;
@@ -1064,11 +1126,6 @@ function reorderSyllable(
 		}
 	}
 	if (preBase.length) {
-		if (mergeClusters) {
-			const cluster = infos[start]!.cluster;
-			for (let j = start + 1; j < crossed; j++) infos[j]!.cluster = cluster;
-			for (const glyph of preBase) glyph.cluster = cluster;
-		}
 		let at = hasReph ? start + 2 : start;
 		// A joined consonant takes the half form. When the halant
 		// survives immediately before the last sign, insert after it.
@@ -1078,8 +1135,42 @@ function reorderSyllable(
 				infos[baseConsonant + 1]?.codepoint === 0x94d
 			)
 				infos[baseConsonant]!.mask |= IndicFeatureMask.half;
-			else if (write > start + 1 && infos[write - 2]?.codepoint === 0x94d)
-				at = write - 1;
+			else {
+				let tail = write - 1;
+				while (
+					tail > start &&
+					getIndicCategory(infos[tail]!.codepoint) === IndicCategory.SM &&
+					getIndicCategory(infos[tail - 1]!.codepoint) === IndicCategory.SM
+				)
+					tail--;
+				if (tail > start && infos[tail - 1]?.codepoint === 0x94d) at = tail;
+			}
+		}
+		// Merge only the span actually crossed, including the rest of
+		// the last source cluster. The surviving halant can be the anchor.
+		if (mergeClusters) {
+			const anchor = at > baseConsonant ? at - 1 : start;
+			const cluster = infos[anchor]!.cluster;
+			for (let j = anchor + 1; j < crossed; j++) infos[j]!.cluster = cluster;
+			for (const glyph of preBase) glyph.cluster = cluster;
+			if (joinedHalant && at <= baseConsonant) {
+				for (let j = crossed; j < write; j++) infos[j]!.cluster = cluster;
+			} else if (tailCluster !== undefined && tailCluster !== cluster) {
+				let j = crossed;
+				while (
+					j < write &&
+					infos[j]!.cluster === tailCluster &&
+					infos[j]!.codepoint !== 0x200c
+				)
+					infos[j++]!.cluster = cluster;
+				if (j === write)
+					for (
+						j = end;
+						j < infos.length && infos[j]!.cluster === tailCluster;
+						j++
+					)
+						infos[j]!.cluster = cluster;
+			}
 		}
 		infos.copyWithin(at + preBase.length, at, write);
 		for (let k = 0; k < preBase.length; k++)
@@ -1087,10 +1178,12 @@ function reorderSyllable(
 		preBase.length = 0;
 	}
 
-	// Handle reph movement (Ra + Halant at start moves to end of syllable)
-	// Note: In many scripts, reph moves to after the matra
-	// This is a simplified implementation - full implementation would check
-	// script-specific rules
+	// A non-joiner moved with a pre-base vowel closes its own cluster.
+	if (rephTail !== undefined && !nonJoiner) {
+		for (let j = end; j < infos.length && infos[j]!.cluster === rephTail; j++)
+			infos[j]!.cluster = infos[start]!.cluster;
+	}
+
 	if (hasReph && end > start + 2) {
 		// Reph is at positions start and start+1 (Ra + Halant)
 		// Move to end of syllable, before final consonant markers

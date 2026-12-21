@@ -1221,6 +1221,23 @@ function applyAlternateSubstLookup(
 // following mark, it uses the last anchor in mark-to-ligature positioning.
 const independentLigature = -1;
 
+// A contextual input starting inside a ligature may not extend into
+// another component. Lookahead and backtrack do not consume glyphs.
+function sameInputComponent(
+	buffer: GlyphBuffer,
+	first: number,
+	pos: number,
+): boolean {
+	const components = buffer.ligatureComponents;
+	if (!components || first === pos) return true;
+	const component = components.get(buffer.infos[first]!);
+	return (
+		component === undefined ||
+		component === independentLigature ||
+		components.get(buffer.infos[pos]!) === component
+	);
+}
+
 function applyLigatureSubstLookup(
 	font: Font,
 	buffer: GlyphBuffer,
@@ -1668,7 +1685,11 @@ function matchContextFormat3(
 			pos++;
 		}
 		if (pos >= infos.length) return false;
-		if (coverage.get(infos[pos]?.glyphId) === null) return false;
+		if (
+			coverage.get(infos[pos]?.glyphId) === null ||
+			!sameInputComponent(buffer, startIndex, pos)
+		)
+			return false;
 		pos++;
 	}
 	return true;
@@ -1737,6 +1758,7 @@ function matchChainingFormat1(
 				inputEnd,
 				rule.lookaheadSequence,
 				lookupFlag,
+				true,
 			)
 		) {
 			continue;
@@ -1850,7 +1872,11 @@ function matchChainingFormat3(
 			inputPos++;
 		}
 		if (inputPos >= infos.length) return false;
-		if (coverage.get(infos[inputPos]?.glyphId) === null) return false;
+		if (
+			coverage.get(infos[inputPos]?.glyphId) === null ||
+			!sameInputComponent(buffer, startIndex, inputPos)
+		)
+			return false;
 		inputPos++;
 	}
 
@@ -3177,7 +3203,11 @@ function matchContextPosFormat3(
 			pos++;
 		}
 		if (pos >= infos.length) return false;
-		if (coverage.get(infos[pos]?.glyphId) === null) return false;
+		if (
+			coverage.get(infos[pos]?.glyphId) === null ||
+			!sameInputComponent(buffer, startIndex, pos)
+		)
+			return false;
 		pos++;
 	}
 	return true;
@@ -3246,6 +3276,7 @@ function matchChainingContextPosFormat1(
 				inputEnd,
 				rule.lookaheadSequence,
 				lookupFlag,
+				true,
 			)
 		) {
 			continue;
@@ -3409,6 +3440,8 @@ function matchGlyphSequence(
 		}
 		if (pos >= buffer.infos.length) return false;
 		if (buffer.infos[pos]?.glyphId !== glyph) return false;
+		if (!context && !sameInputComponent(buffer, startPos - 1, pos))
+			return false;
 		pos++;
 	}
 	return true;
@@ -3468,6 +3501,8 @@ function matchClassSequence(
 		}
 		if (pos >= infos.length) return false;
 		if (classDef.get(infos[pos]?.glyphId) !== cls) return false;
+		if (!context && !sameInputComponent(buffer, startPos - 1, pos))
+			return false;
 		pos++;
 	}
 	return true;

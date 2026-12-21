@@ -262,6 +262,14 @@ export function myanmarBaseIndex(codepoints: number[], i: number): number {
 			while (codepoints[j] === 0x103a) j--;
 			if (codepoints[j] === 0x102b || codepoints[j] === 0x102c) return i;
 		}
+		// A post-base vowel can include medial Ha followed by multiple
+		// Asats. Without the vowel the medial takes only one Asat.
+		if (
+			before === 0x103e &&
+			cp === 0x103a &&
+			(codepoints[i - 3] === 0x102b || codepoints[i - 3] === 0x102c)
+		)
+			return -1;
 		if ((before === 0x103d || before === 0x103e) && cp >= 0x103a) return i;
 		if (before === 0x103b && (cp === 0x103a || cp === 0x103b)) return i;
 	}
