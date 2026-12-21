@@ -397,8 +397,6 @@ function collectLookups<T extends { lookups: unknown[] }>(
 	if (!table) return [];
 
 	const gsub = table as unknown as GsubTable | GposTable;
-	// Zero means unconditional. A lookup can belong to more than one feature.
-	const lookupIndices = new Map<number, number>();
 	const forms =
 		scriptTag === tag("deva")
 			? indicForms
@@ -458,7 +456,9 @@ function collectLookups<T extends { lookups: unknown[] }>(
 	// Stage numbers start at one. Zero sorts after all ordered stages.
 	// Use one byte per lookup in the font, including unsupported lookups.
 	const order = stages ? new Uint8Array(indexed.length) : undefined;
-	let joiners: Map<number, JoinerPolicy> | undefined;
+	// Keep one entry per selected lookup, even when several features share it.
+	const entries: LookupEntry<unknown>[] = new Array(indexed.length);
+	const result: LookupEntry<unknown>[] = [];
 	// Process required lookups with the same joiner policy and stage ordering.
 	const featureIndices = langSys.featureIndices;
 	const required = langSys.requiredFeatureIndex;
@@ -485,42 +485,34 @@ function collectLookups<T extends { lookups: unknown[] }>(
 			const stage = stages?.indexOf(feature) ?? -1;
 			for (const index of lookups) {
 				if (index >= indexed.length) continue;
-				if (policy !== undefined) {
-					joiners ??= new Map();
-					joiners.set(index, policy);
+				let entry = entries[index];
+				if (!entry) {
+					const lookup = indexed.get(index);
+					if (!lookup) continue;
+					entry = { index, lookup };
+					if (mask) entry.featureMask = mask;
+					entries[index] = entry;
+					result.push(entry);
+				} else if (entry.featureMask) {
+					// An unconditional feature overrides any form restriction.
+					if (mask) entry.featureMask |= mask;
+					else delete entry.featureMask;
 				}
+				if (policy !== undefined) entry.joinerPolicy = policy;
 				if (order && stage >= 0 && (!order[index] || stage + 1 < order[index]!))
 					order[index] = stage + 1;
-				const previous = lookupIndices.get(index);
-				lookupIndices.set(
-					index,
-					previous === 0 || mask === 0 ? 0 : (previous ?? 0) | mask,
-				);
 			}
 		}
 	}
 
-	// Convert to sorted array with lookup objects
-	const result: LookupEntry<unknown>[] = [];
-	const sortedIndices = [...lookupIndices.keys()];
 	const last = (stages?.length ?? 0) + 1;
-	sortedIndices.sort(
+	result.sort(
 		order
-			? (a, b) => (order[a] || last) - (order[b] || last) || a - b
-			: (a, b) => a - b,
+			? (a, b) =>
+					(order[a.index] || last) - (order[b.index] || last) ||
+					a.index - b.index
+			: (a, b) => a.index - b.index,
 	);
-	for (let i = 0; i < sortedIndices.length; i++) {
-		const index = sortedIndices[i]!;
-		const lookup = indexed.get(index);
-		if (lookup) {
-			const featureMask = lookupIndices.get(index);
-			const entry: LookupEntry<unknown> = { index, lookup };
-			if (featureMask) entry.featureMask = featureMask;
-			const policy = joiners?.get(index);
-			if (policy !== undefined) entry.joinerPolicy = policy;
-			result.push(entry);
-		}
-	}
 
 	return result;
 }

@@ -97,3 +97,19 @@ test("long mark runs can still compose a letter through a lower class mark", asy
 	expect(out.infos[1].codepoint).toBe(0x338);
 	expect(out.length).toBe(34);
 });
+
+test("fresh and reused buffers respect a custom character mapping", async () => {
+	const font = await Font.fromFile(path);
+	const original = font.glyphId.bind(font);
+	const input = new UnicodeBuffer().addStr("AB");
+	const output = new GlyphBuffer();
+	font.glyphId = (cp) => (cp === 65 ? original(67) : original(cp));
+	const fresh = shape(font, input);
+	shapeInto(font, input, output);
+	expect(fresh.infos.map((info) => info.glyphId)).toEqual([
+		original(67),
+		original(66),
+	]);
+	expect(output.infos).toEqual(fresh.infos);
+	expect(output.positions).toEqual(fresh.positions);
+});

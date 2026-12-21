@@ -8,7 +8,7 @@ import {
 import { GlyphBuffer } from "../buffer/glyph-buffer.ts";
 import type { UnicodeBuffer } from "../buffer/unicode-buffer.ts";
 import { Face } from "../font/face.ts";
-import type { Font } from "../font/font.ts";
+import { Font } from "../font/font.ts";
 import { type GdefTable, getGlyphClass } from "../font/tables/gdef.ts";
 import {
 	type AnyGposLookup,
@@ -33,7 +33,7 @@ import type {
 	ContextPosLookup,
 	PosLookupRecord,
 } from "../font/tables/gpos-contextual.ts";
-import { baseRows } from "../font/tables/gpos-mark.ts";
+import { attachmentRows } from "../font/tables/gpos-mark.ts";
 import {
 	type AlternateSubstLookup,
 	type AnyGsubLookup,
@@ -661,6 +661,8 @@ function prepareInput(
 	return input;
 }
 
+const defaultGlyphId = Font.prototype.glyphId;
+
 // Fresh and pooled results both fill their arrays in a single pass.
 // Only the fresh path can rule out variation selectors while mapping.
 function mapFresh(
@@ -670,13 +672,16 @@ function mapFresh(
 ): boolean {
 	let mayHaveSelectors = false;
 	const length = input.codepoints.length;
+	// Resolve the selected cmap once per run. Respect custom glyph mappings.
+	const cmap =
+		length && font.glyphId === defaultGlyphId ? font.cmap.bestSubtable : null;
 	const infos = new Array<GlyphInfo>(length);
 	const positions = new Array<GlyphPosition>(length);
 	for (let i = 0; i < length; i++) {
 		const cp = input.codepoints[i]!;
 		if (cp >= 0xfe00) mayHaveSelectors = true;
 		infos[i] = {
-			glyphId: font.glyphId(cp),
+			glyphId: cmap ? (cmap.lookup(cp) ?? 0) : font.glyphId(cp),
 			cluster: input.clusters[i]!,
 			mask: 0xffffffff,
 			codepoint: cp,
@@ -1282,6 +1287,7 @@ function applyLigatureSubstLookup(
 	const { subtables, digest } = lookup;
 	const slots = digest.glyphSlots;
 	const props = lookupProps(lookup);
+	const filter = filterTable(font, props);
 	// Match only components required by a covered ligature. Keep indices as
 	// numbers so that a long paragraph cannot wrap a 16-bit scratch index.
 	nextGlyph: for (
@@ -1296,7 +1302,7 @@ function applyLigatureSubstLookup(
 			!(slots
 				? mayHaveGlyph(slots, info.glyphId)
 				: digest.mayHave(info.glyphId)) ||
-			(props && shouldSkipGlyph(font, info.glyphId, props))
+			(filter && skipGlyph(filter, info.glyphId, props))
 		)
 			continue;
 		for (let si = 0; si < subtables.length; si++) {
@@ -1312,7 +1318,7 @@ function applyLigatureSubstLookup(
 			while (
 				first < len &&
 				(buffer.isDeleted(first) ||
-					(props && shouldSkipGlyph(font, infos[first]!.glyphId, props)))
+					(filter && skipGlyph(filter, infos[first]!.glyphId, props)))
 			)
 				first++;
 			const next = infos[first];
@@ -1334,7 +1340,7 @@ function applyLigatureSubstLookup(
 									infos[end]!.codepoint === 0x200d &&
 									infos[end]!.glyphId !== id &&
 									isHiddenControl(font, infos[end]!)) ||
-								(props && shouldSkipGlyph(font, infos[end]!.glyphId, props)))
+								(filter && skipGlyph(filter, infos[end]!.glyphId, props)))
 						)
 							end++;
 						if (end >= len || infos[end]?.glyphId !== id) continue nextLigature;
@@ -1369,7 +1375,7 @@ function applyLigatureSubstLookup(
 				for (let j = i + 1; j < end; j++) {
 					if (buffer.isDeleted(j)) continue;
 					if (
-						(props && shouldSkipGlyph(font, infos[j]!.glyphId, props)) ||
+						(filter && skipGlyph(filter, infos[j]!.glyphId, props)) ||
 						(autoJoiner &&
 							infos[j]!.codepoint === 0x200d &&
 							infos[j]!.glyphId !== ligature.componentGlyphIds[component] &&
@@ -1518,6 +1524,7 @@ function applyChainingContextSubstLookup(
 	featureMask = 0,
 ): void {
 	const props = lookupProps(lookup);
+	const filter = filterTable(font, props);
 	const infos = buffer.infos;
 
 	const { digest, subtables: all } = lookup;
@@ -1532,7 +1539,7 @@ function applyChainingContextSubstLookup(
 			!(slots
 				? mayHaveGlyph(slots, info.glyphId)
 				: digest.mayHave(info.glyphId)) ||
-			(props && shouldSkipGlyph(font, info.glyphId, props)) ||
+			(filter && skipGlyph(filter, info.glyphId, props)) ||
 			buffer.isDeleted(i)
 		)
 			continue;
@@ -1926,6 +1933,7 @@ function matchChainingFormat3(
 	lookupFlag: number,
 ): boolean {
 	const infos = buffer.infos;
+	const filter = filterTable(font, lookupFlag);
 	// Most subtables do not cover the current glyph. Reject them before
 	// walking backwards through context or checking mark classes.
 	// Check input sequence
@@ -1934,9 +1942,9 @@ function matchChainingFormat3(
 	for (let i = 0; i < inputCoverages.length; i++) {
 		const coverage = inputCoverages[i]!;
 		while (
-			lookupFlag &&
+			filter &&
 			inputPos < infos.length &&
-			shouldSkipGlyph(font, infos[inputPos]?.glyphId, lookupFlag)
+			skipGlyph(filter, infos[inputPos]?.glyphId, lookupFlag)
 		) {
 			inputPos++;
 		}
@@ -1956,8 +1964,8 @@ function matchChainingFormat3(
 		const coverage = backtrackCoverages[b]!;
 		while (
 			backtrackPos >= 0 &&
-			((lookupFlag &&
-				shouldSkipGlyph(font, infos[backtrackPos]?.glyphId, lookupFlag)) ||
+			((filter &&
+				skipGlyph(filter, infos[backtrackPos]?.glyphId, lookupFlag)) ||
 				(infos[backtrackPos]!.codepoint === 0x200d &&
 					!coverage.covers(infos[backtrackPos]!.glyphId) &&
 					isHiddenControl(font, infos[backtrackPos]!)))
@@ -1976,8 +1984,8 @@ function matchChainingFormat3(
 		const coverage = lookaheadCoverages[l]!;
 		while (
 			lookaheadPos < infos.length &&
-			((lookupFlag &&
-				shouldSkipGlyph(font, infos[lookaheadPos]?.glyphId, lookupFlag)) ||
+			((filter &&
+				skipGlyph(filter, infos[lookaheadPos]?.glyphId, lookupFlag)) ||
 				(infos[lookaheadPos]!.codepoint === 0x200d &&
 					!coverage.covers(infos[lookaheadPos]!.glyphId) &&
 					isHiddenControl(font, infos[lookaheadPos]!)))
@@ -2777,7 +2785,7 @@ function applyMarkBasePosLookup(
 			if (baseCoverageIndex === null) continue;
 
 			const markRecord = subtable.markArray.markRecords[markCoverageIndex];
-			const matrix = subtable[baseRows];
+			const matrix = subtable[attachmentRows];
 			const baseRecord = matrix
 				? (matrix.rows[baseCoverageIndex] ?? matrix.read(baseCoverageIndex))
 				: subtable.baseArray[baseCoverageIndex];
@@ -2863,7 +2871,10 @@ function applyMarkLigaturePosLookup(
 			if (ligCoverageIndex === null) continue;
 
 			const markRecord = subtable.markArray.markRecords[markCoverageIndex];
-			const ligAttach = subtable.ligatureArray[ligCoverageIndex];
+			const matrix = subtable[attachmentRows];
+			const ligAttach = matrix
+				? (matrix.rows[ligCoverageIndex] ?? matrix.read(ligCoverageIndex))
+				: subtable.ligatureArray[ligCoverageIndex];
 
 			if (!markRecord || !ligAttach) continue;
 
@@ -2978,7 +2989,10 @@ function applyMarkMarkPosLookup(
 			if (mark2CoverageIndex === null) continue;
 
 			const mark1Record = subtable.mark1Array.markRecords[mark1CoverageIndex];
-			const mark2Record = subtable.mark2Array[mark2CoverageIndex];
+			const matrix = subtable[attachmentRows];
+			const mark2Record = matrix
+				? (matrix.rows[mark2CoverageIndex] ?? matrix.read(mark2CoverageIndex))
+				: subtable.mark2Array[mark2CoverageIndex];
 
 			if (!mark1Record || !mark2Record) continue;
 
@@ -3489,14 +3503,17 @@ function shouldSkipGlyph(
 	glyphId: GlyphId,
 	lookupFlag: number,
 ): boolean {
-	// Fast path: if no ignore flags are set, nothing to skip
-	// This avoids GDEF lookup for the common case of lookupFlag === 0
-	if ((lookupFlag & 0xff1e) === 0) return false;
+	const filter = filterTable(font, lookupFlag);
+	return !!filter && skipGlyph(filter, glyphId, lookupFlag);
+}
 
-	const gdef = font.gdef;
-	if (!gdef) return false;
+// Only ignore flags, mark filtering sets and attachment types affect filtering.
+function filterTable(font: Font, props: number): GdefTable | null {
+	return props & 0xff1e ? font.gdef : null;
+}
 
-	return skipClass(gdef, glyphId, getGlyphClass(gdef, glyphId), lookupFlag);
+function skipGlyph(gdef: GdefTable, glyphId: GlyphId, props: number): boolean {
+	return skipClass(gdef, glyphId, getGlyphClass(gdef, glyphId), props);
 }
 
 function skipClass(

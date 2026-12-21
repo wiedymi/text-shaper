@@ -2,7 +2,7 @@ import type { Font } from "../../../src/font/font.ts";
 import { GlyphBuffer } from "../../../src/buffer/glyph-buffer.ts";
 import { __testing as shaper } from "../../../src/shaper/shaper.ts";
 import {
-	baseRows,
+	attachmentRows,
 	parseMarkBasePos,
 	parseMarkLigaturePos,
 	parseMarkMarkPos,
@@ -82,21 +82,23 @@ test("anchor matrices keep null cells and reject a truncated final row", () => {
 	expect(() => incomplete.baseArray).toThrow();
 	expect(() => incomplete.baseArray).toThrow();
 	const base = parseMarkBasePos(words(data), [0])[0]!;
-	const matrix = base[baseRows]!;
+	const matrix = base[attachmentRows]!;
 	expect(matrix.read(2)).toBeUndefined();
 	const second = matrix.read(1)!;
 	expect(matrix.rows[0]).toBeUndefined();
 	expect(base.baseArray[1]).toBe(second);
-	expect(base[baseRows]).toBeUndefined();
+	expect(base[attachmentRows]).toBeUndefined();
 	expect(base.baseArray).toBe(base.baseArray);
 	const broken = [...data];
 	broken[21] = 0xffff;
 	const partial = parseMarkBasePos(words(broken), [0])[0]!;
-	expect(partial[baseRows]?.read(0)?.baseAnchors[1]?.xCoordinate).toBe(25);
+	expect(partial[attachmentRows]?.read(0)?.baseAnchors[1]?.xCoordinate).toBe(
+		25,
+	);
 	expect(() => partial.baseArray).toThrow();
 	expect(() => partial.baseArray).toThrow();
 	partial.baseArray = [];
-	expect(partial[baseRows]).toBeUndefined();
+	expect(partial[attachmentRows]).toBeUndefined();
 	const marks = parseMarkMarkPos(words(data), [0])[0]!;
 	expect(marks.mark2Array).toBe(marks.mark2Array);
 	const anchor = { xCoordinate: 25, yCoordinate: -25 };
@@ -119,6 +121,46 @@ test("anchor matrices keep null cells and reject a truncated final row", () => {
 		{ ligatureAnchors: [anchor, null] },
 	]);
 	expect(() => parseMarkLigaturePos(words(ligature, 48), [0])).toThrow();
+});
+
+test("attachment rows decode independently and keep edits when exposed", () => {
+	// Two rows, one class. The second anchor lies outside the table.
+	const header = [
+		1, 12, 18, 1, 26, 38, 1, 1, 5, 1, 2, 6, 7, 1, 0, 6, 1, 10, -10,
+	];
+	const marks = parseMarkMarkPos(
+		words([...header, 2, 6, 0xffff, 1, 25, -25]),
+		[0],
+	)[0]!;
+	const first = marks[attachmentRows]!.read(0)!;
+	expect(first.mark2Anchors[0]?.xCoordinate).toBe(25);
+	expect(() => marks.mark2Array).toThrow();
+	expect(marks[attachmentRows]!.read(0)).toBe(first);
+	marks.mark2Array = [first];
+	expect(marks[attachmentRows]).toBeUndefined();
+
+	// Each component uses its own attachment as the origin for offsets.
+	const ligatures = [...header, 2, 6, 16, 1, 4, 1, 15, 30, 1, 4, 1, 40, 50];
+	const table = parseMarkLigaturePos(words(ligatures), [0])[0]!;
+	const rows = table[attachmentRows]!;
+	expect(rows.read(-1)).toBeUndefined();
+	expect(rows.read(2)).toBeUndefined();
+	const last = rows.read(1)!;
+	expect(rows.rows[0]).toBeUndefined();
+	expect(last.componentRecords[0]!.ligatureAnchors[0]?.xCoordinate).toBe(40);
+	last.componentRecords.length = 0;
+	expect(table.ligatureArray[1]).toBe(last);
+	expect(table.ligatureArray[1]!.componentRecords).toEqual([]);
+	expect(table[attachmentRows]).toBeUndefined();
+	ligatures[28] = 0xffff;
+	const partial = parseMarkLigaturePos(words(ligatures), [0])[0]!;
+	expect(
+		partial[attachmentRows]!.read(0)!.componentRecords[0]!.ligatureAnchors[0]
+			?.xCoordinate,
+	).toBe(15);
+	expect(() => partial.ligatureArray).toThrow();
+	partial.ligatureArray = [];
+	expect(partial[attachmentRows]).toBeUndefined();
 });
 
 test("chaining rules share coverage by file position, not local offset", () => {
@@ -214,6 +256,35 @@ test("pair set edits and replacements override decoded kerning rows", () => {
 	expect(getKerning(lookup, 6, 9)?.xAdvance1).toBe(13);
 	table.pairSets = [];
 	expect(getKerning(lookup, 5, 7)).toBeNull();
+});
+
+test("mixed pair adjustments keep both glyphs and independent writable rows", () => {
+	// Shared offset with x placement and advance on the first glyph, y placement
+	// and advance on the second. Each public row must still be independent.
+	const data = [
+		2, 0, 1, 8, 1, 14, 5, 10, 2, 22, 22, 1, 2, 5, 6, 1, 7, -9, 0, 15, -32768,
+	];
+	expect(
+		() =>
+			__testing.parseGposLookup(words(data, data.length * 2 - 1))?.subtables,
+	).toThrow();
+	const lookup = __testing.parseGposLookup(words(data));
+	if (lookup?.type !== GposLookupType.Pair)
+		throw new Error("expected pair lookup");
+	const table = lookup.subtables[0];
+	if (table?.format !== 1) throw new Error("expected explicit pairs");
+	const buffer = new GlyphBuffer();
+	buffer.initFromCodepoints([6, 7], [0, 1], (cp) => cp);
+	const [a, b] = buffer.positions;
+	expect(applyKerningDirect(lookup, 6, 7, a!, b!)).toBe(true);
+	expect([a!.xOffset, a!.xAdvance, b!.yOffset, b!.yAdvance]).toEqual([
+		-9, 0, 15, -32768,
+	]);
+	table.pairSets[1]!.pairValueRecords[0]!.value1.xAdvance = 17;
+	expect(getKerning(lookup, 6, 7)?.xAdvance1).toBe(17);
+	expect(getKerning(lookup, 5, 7)?.xAdvance1).toBe(0);
+	table.pairSets = [];
+	expect(getKerning(lookup, 6, 7)).toBeNull();
 });
 
 test("packed pair rows handle odd, shared and reversed offsets without aliasing edits", () => {

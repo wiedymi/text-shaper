@@ -1,7 +1,9 @@
 import { describe, expect, test, beforeAll } from "bun:test";
+import { ArabicFeatureMask } from "../../src/shaper/complex/arabic.ts";
 import { Font } from "../../src/font/font.ts";
 import {
 	createShapePlan,
+	JoinerPolicy,
 	getOrCreateShapePlan,
 	type ShapeFeature,
 } from "../../src/shaper/shape-plan.ts";
@@ -120,6 +122,47 @@ describe("shape plan", () => {
 
 			expect(plan.script).toBe(tag("zzzz"));
 			expect(plan.direction).toBe("ltr");
+		});
+
+		test("shared lookups combine forms and preserve unconditional features", () => {
+			const script = {
+				defaultLangSys: {
+					requiredFeatureIndex: 0,
+					featureIndices: [1, 2, 3, 4],
+				},
+				langSysRecords: [],
+			};
+			const record = (name: string, lookupListIndices: number[]) => ({
+				featureTag: tag(name),
+				feature: { lookupListIndices },
+			});
+			const gsub = {
+				scriptList: { scripts: [{ scriptTag: tag("arab"), script }] },
+				featureList: {
+					features: [
+						record("isol", [2]),
+						record("init", [2, 0, 1]),
+						record("medi", [0, 1]),
+						record("liga", [1, 2]),
+						record("mark", [1]),
+					],
+				},
+				lookups: [{}, {}, {}],
+			};
+			const plan = createShapePlan(
+				{ gsub, gpos: null } as unknown as Font,
+				"arab",
+				null,
+				"rtl",
+			);
+			expect(plan.gsubLookups.map(({ lookup, ...entry }) => entry)).toEqual([
+				{
+					index: 0,
+					featureMask: ArabicFeatureMask.Init | ArabicFeatureMask.Medi,
+				},
+				{ index: 1, joinerPolicy: JoinerPolicy.Block },
+				{ index: 2, joinerPolicy: JoinerPolicy.Skip },
+			]);
 		});
 
 		test("includes nested lookup indices in the GSUB lookup map", () => {
