@@ -24,6 +24,8 @@ import {
 	type MarkBasePosLookup,
 	type MarkLigaturePosLookup,
 	type MarkMarkPosLookup,
+	type PairPosFormat1,
+	type PairPosFormat2,
 	type PairPosLookup,
 	type SinglePosLookup,
 } from "../font/tables/gpos.ts";
@@ -69,7 +71,7 @@ import {
 	MorxSubtableType,
 } from "../font/tables/morx.ts";
 import { chainingRows } from "../layout/structures/chaining.ts";
-import type { ClassDef } from "../layout/structures/class-def.ts";
+import { type ClassDef, classIndex } from "../layout/structures/class-def.ts";
 import type { Coverage } from "../layout/structures/coverage.ts";
 import {
 	getMarkAttachmentType,
@@ -630,6 +632,7 @@ function normalizeLatin(
 	return result;
 }
 
+const defaultMayHave = SetDigest.prototype.mayHave;
 const defaultGlyphId = Font.prototype.glyphId;
 const defaultAdvanceWidth = Font.prototype.advanceWidth;
 
@@ -2239,6 +2242,7 @@ function applyGpos(
 	// GSUB build their own filter from the final IDs.
 	const bufferDigest = substitutions ?? SetDigest.forBuffer(len);
 	const glyphClasses = font.gdef?.glyphClassDef;
+	const classes = classIndex(glyphClasses, len);
 	let baseIndexArray = _emptyBaseIndex;
 	let manualBases: Int32Array | undefined;
 	let lastJoiner = -1;
@@ -2260,7 +2264,9 @@ function applyGpos(
 				lastJoiner = i;
 			continue;
 		}
-		const cls = glyphClasses.get(id);
+		const cls = classes
+			? (classes.values[id - classes.first] ?? 0)
+			: glyphClasses.get(id);
 		if (cls === GlyphClass.Mark) {
 			if (zeroMarks) buffer.positions[i]!.xAdvance = 0;
 			else if (!spacingMarks && buffer.positions[i]!.xAdvance)
@@ -2558,6 +2564,51 @@ function applySinglePosLookup(
 	}
 }
 
+// Resolve the class indices and input filter once for the entire run.
+function applyClassKerning(
+	buffer: GlyphBuffer,
+	digest: SetDigest,
+	table: PairPosFormat2,
+	matrix: Int16Array,
+	exceptions?: PairPosFormat1,
+) {
+	const { infos, positions } = buffer;
+	const len = infos.length;
+	const { coverage, classDef1, classDef2, class1Count, class2Count } = table;
+	const left = classIndex(classDef1, len),
+		right = classIndex(classDef2, len);
+	const rows = left?.values,
+		columns = right?.values,
+		firstRow = left?.first ?? 0,
+		firstColumn = right?.first ?? 0;
+	const slots = digest.mayHave === defaultMayHave ? digest.glyphSlots : null;
+	for (let i = 0; i < len - 1; i++) {
+		const gid1 = infos[i]!.glyphId;
+		if (!(slots ? mayHaveGlyph(slots, gid1) : digest.mayHave(gid1))) continue;
+		const gid2 = infos[i + 1]!.glyphId;
+		if (exceptions) {
+			const index = exceptions.coverage.get(gid1);
+			if (index !== null) {
+				const match = explicitPair(exceptions, index, gid2);
+				if (match !== undefined) {
+					const delta =
+						typeof match === "number" ? match : match.value1.xAdvance;
+					if (delta) positions[i]!.xAdvance += delta;
+					continue;
+				}
+			}
+		}
+		if (coverage.get(gid1) === null) continue;
+		const row = rows ? (rows[gid1 - firstRow] ?? 0) : classDef1.get(gid1);
+		const col = columns
+			? (columns[gid2 - firstColumn] ?? 0)
+			: classDef2.get(gid2);
+		if (row >= class1Count || col >= class2Count) continue;
+		const delta = matrix[row * class2Count + col];
+		if (delta) positions[i]!.xAdvance += delta;
+	}
+}
+
 function applyPairPosLookup(
 	font: Font,
 	buffer: GlyphBuffer,
@@ -2601,101 +2652,50 @@ function applyPairPosLookup(
 				(info) => info.codepoint === 0x200d || info.codepoint === 0x200c,
 			));
 	if (!needsSkip) {
-		// SUPER-FAST PATH: Single subtable (very common for kerning)
-		// Inline all logic to avoid function call overhead
+		// A specific pair overrides the class matrix, even for a zero advance.
+		const first = subtables[0];
+		const second = subtables[1];
 		if (
-			subtableCount === 1 &&
-			!(subtables[0]!.valueFormat1 & ~4) &&
-			!subtables[0]!.valueFormat2
+			first &&
+			subtableCount <= 2 &&
+			!(first.valueFormat1 & ~4) &&
+			!first.valueFormat2
 		) {
-			const subtable = subtables[0]!;
-			const coverage = subtable.coverage;
-
-			if (subtable.format === 1) {
-				// Format 1: Per-glyph pair sets with binary search
-				for (let i = 0; i < len - 1; i++) {
-					const gid1 = infos[i]!.glyphId;
-					if (!digest.mayHave(gid1)) continue;
-					const coverageIndex = coverage.get(gid1);
-					if (coverageIndex === null) continue;
-					const match = explicitPair(
-						subtable,
-						coverageIndex,
-						infos[i + 1]!.glyphId,
-					);
-					const delta =
-						typeof match === "number" ? match : match?.value1.xAdvance;
-					if (delta) positions[i]!.xAdvance += delta;
-				}
-				return;
-			}
-			// Format 2: Class-based kerning
-			const classDef1 = subtable.classDef1;
-			const classDef2 = subtable.classDef2;
-			const matrix = subtable[classAdvances];
-			if (matrix) {
-				const width = subtable.class2Count;
-				for (let i = 0; i < len - 1; i++) {
-					const gid1 = infos[i]!.glyphId;
-					if (!digest.mayHave(gid1) || coverage.get(gid1) === null) continue;
-					const row = classDef1.get(gid1);
-					const col = classDef2.get(infos[i + 1]!.glyphId);
-					if (row >= subtable.class1Count || col >= width) continue;
-					const delta = matrix[row * width + col];
-					if (delta) positions[i]!.xAdvance += delta;
-				}
-				return;
-			}
-		}
-
-		// FAST PATH: Two subtables (Format 1 + Format 2) - common for kerning
-		// Inline both lookups to avoid function call overhead
-		if (subtableCount === 2) {
-			const st0 = subtables[0]!;
-			const st1 = subtables[1]!;
-
-			// Common case: Format 1 (specific pairs) + Format 2 (class-based)
-			if (
-				st0.format === 1 &&
-				st1.format === 2 &&
-				!((st0.valueFormat1 | st1.valueFormat1) & ~4) &&
-				!st0.valueFormat2 &&
-				!st1.valueFormat2 &&
-				st1[classAdvances]
-			) {
-				const cov0 = st0.coverage;
-				const cov1 = st1.coverage;
-				const classDef1 = st1.classDef1;
-				const classDef2 = st1.classDef2;
-				const matrix = st1[classAdvances],
-					width = st1.class2Count;
-				for (let i = 0; i < len - 1; i++) {
-					const gid1 = infos[i]!.glyphId;
-					if (!digest.mayHave(gid1)) continue;
-
-					const gid2 = infos[i + 1]!.glyphId;
-
-					// Try Format 1 first (specific pairs)
-					const covIdx0 = cov0.get(gid1);
-					if (covIdx0 !== null) {
-						const match = explicitPair(st0, covIdx0, gid2);
-						if (match !== undefined) {
-							const delta =
-								typeof match === "number" ? match : match.value1.xAdvance;
-							if (delta) positions[i]!.xAdvance += delta;
+			if (first.format === 1) {
+				if (subtableCount === 1) {
+					const coverage = first.coverage;
+					const slots =
+						digest.mayHave === defaultMayHave ? digest.glyphSlots : null;
+					for (let i = 0; i < len - 1; i++) {
+						const gid1 = infos[i]!.glyphId;
+						if (!(slots ? mayHaveGlyph(slots, gid1) : digest.mayHave(gid1)))
 							continue;
-						}
-					}
-
-					// Fall back to Format 2 (class-based)
-					if (cov1.get(gid1) !== null) {
-						const row = classDef1.get(gid1),
-							col = classDef2.get(gid2);
-						if (row >= st1.class1Count || col >= width) continue;
-						const delta = matrix[row * width + col];
+						const index = coverage.get(gid1);
+						if (index === null) continue;
+						const match = explicitPair(first, index, infos[i + 1]!.glyphId);
+						const delta =
+							typeof match === "number" ? match : match?.value1.xAdvance;
 						if (delta) positions[i]!.xAdvance += delta;
 					}
+					return;
 				}
+				if (
+					second?.format === 2 &&
+					!(second.valueFormat1 & ~4) &&
+					!second.valueFormat2 &&
+					second[classAdvances]
+				) {
+					applyClassKerning(
+						buffer,
+						digest,
+						second,
+						second[classAdvances],
+						first,
+					);
+					return;
+				}
+			} else if (subtableCount === 1 && first[classAdvances]) {
+				applyClassKerning(buffer, digest, first, first[classAdvances]);
 				return;
 			}
 		}

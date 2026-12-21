@@ -3,6 +3,21 @@ import type { GlyphId, uint16 } from "../../types.ts";
 
 import { findRange, fromRanges } from "./glyph-ranges.ts";
 
+interface ClassIndex {
+	first: GlyphId;
+	values: Uint16Array;
+}
+
+function indexedClass({ first, values }: ClassIndex, glyphId: GlyphId): number {
+	const slot = glyphId - first;
+	return slot >= 0 && slot < values.length ? values[slot]! : 0;
+}
+
+const dense = Symbol("dense");
+
+// A single word often touches only a few classes in a large font.
+const indexAfter = 16;
+
 /** Class range record for Format 2 */
 interface ClassRangeRecord {
 	startGlyphId: GlyphId;
@@ -18,9 +33,9 @@ interface ClassRangeRecord {
  */
 export class ClassDef {
 	private constructor(
-		private readonly startGlyphId: GlyphId,
-		private readonly classValueArray: Uint16Array | null,
+		private index: ClassIndex | null,
 		private readonly ranges: ArrayLike<number> | null,
+		private readsBeforeIndex = 0,
 	) {}
 
 	/**
@@ -28,7 +43,7 @@ export class ClassDef {
 	 * @returns Empty ClassDef instance where all glyphs return class 0
 	 */
 	static empty(): ClassDef {
-		return new ClassDef(0, new Uint16Array(0), null);
+		return new ClassDef({ first: 0, values: new Uint16Array(0) }, null);
 	}
 
 	/**
@@ -41,7 +56,7 @@ export class ClassDef {
 		startGlyphId: GlyphId,
 		classValueArray: Uint16Array,
 	): ClassDef {
-		return new ClassDef(startGlyphId, classValueArray, null);
+		return new ClassDef({ first: startGlyphId, values: classValueArray }, null);
 	}
 
 	/**
@@ -63,58 +78,58 @@ export class ClassDef {
 		const first = ranges[0]!;
 		const last = ranges[ranges.length - 2]!;
 		const span = last - first + 1;
-		// Every valid range covers at least one glyph. If that lower bound
-		// already guarantees a dense index, fill it during validation.
-		const limit = 10000;
-		const maxExpansion = 12;
-		let values =
-			span > 0 && span <= limit && span <= (ranges.length / 3) * maxExpansion
-				? new Uint16Array(span)
-				: null;
 		let end = first - 1,
 			covered = 0;
 		for (let i = 0; i < ranges.length; i += 3) {
-			const start = ranges[i]!;
-			const stop = ranges[i + 1]!;
+			const start = ranges[i]!,
+				stop = ranges[i + 1]!;
 			if (start <= end || stop < start || stop > last)
 				throw new Error("Invalid ClassDef range order");
 			end = stop;
-			if (!values) {
-				covered += stop - start + 1;
-				continue;
-			}
-			const value = ranges[i + 2]!;
-			for (let glyph = start - first; glyph <= stop - first; glyph++)
-				values[glyph] = value;
+			covered += stop - start + 1;
 		}
-		if (!values) {
-			if (span > limit || span > covered * maxExpansion)
-				return new ClassDef(0, null, ranges);
-			values = new Uint16Array(span);
-			for (let i = 0; i < ranges.length; i += 3) {
-				const stop = ranges[i + 1]! - first;
-				const value = ranges[i + 2]!;
-				for (let glyph = ranges[i]! - first; glyph <= stop; glyph++)
-					values[glyph] = value;
-			}
-		}
-		return new ClassDef(first, values, ranges);
+		// Limit each direct index to 20 KB and at most 12 slots per covered glyph.
+		if (span > 10000 || span > covered * 12) return new ClassDef(null, ranges);
+		const table = new ClassDef(null, ranges, indexAfter);
+		// The public factory accepts number arrays. Keep its Uint16 conversion.
+		if (!(ranges instanceof Uint16Array)) table.buildIndex();
+		return table;
 	}
 
-	/**
-	 * Get class for a glyph ID
-	 * @param glyphId - The glyph ID to look up
-	 * @returns Class value for the glyph, or 0 if not defined
-	 */
-	get(glyphId: GlyphId): number {
-		if (this.classValueArray) {
-			const index = glyphId - this.startGlyphId;
-			return index >= 0 && index < this.classValueArray.length
-				? this.classValueArray[index]!
-				: 0;
+	private buildIndex(): ClassIndex {
+		const ranges = this.ranges!,
+			first = ranges[0]!;
+		const values = new Uint16Array(ranges[ranges.length - 2]! - first + 1);
+		for (let i = 0; i < ranges.length; i += 3) {
+			const stop = ranges[i + 1]! - first,
+				value = ranges[i + 2]!;
+			for (let g = ranges[i]! - first; g <= stop; g++) values[g] = value;
 		}
+		this.index = { first, values };
+		return this.index;
+	}
 
-		// Binary search for large tables
+	// A long run can use the index from its first glyph. Repeated short runs
+	// reach the same threshold through individual reads.
+	[dense](length: number) {
+		if (!this.index && this.readsBeforeIndex && length >= this.readsBeforeIndex)
+			return this.buildIndex();
+		return this.index;
+	}
+
+	/** Get class for a glyph ID. Unassigned glyphs belong to class zero. */
+	get(glyphId: GlyphId): number {
+		if (this.index) return indexedClass(this.index, glyphId);
+		return this.lookupRange(glyphId);
+	}
+
+	private lookupRange(glyphId: GlyphId): number {
+		if (
+			this.readsBeforeIndex &&
+			(!Number.isInteger(glyphId) || --this.readsBeforeIndex === 0)
+		) {
+			return indexedClass(this.buildIndex(), glyphId);
+		}
 		const ranges = this.ranges!;
 		const offset = findRange(ranges, glyphId);
 		return offset < 0 ? 0 : ranges[offset + 2]!;
@@ -127,10 +142,10 @@ export class ClassDef {
 	 */
 	glyphsInClass(classValue: number): GlyphId[] {
 		if (!this.ranges) {
-			const values = this.classValueArray!;
+			const { first, values } = this.index!;
 			const result: GlyphId[] = [];
 			for (let i = 0; i < values.length; i++)
-				if (values[i] === classValue) result.push(this.startGlyphId + i);
+				if (values[i] === classValue) result.push(first + i);
 			return result;
 		}
 
@@ -143,6 +158,13 @@ export class ClassDef {
 		}
 		return result;
 	}
+}
+
+const defaultGet = ClassDef.prototype.get;
+
+// Read the current index once per loop. Custom class lookups must still run.
+export function classIndex(table: ClassDef | undefined, length: number) {
+	return table?.get === defaultGet ? table[dense](length) : null;
 }
 
 /** Singleton empty ClassDef for external use */

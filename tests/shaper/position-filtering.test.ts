@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { GlyphBuffer } from "../../src/buffer/glyph-buffer.ts";
 import { UnicodeBuffer } from "../../src/buffer/unicode-buffer.ts";
 import { Font } from "../../src/font/font.ts";
-import { GposLookupType } from "../../src/font/tables/gpos.ts";
+import { classAdvances, GposLookupType } from "../../src/font/tables/gpos.ts";
 import { ClassDef } from "../../src/layout/structures/class-def.ts";
 import { Coverage } from "../../src/layout/structures/coverage.ts";
 import { LookupFlag } from "../../src/layout/structures/layout-common.ts";
@@ -257,4 +257,34 @@ test("a pair requires a covered glyph before the last position", async () => {
 	expect(run("V").length).toBe(1);
 	expect(run("AAAAAAAV").length).toBe(8);
 	expect(() => run("AAAAAAVA")).toThrow("read pair records");
+});
+
+test("explicit zero pairs override indexed kerning and edited class lookups", () => {
+	const { font, buffer, digest, coverage } = run([1, 2, 1, 3, 1, 4]);
+	const left = ClassDef.format1(1, Uint16Array.of(1));
+	const right = ClassDef.format1(2, Uint16Array.of(1, 1));
+	const pair = {
+		format: 1 as const, coverage: Coverage.format1(Uint16Array.of(1)),
+		valueFormat1: 4, valueFormat2: 0,
+		pairSets: [{ pairValueRecords: [
+			{ secondGlyph: 2, value1: { xAdvance: 0 }, value2: {} },
+		] }],
+	};
+	const classes = {
+		format: 2 as const, coverage, valueFormat1: 4, valueFormat2: 0,
+		classDef1: left, classDef2: right, class1Count: 2, class2Count: 2,
+		class1Records: [], [classAdvances]: Int16Array.of(0, 0, -3, -7),
+	};
+	const apply = () => {
+		for (const pos of buffer.positions) pos.xAdvance = 0;
+		__testing.applyPairPosLookup(font, buffer, {
+			type: GposLookupType.Pair, flag: 0, digest, subtables: [pair, classes],
+		}, false);
+		return buffer.positions.map(p => p.xAdvance);
+	};
+	expect(apply()).toEqual([0, 0, -7, 0, -3, 0]);
+	right.get = () => 0;
+	expect(apply()).toEqual([0, 0, -3, 0, -3, 0]);
+	digest.mayHave = () => false;
+	expect(apply()).toEqual([0, 0, 0, 0, 0, 0]);
 });

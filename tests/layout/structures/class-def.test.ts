@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Reader } from "../../../src/font/binary/reader.ts";
 import {
+	classIndex,
 	parseClassDef,
 	parseClassDefAt,
 	EMPTY_CLASS_DEF,
@@ -308,4 +309,38 @@ describe("ClassDef", () => {
 			expect(() => parseClassDef(reader)).toThrow();
 		});
 	});
+});
+
+test("parsed class ranges preserve gaps and explicit zeroes after repeated reads", () => {
+	const bytes = createBuffer(
+		0, 2, 0, 2,
+		255, 248, 255, 250, 0, 0,
+		255, 253, 255, 255, 255, 255,
+	);
+	const table = parseClassDef(new Reader(bytes));
+	new Uint8Array(bytes).fill(0);
+	expect(classIndex(table, 1)).toBeNull();
+	for (let i = 0; i < 8; i++) {
+		expect(table.get(65527)).toBe(0);
+		expect(table.get(65530)).toBe(0);
+		expect(table.get(65532)).toBe(0);
+		expect(table.get(65535)).toBe(65535);
+		expect(table.get(65536)).toBe(0);
+	}
+	expect(classIndex(table, 1)?.first).toBe(65528);
+	expect(table.glyphsInClass(0)).toEqual([65528, 65529, 65530]);
+	expect(table.glyphsInClass(65535)).toEqual([65533, 65534, 65535]);
+});
+
+test("long runs build bounded class indices and honor custom lookups", () => {
+	const dense = parseClassDef(new Reader(createBuffer(0, 2, 0, 1, 0, 4, 0, 8, 0, 7)));
+	const sparse = parseClassDef(new Reader(createBuffer(
+		0, 2, 0, 2, 0, 4, 0, 4, 0, 7, 255, 255, 255, 255, 0, 1,
+	)));
+	expect(classIndex(dense, 100)?.values).toEqual(new Uint16Array(5).fill(7));
+	expect(classIndex(sparse, 65536)).toBeNull();
+	expect(sparse.get(65535)).toBe(1);
+	dense.get = () => 42;
+	expect(classIndex(dense, 100)).toBeNull();
+	expect(dense.get(6)).toBe(42);
 });
