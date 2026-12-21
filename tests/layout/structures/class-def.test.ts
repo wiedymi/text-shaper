@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { Reader } from "../../../src/font/binary/reader.ts";
 import {
 	classIndex,
+	classStart,
 	parseClassDef,
 	parseClassDefAt,
 	EMPTY_CLASS_DEF,
@@ -327,7 +328,8 @@ test("parsed class ranges preserve gaps and explicit zeroes after repeated reads
 		expect(table.get(65535)).toBe(65535);
 		expect(table.get(65536)).toBe(0);
 	}
-	expect(classIndex(table, 1)?.first).toBe(65528);
+	expect(classIndex(table, 1)).toBeInstanceOf(Uint16Array);
+	expect(table[classStart]).toBe(65528);
 	expect(table.glyphsInClass(0)).toEqual([65528, 65529, 65530]);
 	expect(table.glyphsInClass(65535)).toEqual([65533, 65534, 65535]);
 });
@@ -337,7 +339,7 @@ test("long runs build bounded class indices and honor custom lookups", () => {
 	const sparse = parseClassDef(new Reader(createBuffer(
 		0, 2, 0, 2, 0, 4, 0, 4, 0, 7, 255, 255, 255, 255, 0, 1,
 	)));
-	expect(classIndex(dense, 100)?.values).toEqual(new Uint16Array(5).fill(7));
+	expect(classIndex(dense, 100)).toEqual(new Uint16Array(5).fill(7));
 	expect(classIndex(sparse, 65536)).toBeNull();
 	expect(sparse.get(65535)).toBe(1);
 	dense.get = () => 42;

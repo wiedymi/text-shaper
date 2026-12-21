@@ -71,7 +71,11 @@ import {
 	MorxSubtableType,
 } from "../font/tables/morx.ts";
 import { chainingRows } from "../layout/structures/chaining.ts";
-import { type ClassDef, classIndex } from "../layout/structures/class-def.ts";
+import {
+	type ClassDef,
+	classIndex,
+	classStart,
+} from "../layout/structures/class-def.ts";
 import type { Coverage } from "../layout/structures/coverage.ts";
 import {
 	getMarkAttachmentType,
@@ -2242,7 +2246,8 @@ function applyGpos(
 	// GSUB build their own filter from the final IDs.
 	const bufferDigest = substitutions ?? SetDigest.forBuffer(len);
 	const glyphClasses = font.gdef?.glyphClassDef;
-	const classes = classIndex(glyphClasses, len);
+	const classes = classIndex(glyphClasses, len),
+		firstClass = classes ? glyphClasses![classStart] : 0;
 	let baseIndexArray = _emptyBaseIndex;
 	let manualBases: Int32Array | undefined;
 	let lastJoiner = -1;
@@ -2265,7 +2270,7 @@ function applyGpos(
 			continue;
 		}
 		const cls = classes
-			? (classes.values[id - classes.first] ?? 0)
+			? (classes[id - firstClass] ?? 0)
 			: glyphClasses.get(id);
 		if (cls === GlyphClass.Mark) {
 			if (zeroMarks) buffer.positions[i]!.xAdvance = 0;
@@ -2575,12 +2580,10 @@ function applyClassKerning(
 	const { infos, positions } = buffer;
 	const len = infos.length;
 	const { coverage, classDef1, classDef2, class1Count, class2Count } = table;
-	const left = classIndex(classDef1, len),
-		right = classIndex(classDef2, len);
-	const rows = left?.values,
-		columns = right?.values,
-		firstRow = left?.first ?? 0,
-		firstColumn = right?.first ?? 0;
+	const rows = classIndex(classDef1, len),
+		columns = classIndex(classDef2, len),
+		firstRow = rows ? classDef1[classStart] : 0,
+		firstColumn = columns ? classDef2[classStart] : 0;
 	const slots = digest.mayHave === defaultMayHave ? digest.glyphSlots : null;
 	for (let i = 0; i < len - 1; i++) {
 		const gid1 = infos[i]!.glyphId;
