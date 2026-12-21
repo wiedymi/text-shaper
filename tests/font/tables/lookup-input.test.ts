@@ -192,3 +192,24 @@ test("a single input rule does not require the last glyph of a longer alternativ
 	shaper.applyGsub(font, buffer, plan);
 	expect(buffer.infos[0]!.glyphId).toBe(12);
 });
+
+test("short runs can rule out collisions before decoding a substitution", () => {
+	// 7 shares its low bits with 39 and its upper bits with 9.
+	const lookup = sub.parseGsubLookup(
+		words([1, 0, 1, 8, 1, 6, 5, 1, 2, 9, 39]),
+	)!;
+	const getter = Object.getOwnPropertyDescriptor(lookup, "subtables")!.get!;
+	let requests = 0;
+	Object.defineProperty(lookup, "subtables", {
+		get() {
+			requests++;
+			return getter.call(lookup);
+		},
+	});
+	const plan = { gsubLookups: [{ index: 0, lookup }] } as ShapePlan;
+	shaper.applyGsub(font, glyphs(8), plan);
+	expect(requests).toBe(0);
+	const buffer = glyphs(9);
+	shaper.applyGsub(font, buffer, plan);
+	expect(buffer.infos[1]!.glyphId).toBe(14);
+});
