@@ -55,13 +55,15 @@ test("the faster engine has the longer bar and the lead is based on throughput",
 });
 
 test("charts exclude incomplete rendering and unmatched segmentation", () => {
-	expect(comparisons.shaping.map((row) => row.label)).toEqual(
-		data.shaping
-			.filter(
-				(row) => row.status === "match" && row.theirs && !row.missing.length,
-			)
-			.map((row) => row.name),
-	);
+	for (const key of ["shaping", "firstUse"] as const) {
+		expect(comparisons[key].map((row) => row.label)).toEqual(
+			data[key]
+				.filter(
+					(row) => row.status === "match" && row.theirs && !row.missing.length,
+				)
+				.map((row) => row.name),
+		);
+	}
 	expect(comparisons.segmentation.map((row) => row.label)).toEqual(
 		data.segmentation
 			.filter((row) => row.theirs && row.count === row.referenceCount)

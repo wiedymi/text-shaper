@@ -6,9 +6,13 @@ const props = defineProps<{ section: keyof typeof comparisons }>()
 const rows = computed(() => comparisons[props.section])
 const engines = computed(() => ({
 	ours: "text-shaper",
-	theirs: props.section === "shaping" ? "harfbuzzjs" : "Intl.Segmenter",
+	theirs: props.section === "segmentation" ? "Intl.Segmenter" : "harfbuzzjs",
 }))
-const unit = computed(() => props.section === "shaping" ? "paragraphs" : "strings")
+const unit = computed(() => ({
+	shaping: "paragraphs",
+	firstUse: "words with a fresh font",
+	segmentation: "strings",
+})[props.section])
 const filters = computed(() => {
 	const items = { all: "All", ...engines.value, tie: "Tied" }
 	return Object.entries(items).map(([key, label]) => ({
@@ -24,7 +28,7 @@ const format = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 5 })
 </script>
 
 <template>
-	<section v-if="rows.length" class="comparison" :aria-label="section + ' speed comparisons'">
+	<section v-if="rows.length" class="comparison" :aria-label="section === 'firstUse' ? 'First use speed comparisons' : section + ' speed comparisons'">
 		<div class="controls">
 			<span class="caption">Filter by faster engine</span>
 			<div class="filters" role="group" aria-label="Filter by faster engine">

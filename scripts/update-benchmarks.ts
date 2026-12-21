@@ -52,33 +52,59 @@ const meta = {
 	sampling,
 };
 
+const scripts = [...SCRIPTS, ...ADDITIONAL_SCRIPTS];
 const shaping = [];
-for (const config of [...SCRIPTS, ...ADDITIONAL_SCRIPTS]) {
+const firstUse = [];
+for (const config of scripts) shaping.push(await measureShaping(config, false));
+for (const config of scripts) firstUse.push(await measureShaping(config, true));
+
+async function measureShaping(
+	config: (typeof scripts)[number],
+	fresh: boolean,
+) {
 	const { script, direction, textDir, name } = config;
-	const file = config.texts.find((path) => path.startsWith("paragraph_long"))!;
+	const file = fresh
+		? "word_1.txt"
+		: config.texts.find((path) => path.startsWith("paragraph_long"))!;
 	const text = (
 		await Bun.file(`${config.textsDir ?? TEXTS_DIR}/${textDir}/${file}`).text()
 	).trim();
-	if (!text) throw new Error(`Empty paragraph for ${name}`);
+	if (!text) throw new Error(`Empty ${file} for ${name}`);
 	const bytes = await Bun.file(
 		`${config.fontDir ?? FONTS_DIR}/${config.font}`,
 	).arrayBuffer();
-	const font = Font.load(bytes);
-	const blob = hb.createBlob(bytes);
-	const face = hb.createFace(blob, 0);
-	const hbFont = hb.createFont(face);
+	const font = fresh ? undefined : Font.load(bytes);
 	const local = () =>
-		shape(font, new UnicodeBuffer().addStr(text), { script, direction });
+		shape(font ?? Font.load(bytes), new UnicodeBuffer().addStr(text), {
+			script,
+			direction,
+		});
+	function createReference() {
+		const blob = hb.createBlob(bytes);
+		const face = hb.createFace(blob, 0);
+		const font = hb.createFont(face);
+		return {
+			font,
+			destroy() {
+				font.destroy();
+				face.destroy();
+				blob.destroy();
+			},
+		};
+	}
+	const cached = fresh ? undefined : createReference();
 	const reference = (read = false) => {
+		const handle = cached ?? createReference();
 		const buffer = hb.createBuffer();
 		try {
 			buffer.addText(text);
 			buffer.setScript(script);
 			buffer.setDirection(direction);
-			hb.shape(hbFont, buffer);
+			hb.shape(handle.font, buffer);
 			if (read) return buffer.json();
 		} finally {
 			buffer.destroy();
+			if (!cached) handle.destroy();
 		}
 	};
 	try {
@@ -99,12 +125,13 @@ for (const config of [...SCRIPTS, ...ADDITIONAL_SCRIPTS]) {
 		const missing = actual
 			.filter((glyph) => glyph.g === 0)
 			.map((glyph) => codepoints[glyph.cl].codePointAt(0)!);
-		const batch = 5;
+		const batch = fresh ? 1 : 5;
 		const [ours, theirs] = sample(
 			batch,
 			status === "match" ? [local, reference] : [local],
 		);
-		shaping.push({
+		console.log(name, file, actual.length, expected.length, status);
+		return {
 			id: textDir,
 			name,
 			file,
@@ -119,12 +146,9 @@ for (const config of [...SCRIPTS, ...ADDITIONAL_SCRIPTS]) {
 			batch,
 			ours,
 			theirs,
-		});
-		console.log(name, actual.length, expected.length, status);
+		};
 	} finally {
-		hbFont.destroy();
-		face.destroy();
-		blob.destroy();
+		cached?.destroy();
 	}
 }
 
@@ -263,7 +287,7 @@ for (const text of [
 		theirs,
 	});
 }
-const data = { meta, shaping, costs, raster, segmentation };
+const data = { meta, shaping, firstUse, costs, raster, segmentation };
 await Bun.write(
 	"docs/.vitepress/data/benchmarks.json",
 	JSON.stringify(data, null, 2) + "\n",

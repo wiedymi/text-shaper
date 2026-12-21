@@ -1,14 +1,14 @@
 {
   "meta": {
-    "date": "2026-12-20T11:12:38.723Z",
+    "date": "2026-12-21T09:40:06.082Z",
     "version": "0.1.30",
-    "commit": "6cca7ff",
+    "commit": "1321116",
     "modified": false,
-    "build": "62aff870a501f3173cf7b7fa6fb1be99bed5b7ad159903426721a16ace4d46b4",
+    "build": "34b90cf511d42dcc981b9aff975d14323844d83a9ada883c31f71aa3aa1a209e",
     "platform": "darwin 27.2.0 arm64",
     "cpu": "Apple M1 Pro",
     "memory": "16 GiB",
-    "runtime": "Bun 1.4.5",
+    "runtime": "Bun 1.5.0",
     "harfbuzzjs": "0.4.13",
     "opentype": "1.3.4",
     "freetype2": "2.1.0",
@@ -33,14 +33,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 164.3,
-        "p95": 268.8,
-        "p99": 297.7
+        "p50": 77.57,
+        "p95": 139.4,
+        "p99": 179.9
       },
       "theirs": {
-        "p50": 181.2,
-        "p95": 195.1,
-        "p99": 203.8
+        "p50": 180.5,
+        "p95": 202,
+        "p99": 210.7
       }
     },
     {
@@ -57,14 +57,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 334.4,
-        "p95": 461.9,
-        "p99": 517.1
+        "p50": 121.8,
+        "p95": 189,
+        "p99": 219.5
       },
       "theirs": {
-        "p50": 266.5,
-        "p95": 289.8,
-        "p99": 299.8
+        "p50": 269.3,
+        "p95": 301,
+        "p99": 309.1
       }
     },
     {
@@ -81,14 +81,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 204.7,
-        "p95": 281.1,
-        "p99": 320.9
+        "p50": 82.64,
+        "p95": 150.7,
+        "p99": 202.2
       },
       "theirs": {
-        "p50": 120.8,
-        "p95": 129.8,
-        "p99": 136.6
+        "p50": 121.2,
+        "p95": 134.2,
+        "p99": 142.8
       }
     },
     {
@@ -105,14 +105,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 707.5,
-        "p95": 809.2,
-        "p99": 845.5
+        "p50": 364,
+        "p95": 478.7,
+        "p99": 547.3
       },
       "theirs": {
-        "p50": 658,
-        "p95": 680.3,
-        "p99": 695.2
+        "p50": 679.4,
+        "p95": 714.3,
+        "p99": 733.9
       }
     },
     {
@@ -129,14 +129,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 472.6,
-        "p95": 569.4,
-        "p99": 618.5
+        "p50": 160.6,
+        "p95": 260,
+        "p99": 342.4
       },
       "theirs": {
-        "p50": 285.8,
-        "p95": 303.2,
-        "p99": 311.6
+        "p50": 288.4,
+        "p95": 317.7,
+        "p99": 325.3
       }
     },
     {
@@ -153,14 +153,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 565.3,
-        "p95": 705.1,
-        "p99": 793.5
+        "p50": 334.6,
+        "p95": 430.2,
+        "p99": 480.9
       },
       "theirs": {
-        "p50": 439.2,
-        "p95": 466.1,
-        "p99": 474.9
+        "p50": 451.6,
+        "p95": 484.7,
+        "p99": 500.8
       }
     },
     {
@@ -184,9 +184,9 @@
       "status": "missing glyph",
       "batch": 5,
       "ours": {
-        "p50": 2459,
-        "p95": 2591,
-        "p99": 2651
+        "p50": 1036,
+        "p95": 1190,
+        "p99": 1296
       }
     },
     {
@@ -203,14 +203,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 66.28,
-        "p95": 73.99,
-        "p99": 77.8
+        "p50": 34.06,
+        "p95": 43.37,
+        "p99": 55.98
       },
       "theirs": {
-        "p50": 48.78,
-        "p95": 51.33,
-        "p99": 54.14
+        "p50": 50.16,
+        "p95": 53.4,
+        "p99": 60.58
       }
     },
     {
@@ -227,14 +227,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 48.84,
-        "p95": 53.33,
-        "p99": 56.9
+        "p50": 24.43,
+        "p95": 28.8,
+        "p99": 37.17
       },
       "theirs": {
-        "p50": 39.67,
-        "p95": 42.31,
-        "p99": 47.52
+        "p50": 40.6,
+        "p95": 43.57,
+        "p99": 48.09
       }
     },
     {
@@ -251,14 +251,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 44.36,
-        "p95": 51.76,
-        "p99": 55.25
+        "p50": 21.18,
+        "p95": 24.93,
+        "p99": 31.46
       },
       "theirs": {
-        "p50": 35.97,
-        "p95": 38.73,
-        "p99": 41.21
+        "p50": 36.66,
+        "p95": 40.08,
+        "p99": 45.9
       }
     },
     {
@@ -275,14 +275,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 19.31,
-        "p95": 21.69,
-        "p99": 22.54
+        "p50": 11.93,
+        "p95": 13.6,
+        "p99": 18.06
       },
       "theirs": {
-        "p50": 19.2,
-        "p95": 20.33,
-        "p99": 21.12
+        "p50": 19.53,
+        "p95": 20.48,
+        "p99": 27.6
       }
     },
     {
@@ -299,14 +299,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 18.42,
-        "p95": 19.8,
-        "p99": 20.96
+        "p50": 11.55,
+        "p95": 12.97,
+        "p99": 15
       },
       "theirs": {
-        "p50": 18.2,
-        "p95": 19.23,
-        "p99": 19.87
+        "p50": 18.62,
+        "p95": 19.64,
+        "p99": 23.46
       }
     },
     {
@@ -323,14 +323,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 26.63,
-        "p95": 28.73,
-        "p99": 34.27
+        "p50": 14.26,
+        "p95": 18.11,
+        "p99": 22.6
       },
       "theirs": {
-        "p50": 26.32,
-        "p95": 27.3,
-        "p99": 28.58
+        "p50": 27.09,
+        "p95": 28.78,
+        "p99": 31.57
       }
     },
     {
@@ -347,14 +347,14 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 34.62,
-        "p95": 39.76,
-        "p99": 42.48
+        "p50": 22.63,
+        "p95": 27.52,
+        "p99": 34.42
       },
       "theirs": {
-        "p50": 35.51,
-        "p95": 37.96,
-        "p99": 39.83
+        "p50": 36.62,
+        "p95": 39.13,
+        "p99": 43.22
       }
     },
     {
@@ -371,14 +371,376 @@
       "status": "match",
       "batch": 5,
       "ours": {
-        "p50": 53.99,
-        "p95": 57.69,
-        "p99": 78.92
+        "p50": 28.71,
+        "p95": 32.78,
+        "p99": 39.79
       },
       "theirs": {
-        "p50": 50.83,
-        "p95": 53.73,
-        "p99": 62.27
+        "p50": 52.53,
+        "p95": 55.91,
+        "p99": 59.35
+      }
+    }
+  ],
+  "firstUse": [
+    {
+      "id": "english",
+      "name": "English",
+      "file": "word_1.txt",
+      "font": "NotoSans-Regular.ttf",
+      "script": "latn",
+      "direction": "ltr",
+      "length": 7,
+      "missing": [],
+      "glyphs": 7,
+      "referenceGlyphs": 7,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 174.7,
+        "p95": 290,
+        "p99": 383.8
+      },
+      "theirs": {
+        "p50": 49.29,
+        "p95": 76.13,
+        "p99": 111.1
+      }
+    },
+    {
+      "id": "arabic",
+      "name": "Arabic",
+      "file": "word_1.txt",
+      "font": "NotoSansArabic-Regular.ttf",
+      "script": "arab",
+      "direction": "rtl",
+      "length": 3,
+      "missing": [],
+      "glyphs": 3,
+      "referenceGlyphs": 3,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 96.25,
+        "p95": 119,
+        "p99": 151.7
+      },
+      "theirs": {
+        "p50": 26.83,
+        "p95": 32.96,
+        "p99": 51.25
+      }
+    },
+    {
+      "id": "hebrew",
+      "name": "Hebrew",
+      "file": "word_1.txt",
+      "font": "NotoSansHebrew-Regular.ttf",
+      "script": "hebr",
+      "direction": "rtl",
+      "length": 8,
+      "missing": [],
+      "glyphs": 8,
+      "referenceGlyphs": 8,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 51.21,
+        "p95": 62.75,
+        "p99": 76.5
+      },
+      "theirs": {
+        "p50": 9.25,
+        "p95": 11.75,
+        "p99": 20.88
+      }
+    },
+    {
+      "id": "hindi",
+      "name": "Hindi",
+      "file": "word_1.txt",
+      "font": "NotoSansDevanagari-Regular.ttf",
+      "script": "deva",
+      "direction": "ltr",
+      "length": 4,
+      "missing": [],
+      "glyphs": 4,
+      "referenceGlyphs": 4,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 182.5,
+        "p95": 224,
+        "p99": 297.3
+      },
+      "theirs": {
+        "p50": 48.63,
+        "p95": 56.92,
+        "p99": 80.71
+      }
+    },
+    {
+      "id": "thai",
+      "name": "Thai",
+      "file": "word_1.txt",
+      "font": "NotoSansThai-Regular.ttf",
+      "script": "thai",
+      "direction": "ltr",
+      "length": 11,
+      "missing": [],
+      "glyphs": 11,
+      "referenceGlyphs": 11,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 61.21,
+        "p95": 77.79,
+        "p99": 107.9
+      },
+      "theirs": {
+        "p50": 10.29,
+        "p95": 14.58,
+        "p99": 27.29
+      }
+    },
+    {
+      "id": "khmer",
+      "name": "Khmer",
+      "file": "word_1.txt",
+      "font": "NotoSansKhmer-Regular.ttf",
+      "script": "khmr",
+      "direction": "ltr",
+      "length": 7,
+      "missing": [],
+      "glyphs": 6,
+      "referenceGlyphs": 6,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 183,
+        "p95": 212.4,
+        "p99": 259.5
+      },
+      "theirs": {
+        "p50": 26.88,
+        "p95": 33.13,
+        "p99": 49.5
+      }
+    },
+    {
+      "id": "myanmar",
+      "name": "Myanmar",
+      "file": "word_1.txt",
+      "font": "NotoSansMyanmar-Regular.ttf",
+      "script": "mymr",
+      "direction": "ltr",
+      "length": 3,
+      "missing": [],
+      "glyphs": 3,
+      "referenceGlyphs": 3,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 155.2,
+        "p95": 181.4,
+        "p99": 243.5
+      },
+      "theirs": {
+        "p50": 31.42,
+        "p95": 36.58,
+        "p99": 48.46
+      }
+    },
+    {
+      "id": "russian",
+      "name": "Russian",
+      "file": "word_1.txt",
+      "font": "Arial Unicode.ttf",
+      "script": "cyrl",
+      "direction": "ltr",
+      "length": 6,
+      "missing": [],
+      "glyphs": 6,
+      "referenceGlyphs": 6,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 53.63,
+        "p95": 79.92,
+        "p99": 122.1
+      },
+      "theirs": {
+        "p50": 593,
+        "p95": 758.1,
+        "p99": 886.9
+      }
+    },
+    {
+      "id": "ukrainian",
+      "name": "Ukrainian",
+      "file": "word_1.txt",
+      "font": "Arial Unicode.ttf",
+      "script": "cyrl",
+      "direction": "ltr",
+      "length": 6,
+      "missing": [],
+      "glyphs": 6,
+      "referenceGlyphs": 6,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 50.71,
+        "p95": 70.13,
+        "p99": 100.5
+      },
+      "theirs": {
+        "p50": 595.7,
+        "p95": 815.1,
+        "p99": 965.5
+      }
+    },
+    {
+      "id": "belarusian",
+      "name": "Belarusian",
+      "file": "word_1.txt",
+      "font": "Arial Unicode.ttf",
+      "script": "cyrl",
+      "direction": "ltr",
+      "length": 10,
+      "missing": [],
+      "glyphs": 10,
+      "referenceGlyphs": 10,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 51.54,
+        "p95": 73.5,
+        "p99": 96.04
+      },
+      "theirs": {
+        "p50": 589.5,
+        "p95": 868.9,
+        "p99": 1031
+      }
+    },
+    {
+      "id": "chinese_simplified",
+      "name": "Chinese Simplified",
+      "file": "word_1.txt",
+      "font": "Arial Unicode.ttf",
+      "script": "hani",
+      "direction": "ltr",
+      "length": 2,
+      "missing": [],
+      "glyphs": 2,
+      "referenceGlyphs": 2,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 50.04,
+        "p95": 68.29,
+        "p99": 88.13
+      },
+      "theirs": {
+        "p50": 571.8,
+        "p95": 819.9,
+        "p99": 977.2
+      }
+    },
+    {
+      "id": "chinese_traditional",
+      "name": "Chinese Traditional",
+      "file": "word_1.txt",
+      "font": "Arial Unicode.ttf",
+      "script": "hani",
+      "direction": "ltr",
+      "length": 2,
+      "missing": [],
+      "glyphs": 2,
+      "referenceGlyphs": 2,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 55.13,
+        "p95": 85.54,
+        "p99": 116.4
+      },
+      "theirs": {
+        "p50": 649,
+        "p95": 816.6,
+        "p99": 1025
+      }
+    },
+    {
+      "id": "japanese",
+      "name": "Japanese",
+      "file": "word_1.txt",
+      "font": "Arial Unicode.ttf",
+      "script": "kana",
+      "direction": "ltr",
+      "length": 5,
+      "missing": [],
+      "glyphs": 5,
+      "referenceGlyphs": 5,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 49.04,
+        "p95": 66.08,
+        "p99": 87.08
+      },
+      "theirs": {
+        "p50": 605.3,
+        "p95": 781.8,
+        "p99": 1016
+      }
+    },
+    {
+      "id": "korean",
+      "name": "Korean",
+      "file": "word_1.txt",
+      "font": "Arial Unicode.ttf",
+      "script": "hang",
+      "direction": "ltr",
+      "length": 5,
+      "missing": [],
+      "glyphs": 5,
+      "referenceGlyphs": 5,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 46.92,
+        "p95": 72.88,
+        "p99": 111.9
+      },
+      "theirs": {
+        "p50": 609,
+        "p95": 856.8,
+        "p99": 1018
+      }
+    },
+    {
+      "id": "greek",
+      "name": "Greek",
+      "file": "word_1.txt",
+      "font": "Arial Unicode.ttf",
+      "script": "grek",
+      "direction": "ltr",
+      "length": 4,
+      "missing": [],
+      "glyphs": 4,
+      "referenceGlyphs": 4,
+      "status": "match",
+      "batch": 1,
+      "ours": {
+        "p50": 50.42,
+        "p95": 71.96,
+        "p99": 89.92
+      },
+      "theirs": {
+        "p50": 599.1,
+        "p95": 848,
+        "p99": 1021
       }
     }
   ],
@@ -387,90 +749,90 @@
       "name": "First shape on a fresh font",
       "batch": 1,
       "time": {
-        "p50": 1828,
-        "p95": 2413,
-        "p99": 3699
+        "p50": 187.5,
+        "p95": 217.5,
+        "p99": 270
       }
     },
     {
       "name": "Repeated shape on the same font",
       "batch": 100,
       "time": {
-        "p50": 1.851,
-        "p95": 2.377,
-        "p99": 2.574
+        "p50": 1.218,
+        "p95": 1.366,
+        "p99": 1.756
       }
     },
     {
       "name": "Shape 8 UI labels",
       "batch": 20,
       "time": {
-        "p50": 8.148,
-        "p95": 8.858,
-        "p99": 9.506
+        "p50": 6.779,
+        "p95": 7.398,
+        "p99": 9.694
       }
     },
     {
       "name": "57 code points, default features",
       "batch": 30,
       "time": {
-        "p50": 9.101,
-        "p95": 9.64,
-        "p99": 10.09
+        "p50": 5.2,
+        "p95": 6.033,
+        "p99": 7.467
       }
     },
     {
       "name": "57 code points, kern and liga off",
       "batch": 30,
       "time": {
-        "p50": 7.089,
-        "p95": 7.567,
-        "p99": 7.858
+        "p50": 4.065,
+        "p95": 4.661,
+        "p99": 5.392
       }
     },
     {
       "name": "Look up 10 cached outlines",
       "batch": 300,
       "time": {
-        "p50": 0.06458,
-        "p95": 0.1121,
-        "p99": 0.1135
+        "p50": 0.06278,
+        "p95": 0.1085,
+        "p99": 0.1107
       }
     },
     {
       "name": "Get SVG paths for 10 cached outlines",
       "batch": 100,
       "time": {
-        "p50": 0.105,
-        "p95": 0.1475,
-        "p99": 0.2217
+        "p50": 0.1075,
+        "p95": 0.1854,
+        "p99": 0.3079
       }
     },
     {
       "name": "opentype.js, create 10 paths at 72 px",
       "batch": 30,
       "time": {
-        "p50": 2.615,
-        "p95": 3.792,
-        "p99": 4.186
+        "p50": 2.532,
+        "p95": 3.911,
+        "p99": 5.047
       }
     },
     {
       "name": "Shape and build SVG, 11 code points",
       "batch": 10,
       "time": {
-        "p50": 9.033,
-        "p95": 11.3,
-        "p99": 13.8
+        "p50": 8.137,
+        "p95": 10.53,
+        "p99": 21.06
       }
     },
     {
       "name": "Shape and build SVG, 85 code points",
       "batch": 10,
       "time": {
-        "p50": 109,
-        "p95": 133.2,
-        "p99": 179.4
+        "p50": 106,
+        "p95": 131.6,
+        "p99": 167.8
       }
     }
   ],
@@ -480,9 +842,9 @@
       "mode": "Gray",
       "library": "text-shaper",
       "time": {
-        "p50": 13.21,
-        "p95": 17.63,
-        "p99": 31.99
+        "p50": 12.49,
+        "p95": 20.4,
+        "p99": 24.83
       }
     },
     {
@@ -490,9 +852,9 @@
       "mode": "Gray",
       "library": "freetype2",
       "time": {
-        "p50": 31.67,
-        "p95": 34,
-        "p99": 35.08
+        "p50": 33.65,
+        "p95": 39.49,
+        "p99": 56.15
       }
     },
     {
@@ -500,9 +862,9 @@
       "mode": "Gray",
       "library": "text-shaper",
       "time": {
-        "p50": 17.48,
-        "p95": 18.51,
-        "p99": 21.16
+        "p50": 17.93,
+        "p95": 19.37,
+        "p99": 23.38
       }
     },
     {
@@ -510,9 +872,9 @@
       "mode": "Mono",
       "library": "text-shaper",
       "time": {
-        "p50": 18.18,
-        "p95": 19.38,
-        "p99": 20.02
+        "p50": 18.17,
+        "p95": 20.05,
+        "p99": 27.95
       }
     },
     {
@@ -520,9 +882,9 @@
       "mode": "LCD",
       "library": "text-shaper",
       "time": {
-        "p50": 19.62,
-        "p95": 21.25,
-        "p99": 22.79
+        "p50": 19.85,
+        "p95": 22.01,
+        "p99": 25.01
       }
     },
     {
@@ -530,9 +892,9 @@
       "mode": "Gray",
       "library": "freetype2",
       "time": {
-        "p50": 49.03,
-        "p95": 52.62,
-        "p99": 56.54
+        "p50": 50.98,
+        "p95": 53.68,
+        "p99": 68.94
       }
     },
     {
@@ -540,9 +902,9 @@
       "mode": "Gray",
       "library": "text-shaper",
       "time": {
-        "p50": 30.72,
-        "p95": 32.63,
-        "p99": 33.05
+        "p50": 31.46,
+        "p95": 34.08,
+        "p99": 40.05
       }
     },
     {
@@ -550,9 +912,9 @@
       "mode": "Gray",
       "library": "freetype2",
       "time": {
-        "p50": 115.4,
-        "p95": 121.4,
-        "p99": 124.4
+        "p50": 119.5,
+        "p95": 131,
+        "p99": 149.8
       }
     },
     {
@@ -560,9 +922,9 @@
       "mode": "Gray",
       "library": "text-shaper",
       "time": {
-        "p50": 60.32,
-        "p95": 64.13,
-        "p99": 66.77
+        "p50": 61.55,
+        "p95": 68.28,
+        "p99": 83.17
       }
     },
     {
@@ -570,9 +932,9 @@
       "mode": "Gray",
       "library": "freetype2",
       "time": {
-        "p50": 362.5,
-        "p95": 382.1,
-        "p99": 395.8
+        "p50": 376.5,
+        "p95": 403.6,
+        "p99": 419.1
       }
     }
   ],
@@ -582,14 +944,14 @@
       "count": 11,
       "referenceCount": 11,
       "ours": {
-        "p50": 1.424,
-        "p95": 1.605,
-        "p99": 1.685
+        "p50": 0.1208,
+        "p95": 0.1975,
+        "p99": 0.2517
       },
       "theirs": {
-        "p50": 1.144,
-        "p95": 1.748,
-        "p99": 2.138
+        "p50": 1.193,
+        "p95": 1.789,
+        "p99": 2.608
       }
     },
     {
@@ -597,14 +959,14 @@
       "count": 22,
       "referenceCount": 22,
       "ours": {
-        "p50": 2.04,
-        "p95": 2.35,
-        "p99": 3.611
+        "p50": 0.3108,
+        "p95": 0.4125,
+        "p99": 0.5038
       },
       "theirs": {
-        "p50": 1.441,
-        "p95": 2.38,
-        "p99": 2.697
+        "p50": 1.568,
+        "p95": 3.107,
+        "p99": 3.694
       }
     },
     {
@@ -612,14 +974,14 @@
       "count": 7,
       "referenceCount": 7,
       "ours": {
-        "p50": 1.156,
-        "p95": 1.356,
-        "p99": 1.397
+        "p50": 0.1854,
+        "p95": 0.3383,
+        "p99": 0.3804
       },
       "theirs": {
-        "p50": 0.7658,
-        "p95": 1.815,
-        "p99": 2.189
+        "p50": 1.129,
+        "p95": 1.77,
+        "p99": 2.03
       }
     },
     {
@@ -627,14 +989,14 @@
       "count": 7,
       "referenceCount": 7,
       "ours": {
-        "p50": 1.115,
-        "p95": 1.226,
-        "p99": 1.28
+        "p50": 0.1404,
+        "p95": 0.1688,
+        "p99": 0.2104
       },
       "theirs": {
-        "p50": 0.8629,
-        "p95": 1.691,
-        "p99": 1.792
+        "p50": 0.7129,
+        "p95": 2.665,
+        "p99": 3.212
       }
     },
     {
@@ -642,14 +1004,14 @@
       "count": 13,
       "referenceCount": 13,
       "ours": {
-        "p50": 1.099,
-        "p95": 1.206,
-        "p99": 1.268
+        "p50": 0.1529,
+        "p95": 0.1787,
+        "p99": 0.2112
       },
       "theirs": {
-        "p50": 0.8879,
-        "p95": 1.918,
-        "p99": 2.304
+        "p50": 0.9633,
+        "p95": 2.796,
+        "p99": 3.246
       }
     }
   ]
