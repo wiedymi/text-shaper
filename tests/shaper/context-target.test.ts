@@ -167,3 +167,36 @@ test("chaining rules skip marks only when requested in all three sequences", () 
 		expect(match(LookupFlag.IgnoreMarks)).toBe(true);
 	}
 });
+
+test("a single-component ligature leaves the following ignored mark outside its span", () => {
+	const font = {
+		gdef: { glyphClassDef: { get: (id: number) => (id === 9 ? 3 : 1) } },
+	} as unknown as Font;
+	const buffer = new GlyphBuffer();
+	buffer.initFromCodepoints([1, 9, 3], [0, 1, 2], (cp) => cp);
+	const digest = new SetDigest();
+	digest.add(1);
+	__testing.applyLigatureSubstLookup(font, buffer, {
+		type: GsubLookupType.Ligature,
+		flag: LookupFlag.IgnoreMarks,
+		digest,
+		subtables: [
+			{
+				coverage: Coverage.format1(Uint16Array.of(1)),
+				ligatureSets: [
+					{
+						ligatures: [
+							{ ligatureGlyph: 41, componentGlyphIds: [2] },
+							{ ligatureGlyph: 42, componentGlyphIds: [] },
+						],
+					},
+				],
+			},
+		],
+	});
+	expect(buffer.infos.map((info) => [info.glyphId, info.cluster])).toEqual([
+		[42, 0],
+		[9, 1],
+		[3, 2],
+	]);
+});

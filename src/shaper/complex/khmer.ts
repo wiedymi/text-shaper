@@ -198,6 +198,7 @@ export function preprocessKhmer(
 	const insertCircle =
 		hasDottedCircle && !(buffer.flags & BufferFlags.DoNotInsertDottedCircle);
 	let stage: KhmerStage = KhmerStage.None;
+	let joinStart = -1;
 	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
 	for (let i = 0; i < codepoints.length; i++) {
 		const cp = codepoints[i]!;
@@ -209,11 +210,16 @@ export function preprocessKhmer(
 			if (isKhmerConsonant(cp)) {
 				if (codepoints[i - 1] !== 0x17d2) stage = KhmerStage.Base;
 			} else if (cp === 0x200c || cp === 0x200d) {
+				if (codepoints[i - 1] !== 0x200d && codepoints[i - 1] !== 0x200c)
+					joinStart = i;
 				const next = codepoints[i + 1] ?? 0;
-				// A joiner can introduce a sign or an above-base vowel.
+				// A run can introduce a sign. An above vowel takes one joiner.
 				if (
-					!followsKhmerJoiner(next) ||
-					(isRegister(next) && !isKhmerConsonant(codepoints[i - 1] ?? 0))
+					next !== 0x200c &&
+					next !== 0x200d &&
+					(!followsKhmerJoiner(next) ||
+						(i > joinStart && next !== 0x17c6) ||
+						(isRegister(next) && !isKhmerConsonant(codepoints[i - 1] ?? 0)))
 				)
 					stage = KhmerStage.None;
 			} else if (cp < 0x17b6 || (cp > 0x17d3 && cp !== 0x17dd)) {
@@ -266,9 +272,21 @@ export function preprocessKhmer(
 					followsKhmerJoiner(cp) &&
 					!isRegister(cp);
 				if (joined) {
-					result.codepoints[result.codepoints.length - 1] = 0x25cc;
-					result.codepoints.push(prev);
-					result.clusters.push(clusters[i - 1]!);
+					const from = cp === 0x17c6 ? joinStart : i - 1;
+					const length = result.codepoints.length - (i - from);
+					result.codepoints.length = result.clusters.length = length;
+					const cluster =
+						buffer.clusterLevel === ClusterLevel.MonotoneGraphemes &&
+						codepoints[from] === 0x200d &&
+						from > 0
+							? clusters[from - 1]!
+							: clusters[from]!;
+					result.codepoints.push(0x25cc);
+					result.clusters.push(cluster);
+					for (let j = from; j < i; j++) {
+						result.codepoints.push(codepoints[j]!);
+						result.clusters.push(j === from ? cluster : clusters[j]!);
+					}
 				} else {
 					result.codepoints.push(0x25cc);
 					// The inserted base inherits the orphan mark's grapheme cluster.
@@ -315,14 +333,17 @@ export function reorderKhmer(
 			if (!glyph) break;
 			const cp = glyph.codepoint;
 			if (cp === 0x200c || cp === 0x200d) {
-				if (!followsKhmerJoiner(infos[i + 1]?.codepoint ?? 0)) break;
+				const next = infos[i + 1]?.codepoint ?? 0;
+				if (next !== 0x200c && next !== 0x200d && !followsKhmerJoiner(next))
+					break;
 			} else if (cp < 0x17b6 || cp > 0x17d2) break;
 			if (cp === 0x17d2) {
 				const next = infos[i + 1];
-				if (!next || !isKhmerConsonant(next.codepoint)) break;
+				if (!next || next.codepoint < 0x1780 || next.codepoint > 0x17a2) break;
 				const ro = next.codepoint === 0x179a;
 				if (
-					clusterLevel === ClusterLevel.MonotoneGraphemes ||
+					(clusterLevel === ClusterLevel.MonotoneGraphemes &&
+						(ro || glyph.cluster === base.cluster)) ||
 					(ro && clusterLevel === ClusterLevel.MonotoneCharacters)
 				) {
 					mergeEnd = i + 2;

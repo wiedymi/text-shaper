@@ -55,6 +55,16 @@ test("beginning-of-text marks respect preceding context and caller clusters", ()
 });
 
 for (const [script, name, text, ids] of [
+	["deva", "Devanagari", [0x915, 0x94d, 0x930, 0x94d], [254, 81]],
+	["deva", "Devanagari", [0x915, 0x93c, 0x94d, 0x200d], [221, 3]],
+	["mymr", "Myanmar", [0x102b, 0x102d, 0x102f], [386, 367, 369, 386, 209]],
+	["khmr", "Khmer", [0x179a, 0x200d, 0x17b7, 0x17b6], [292, 3, 106]],
+	[
+		"deva",
+		"Devanagari",
+		[0x94d, 0x93c, 0x200d, 0x915, 0x93f],
+		[67, 134, 674, 3, 25],
+	],
 	["deva", "Devanagari", [0x915, 0x94d, 0x93c], [92, 81]],
 	["deva", "Devanagari", [0x915, 0x902, 0x93c], [25, 6, 134, 64]],
 	["deva", "Devanagari", [0x915, 0x902, 0x200c], [25, 3, 6]],
@@ -344,3 +354,52 @@ test.skipIf(!(await Bun.file(khmerPath).exists()))(
 		}
 	},
 );
+
+for (const [script, name, text, ids, offsets] of [
+	["deva", "Devanagari", [0x903, 0x902], [134, 7, 6], [0, 0, -314]],
+	["deva", "Devanagari", [0x915, 0x93f, 0x93c], [598, 64, 25], [0, 0, 0]],
+	[
+		"deva",
+		"Devanagari",
+		[0x902, 0x902, 0x902],
+		[134, 6, 6, 134, 6],
+		[0, -42, -42, 0, -42],
+	],
+	[
+		"deva",
+		"Devanagari",
+		[0x930, 0x94d, 0x93f],
+		[67, 134, 52, 81],
+		[0, 0, 0, -23],
+	],
+	[
+		"deva",
+		"Devanagari",
+		[0x93f, 0x200d, 0x902],
+		[67, 3, 134, 6],
+		[0, 0, 0, -42],
+	],
+	["khmr", "Khmer", [0x200d, 0x17b7], [384, 3, 105], [0, 0, 0]],
+	["khmr", "Khmer", [0x200c, 0x17b7], [384, 3, 105], [0, 0, -20]],
+	["khmr", "Khmer", [0x179a, 0x200d, 0x17cc], [78, 3, 149], [0, 0, 150]],
+	[
+		"mymr",
+		"Myanmar",
+		[0x1037, 0x200d, 0x103c],
+		[386, 378, 3, 594, 47, 386],
+		[0, 30, 0, 0, 0, 0],
+	],
+] as const) {
+	const path = `reference/rustybuzz/benches/fonts/NotoSans${name}-Regular.ttf`;
+	test.skipIf(!(await Bun.file(path).exists()))(
+		`${name} positions ${text.map((cp) => cp.toString(16)).join(" ")}`,
+		async () => {
+			const f = await Font.fromFile(path);
+			const input = new UnicodeBuffer().addCodepoints([...text], 13);
+			const out = shape(f, input, { script });
+			expect(out.infos.map((g) => g.glyphId)).toEqual([...ids]);
+			expect(out.positions.map((p) => p.xOffset)).toEqual([...offsets]);
+			expect(input.codepoints).toEqual([...text]);
+		},
+	);
+}

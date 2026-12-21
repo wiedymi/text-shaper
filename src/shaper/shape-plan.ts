@@ -34,12 +34,19 @@ export interface ShapeFeature {
 	enabled: boolean;
 }
 
+// Ligatures can skip an implicit ZWJ. Standard mark attachment stops at it.
+export enum JoinerPolicy {
+	Skip,
+	Block,
+}
+
 /** Lookup entry with index */
 export interface LookupEntry<T> {
 	index: number;
 	lookup: T;
 	/** Required script feature bits. Omitted for unconditional lookups. */
 	featureMask?: number;
+	joinerPolicy?: JoinerPolicy;
 }
 
 /** Collected lookups for shaping */
@@ -458,35 +465,35 @@ function collectLookups<T extends { lookups: unknown[] }>(
 		}
 	}
 
-	// Add required feature
-	if (langSys.requiredFeatureIndex !== 0xffff) {
-		const feature = getFeature(gsub.featureList, langSys.requiredFeatureIndex);
-		if (feature) {
-			// Check if this feature has a substitution
-			const substitutedLookups = featureSubstitutions.get(
-				langSys.requiredFeatureIndex,
-			);
-			const lookups = substitutedLookups ?? feature.feature.lookupListIndices;
-			for (let i = 0; i < lookups.length; i++) {
-				lookupIndices.set(lookups[i]!, 0);
-			}
-		}
-	}
-
-	// Add enabled features
+	let joiners: Map<number, JoinerPolicy> | undefined;
+	// Process required lookups with the same joiner policy and stage ordering.
 	const featureIndices = langSys.featureIndices;
-	for (let f = 0; f < featureIndices.length; f++) {
-		const featureIndex = featureIndices[f]!;
+	const required = langSys.requiredFeatureIndex;
+	for (let f = required === 0xffff ? 0 : -1; f < featureIndices.length; f++) {
+		const featureIndex = f < 0 ? required : featureIndices[f]!;
 		const featureRecord = getFeature(gsub.featureList, featureIndex);
 		if (!featureRecord) continue;
 
-		if (enabledFeatures.has(featureRecord.featureTag)) {
+		if (f < 0 || enabledFeatures.has(featureRecord.featureTag)) {
 			// Check if this feature has a substitution
 			const substitutedLookups = featureSubstitutions.get(featureIndex);
 			const lookups =
 				substitutedLookups ?? featureRecord.feature.lookupListIndices;
-			const mask = forms?.get(featureRecord.featureTag) ?? 0;
+			const mask = f < 0 ? 0 : (forms?.get(featureRecord.featureTag) ?? 0);
+			const feature = featureRecord.featureTag;
+			const policy =
+				feature === tag("mark") || feature === tag("mkmk")
+					? JoinerPolicy.Block
+					: feature === tag("clig") ||
+							feature === tag("liga") ||
+							feature === tag("rlig")
+						? JoinerPolicy.Skip
+						: undefined;
 			for (const index of lookups) {
+				if (policy !== undefined) {
+					joiners ??= new Map();
+					joiners.set(index, policy);
+				}
 				if (stages && order) {
 					const stage = stages.indexOf(featureRecord.featureTag);
 					if (stage >= 0)
@@ -515,9 +522,11 @@ function collectLookups<T extends { lookups: unknown[] }>(
 		const lookup = indexed.get(index);
 		if (lookup) {
 			const featureMask = lookupIndices.get(index);
-			result.push(
-				featureMask ? { index, lookup, featureMask } : { index, lookup },
-			);
+			const entry: LookupEntry<unknown> = { index, lookup };
+			if (featureMask) entry.featureMask = featureMask;
+			const policy = joiners?.get(index);
+			if (policy !== undefined) entry.joinerPolicy = policy;
+			result.push(entry);
 		}
 	}
 

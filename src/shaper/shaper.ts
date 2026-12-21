@@ -86,6 +86,7 @@ import {
 } from "./complex/hangul.ts";
 import { setupHebrewMasks } from "./complex/hebrew.ts";
 import {
+	brokenRephStart,
 	isIndic,
 	shapeIndic,
 	startsBrokenDevanagariRun,
@@ -118,6 +119,7 @@ import {
 } from "./fallback.ts";
 import {
 	getOrCreateShapePlan,
+	JoinerPolicy,
 	type ShapeFeature,
 	type ShapePlan,
 } from "./shape-plan.ts";
@@ -356,6 +358,8 @@ export function shapeInto(
 }
 
 const kernTag = tag("kern");
+const myanmarTag = tag("mymr");
+const devaTag = tag("deva");
 
 function fallbackKerningEnabled(features: ShapeFeature[]): boolean {
 	// Match the shape plan's last-setting-wins rule for duplicate features.
@@ -466,6 +470,7 @@ function insertDottedCircles(
 	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
 	// Include the position after a final kinzi prefix.
 	const end = codepoints.length + Number(myanmar);
+	let syllableStart = 0;
 	for (let i = 0; i < end; i++) {
 		const cp = codepoints[i]!;
 		const previous = codepoints[i - 1] ?? 0;
@@ -473,26 +478,32 @@ function insertDottedCircles(
 			? myanmarBaseIndex(codepoints, i)
 			: (cp === 0x200d || cp === 0x200c) &&
 					script === "deva" &&
-					startsBrokenDevanagariRun(codepoints, i)
+					startsBrokenDevanagariRun(codepoints, i, syllableStart)
 				? i
 				: -1;
 		const boundary =
 			previous <= 0x20 || previous === 0x2028 || previous === 0x2029;
 		const orphan =
 			isCombiningMark(cp) &&
-			(boundary || (indic && startsBrokenIndicSyllable(codepoints, i))) &&
+			(boundary ||
+				(indic && startsBrokenIndicSyllable(codepoints, i, syllableStart))) &&
 			((i === 0 && beginning) ||
 				(myanmar && isMyanmar(cp)) ||
 				(indic && isIndic(cp) && getScriptTag(getScript(cp)) === script));
 		if (baseIndex >= 0 || orphan) {
+			syllableStart = i;
+			const at = script === "deva" ? brokenRephStart(codepoints, i) : i;
 			if (!result) {
 				if (!font.glyphId(0x25cc)) return input;
 				result = {
-					codepoints: codepoints.slice(0, i),
-					clusters: clusters.slice(0, i),
+					codepoints: codepoints.slice(0, at),
+					clusters: clusters.slice(0, at),
 				};
+			} else if (at < i) {
+				result.codepoints.length -= i - at;
+				result.clusters.length -= i - at;
 			}
-			let cluster = baseIndex >= 0 ? baseIndex : i;
+			let cluster = baseIndex >= 0 && at === i ? baseIndex : at;
 			if (
 				cluster === i &&
 				cp !== 0x200c &&
@@ -502,6 +513,10 @@ function insertDottedCircles(
 				cluster--;
 			result.codepoints.push(0x25cc);
 			result.clusters.push(clusters[cluster]!);
+			for (let j = at; j < i; j++) {
+				result.codepoints.push(codepoints[j]!);
+				result.clusters.push(clusters[j]!);
+			}
 		}
 		if (result && i < codepoints.length) {
 			result.codepoints.push(cp);
@@ -952,6 +967,7 @@ function applyGsub(
 			plan,
 			bufferDigest,
 			entry.featureMask,
+			entry.joinerPolicy === JoinerPolicy.Skip,
 		);
 		// Subsequent contextual rules must see the actual neighbors.
 		if (buffer.hasPendingDeletions()) buffer.compact();
@@ -977,6 +993,7 @@ function applyGsubLookup(
 	plan: ShapePlan,
 	added?: SetDigest,
 	featureMask = 0,
+	autoJoiner = false,
 ): void {
 	switch (lookup.type) {
 		case GsubLookupType.Single:
@@ -990,7 +1007,16 @@ function applyGsubLookup(
 			applyAlternateSubstLookup(font, buffer, lookup, added, featureMask);
 			break;
 		case GsubLookupType.Ligature:
-			applyLigatureSubstLookup(font, buffer, lookup, added, featureMask);
+			applyLigatureSubstLookup(
+				font,
+				buffer,
+				lookup,
+				added,
+				featureMask,
+				-1,
+				autoJoiner,
+				plan.script === devaTag,
+			);
 			break;
 		case GsubLookupType.Context:
 			applyContextSubstLookup(font, buffer, lookup, plan, added, featureMask);
@@ -1214,6 +1240,8 @@ function applyLigatureSubstLookup(
 	added?: SetDigest,
 	featureMask = 0,
 	target = -1,
+	autoJoiner = false,
+	sameSyllable = false,
 ): void {
 	const infos = buffer.infos;
 	const len = infos.length;
@@ -1238,16 +1266,45 @@ function applyLigatureSubstLookup(
 			const set = subtable.ligatureSets[index];
 			if (!set) continue;
 
+			// All alternatives start at the same next eligible component.
+			// An explicit ZWJ can still select a different starting position.
+			let first = i + 1;
+			while (
+				first < len &&
+				(buffer.isDeleted(first) ||
+					(props && shouldSkipGlyph(font, infos[first]!.glyphId, props)))
+			)
+				first++;
+			const next = infos[first];
+			const implicit =
+				autoJoiner && next?.codepoint === 0x200d && isHiddenControl(font, next);
 			nextLigature: for (const ligature of set.ligatures) {
-				let end = i + 1;
-				for (const id of ligature.componentGlyphIds) {
-					while (
-						end < len &&
-						(buffer.isDeleted(end) ||
-							(props && shouldSkipGlyph(font, infos[end]!.glyphId, props)))
+				const ids = ligature.componentGlyphIds;
+				if (ids.length && !implicit && next?.glyphId !== ids[0]) continue;
+				let end = ids.length ? first : i + 1;
+				for (let k = 0; k < ids.length; k++) {
+					const id = ids[k]!;
+					if (k || implicit) {
+						while (
+							end < len &&
+							(buffer.isDeleted(end) ||
+								(autoJoiner &&
+									infos[end]!.codepoint === 0x200d &&
+									infos[end]!.glyphId !== id &&
+									isHiddenControl(font, infos[end]!)) ||
+								(props && shouldSkipGlyph(font, infos[end]!.glyphId, props)))
+						)
+							end++;
+						if (end >= len || infos[end]?.glyphId !== id) continue nextLigature;
+					}
+					if (featureMask && !(infos[end]!.mask & featureMask))
+						continue nextLigature;
+					if (
+						sameSyllable &&
+						info.mask >>> 16 !== infos[end]!.mask >>> 16 &&
+						!ligature.componentGlyphIds.includes(font.glyphId(0x200d))
 					)
-						end++;
-					if (end >= len || infos[end]?.glyphId !== id) continue nextLigature;
+						continue nextLigature;
 					end++;
 				}
 
@@ -1269,7 +1326,13 @@ function applyLigatureSubstLookup(
 				let component = 0;
 				for (let j = i + 1; j < end; j++) {
 					if (buffer.isDeleted(j)) continue;
-					if (props && shouldSkipGlyph(font, infos[j]!.glyphId, props)) {
+					if (
+						(props && shouldSkipGlyph(font, infos[j]!.glyphId, props)) ||
+						(autoJoiner &&
+							infos[j]!.codepoint === 0x200d &&
+							infos[j]!.glyphId !== ligature.componentGlyphIds[component] &&
+							isHiddenControl(font, infos[j]!))
+					) {
 						buffer.ligatureComponents ??= new Map();
 						buffer.ligatureComponents.set(infos[j]!, component);
 						// A skipped mark survives inside the ligature's source span.
@@ -1333,7 +1396,16 @@ function applyContextSubstLookup(
 
 			if (lookupRecords) {
 				const before = infos.length;
-				applyNestedLookups(font, buffer, i, lookupRecords, plan, added, props);
+				applyNestedLookups(
+					font,
+					buffer,
+					i,
+					lookupRecords,
+					plan,
+					added,
+					props,
+					featureMask,
+				);
 				if (infos.length > before) {
 					i += infos.length - before;
 				}
@@ -1419,7 +1491,16 @@ function applyChainingContextSubstLookup(
 
 			if (lookupRecords) {
 				const before = infos.length;
-				applyNestedLookups(font, buffer, i, lookupRecords, plan, added, props);
+				applyNestedLookups(
+					font,
+					buffer,
+					i,
+					lookupRecords,
+					plan,
+					added,
+					props,
+					featureMask,
+				);
 				if (infos.length > before) {
 					i += infos.length - before;
 				}
@@ -1746,6 +1827,7 @@ function matchChainingFormat2(
 				rule.lookaheadClasses,
 				subtable.lookaheadClassDef,
 				lookupFlag,
+				true,
 			)
 		) {
 			continue;
@@ -1790,9 +1872,12 @@ function matchChainingFormat3(
 	for (let b = 0; b < backtrackCoverages.length; b++) {
 		const coverage = backtrackCoverages[b]!;
 		while (
-			lookupFlag &&
 			backtrackPos >= 0 &&
-			shouldSkipGlyph(font, infos[backtrackPos]?.glyphId, lookupFlag)
+			((lookupFlag &&
+				shouldSkipGlyph(font, infos[backtrackPos]?.glyphId, lookupFlag)) ||
+				(infos[backtrackPos]!.codepoint === 0x200d &&
+					!coverage.covers(infos[backtrackPos]!.glyphId) &&
+					isHiddenControl(font, infos[backtrackPos]!)))
 		) {
 			backtrackPos--;
 		}
@@ -1807,9 +1892,12 @@ function matchChainingFormat3(
 	for (let l = 0; l < lookaheadCoverages.length; l++) {
 		const coverage = lookaheadCoverages[l]!;
 		while (
-			lookupFlag &&
 			lookaheadPos < infos.length &&
-			shouldSkipGlyph(font, infos[lookaheadPos]?.glyphId, lookupFlag)
+			((lookupFlag &&
+				shouldSkipGlyph(font, infos[lookaheadPos]?.glyphId, lookupFlag)) ||
+				(infos[lookaheadPos]!.codepoint === 0x200d &&
+					!coverage.covers(infos[lookaheadPos]!.glyphId) &&
+					isHiddenControl(font, infos[lookaheadPos]!)))
 		) {
 			lookaheadPos++;
 		}
@@ -1829,6 +1917,7 @@ function applyNestedLookups(
 	plan: ShapePlan,
 	added?: SetDigest,
 	parentProps = 0,
+	featureMask = 0,
 ): void {
 	for (const record of lookupRecords) {
 		const lookup = plan.gsubLookupMap.get(record.lookupListIndex)?.lookup;
@@ -1860,7 +1949,16 @@ function applyNestedLookups(
 		} else if (lookup.type === GsubLookupType.Multiple) {
 			applyMultipleSubstLookup(font, buffer, lookup, added, 0, pos);
 		} else if (lookup.type === GsubLookupType.Ligature) {
-			applyLigatureSubstLookup(font, buffer, lookup, added, 0, pos);
+			applyLigatureSubstLookup(
+				font,
+				buffer,
+				lookup,
+				added,
+				featureMask,
+				pos,
+				false,
+				plan.script === devaTag,
+			);
 		}
 	}
 }
@@ -1954,6 +2052,7 @@ function getCachedGlyphClass(
 interface MarkAttachments {
 	indices: number[];
 	parents?: Int32Array;
+	spacing?: boolean;
 }
 
 function applyGpos(
@@ -1974,19 +2073,35 @@ function applyGpos(
 	const gdef = font.gdef;
 	const glyphClassCache = gdef ? classesForFont(font) : _emptyGlyphClassCache;
 	let baseIndexArray = _emptyBaseIndex;
+	let manualBases: Int32Array | undefined;
+	let lastJoiner = -1;
+	let spacingMarks = false;
+	const zeroMarks = plan.script === myanmarTag;
 	let lastBase = -1,
 		lastMark = -2;
 	let attachments: MarkAttachments | undefined;
 	for (let i = 0; i < len; i++) {
 		const id = infos[i]!.glyphId;
 		if (!substitutions) bufferDigest.add(id);
-		if (!gdef || (hasIgnorables && isHiddenControl(font, infos[i]!))) continue;
+		if (!gdef) continue;
+		if (hasIgnorables && isHiddenControl(font, infos[i]!)) {
+			if (
+				infos[i]!.codepoint === 0x200d &&
+				getCachedGlyphClass(font, id, glyphClassCache) !== GlyphClass.Mark
+			)
+				lastJoiner = i;
+			continue;
+		}
 		const cls = glyphClassCache[id]
 			? glyphClassCache[id]! - 1
 			: getCachedGlyphClass(font, id, glyphClassCache);
 		if (cls === GlyphClass.Mark) {
+			if (zeroMarks) buffer.positions[i]!.xAdvance = 0;
 			if (lastMark < 0) baseIndexArray = new Int32Array(len).fill(-1);
 			baseIndexArray[i] = lastBase;
+			if (lastJoiner > lastBase) manualBases ??= baseIndexArray.slice();
+			if (manualBases) manualBases[i] = lastJoiner > lastBase ? -1 : lastBase;
+			if (buffer.positions[i]!.xAdvance) spacingMarks = true;
 			// Hidden controls between two marks do not interrupt attachment.
 			if (
 				lastMark === i - 1 ||
@@ -2005,11 +2120,18 @@ function applyGpos(
 		)
 			lastBase = i;
 	}
+	if (attachments && spacingMarks && plan.direction === "ltr")
+		attachments.spacing = true;
 	const hasMarks = lastMark >= 0;
 	const lookups = plan.gposLookups;
 	for (let i = 0; i < lookups.length; i++) {
 		const entry = lookups[i]!;
-		if (!attachments && entry.lookup.type === GposLookupType.MarkToMark)
+		if (
+			(!attachments && entry.lookup.type === GposLookupType.MarkToMark) ||
+			(!hasMarks &&
+				(entry.lookup.type === GposLookupType.MarkToBase ||
+					entry.lookup.type === GposLookupType.MarkToLigature))
+		)
 			continue;
 		// Skip entire lookup if no glyph in buffer could match
 		if (!bufferDigest.mayIntersect(entry.lookup.digest)) continue;
@@ -2020,23 +2142,34 @@ function applyGpos(
 			entry.lookup,
 			plan,
 			glyphClassCache,
-			baseIndexArray,
+			entry.joinerPolicy === JoinerPolicy.Block && manualBases
+				? manualBases
+				: baseIndexArray,
 			hasMarks,
 			-1,
 			0,
 			attachments,
+			hasIgnorables,
 		);
 	}
 	const parents = attachments?.parents;
 	if (parents) {
 		// Each parent precedes its child. A single forward pass resolves
 		// chains of any depth without recursion.
-		for (const i of attachments!.indices) {
+		const indices = attachments!.indices;
+		const advances = attachments!.spacing ? new Float64Array(len) : undefined;
+		const count = advances ? len : indices.length;
+		for (let j = 0; j < count; j++) {
+			// Only spacing marks can advance the pen between two anchors.
+			if (advances && j)
+				advances[j] = advances[j - 1]! + buffer.positions[j - 1]!.xAdvance;
+			const i = advances ? j : indices[j]!;
 			const parent = parents[i]! - 1;
 			if (parent < 0) continue;
 			const pos = buffer.positions[i]!;
 			const anchor = buffer.positions[parent]!;
 			pos.xOffset += anchor.xOffset;
+			if (advances) pos.xOffset -= advances[i]! - advances[parent]!;
 			pos.yOffset += anchor.yOffset;
 		}
 	}
@@ -2057,6 +2190,7 @@ function applyGposLookup(
 	target = -1,
 	depth = 0,
 	attachments?: MarkAttachments,
+	hasIgnorables = true,
 ): void {
 	// Nested contextual rules may reference themselves.
 	if (depth > 8) return;
@@ -2065,7 +2199,7 @@ function applyGposLookup(
 			applySinglePosLookup(font, buffer, lookup, hasMarks, target);
 			break;
 		case GposLookupType.Pair:
-			applyPairPosLookup(font, buffer, lookup, hasMarks, target);
+			applyPairPosLookup(font, buffer, lookup, hasMarks, target, hasIgnorables);
 			break;
 		case GposLookupType.Cursive:
 			applyCursivePosLookup(font, buffer, lookup, hasMarks, target);
@@ -2248,6 +2382,7 @@ function applyPairPosLookup(
 	lookup: PairPosLookup,
 	hasMarks: boolean,
 	target = -1,
+	hasIgnorables = true,
 ): void {
 	const infos = buffer.infos;
 	const positions = buffer.positions;
@@ -2279,9 +2414,10 @@ function applyPairPosLookup(
 	// Join controls never participate in adjacent-pair positioning.
 	const needsSkip =
 		needsPositionFilter(font, lookup.flag, hasMarks) ||
-		infos.some(
-			(info) => info.codepoint === 0x200d || info.codepoint === 0x200c,
-		);
+		(hasIgnorables &&
+			infos.some(
+				(info) => info.codepoint === 0x200d || info.codepoint === 0x200c,
+			));
 	if (!needsSkip) {
 		// SUPER-FAST PATH: Single subtable (very common for kerning)
 		// Inline all logic to avoid function call overhead
@@ -2550,6 +2686,7 @@ function applyMarkBasePosLookup(
 	attachments?: MarkAttachments,
 ): void {
 	const props = lookupProps(lookup);
+	const gdef = props ? font.gdef : null;
 	const digest = lookup.digest;
 	const infos = buffer.infos;
 	const positions = buffer.positions;
@@ -2567,8 +2704,7 @@ function applyMarkBasePosLookup(
 		// Fast digest check before expensive glyph class lookup
 		if (!digest.mayHave(markInfo.glyphId)) continue;
 
-		if (props && font.gdef && skipMark(font.gdef, markInfo.glyphId, props))
-			continue;
+		if (gdef && skipMark(gdef, markInfo.glyphId, props)) continue;
 
 		const baseInfo = infos[baseIndex];
 		if (!baseInfo) continue;
@@ -2596,17 +2732,17 @@ function applyMarkBasePosLookup(
 			const basePos = positions[baseIndex];
 			if (!markPos || !basePos) continue;
 
-			// In LTR output the pen has already advanced past the base.
-			if (attachments?.parents) attachments.parents[i] = 0;
-			markPos.xOffset =
-				baseAnchor.xCoordinate -
-				markAnchor.xCoordinate +
-				basePos.xOffset -
-				(direction === "ltr" ? basePos.xAdvance : 0);
-			markPos.yOffset =
-				baseAnchor.yCoordinate - markAnchor.yCoordinate + basePos.yOffset;
-
-			// Mark doesn't advance cursor
+			markPos.xOffset = baseAnchor.xCoordinate - markAnchor.xCoordinate;
+			markPos.yOffset = baseAnchor.yCoordinate - markAnchor.yCoordinate;
+			if (attachments?.spacing && i > baseIndex + 1) {
+				attachments.parents ??= new Int32Array(infos.length);
+				attachments.parents[i] = baseIndex + 1;
+			} else {
+				if (attachments?.parents) attachments.parents[i] = 0;
+				markPos.xOffset +=
+					basePos.xOffset - (direction === "ltr" ? basePos.xAdvance : 0);
+				markPos.yOffset += basePos.yOffset;
+			}
 			markPos.xAdvance = 0;
 			markPos.yAdvance = 0;
 
@@ -2626,6 +2762,7 @@ function applyMarkLigaturePosLookup(
 	attachments?: MarkAttachments,
 ): void {
 	const props = lookupProps(lookup);
+	const gdef = props ? font.gdef : null;
 	const digest = lookup.digest;
 	const infos = buffer.infos;
 	const positions = buffer.positions;
@@ -2643,8 +2780,7 @@ function applyMarkLigaturePosLookup(
 		// Fast digest check before expensive glyph class lookup
 		if (!digest.mayHave(markInfo.glyphId)) continue;
 
-		if (props && font.gdef && skipMark(font.gdef, markInfo.glyphId, props))
-			continue;
+		if (gdef && skipMark(gdef, markInfo.glyphId, props)) continue;
 
 		const ligInfo = infos[ligIndex];
 		if (!ligInfo) continue;
@@ -2683,14 +2819,17 @@ function applyMarkLigaturePosLookup(
 			const ligPos = positions[ligIndex];
 			if (!markPos || !ligPos) continue;
 
-			if (attachments?.parents) attachments.parents[i] = 0;
-			markPos.xOffset =
-				ligAnchor.xCoordinate -
-				markAnchor.xCoordinate +
-				ligPos.xOffset -
-				(direction === "ltr" ? ligPos.xAdvance : 0);
-			markPos.yOffset =
-				ligAnchor.yCoordinate - markAnchor.yCoordinate + ligPos.yOffset;
+			markPos.xOffset = ligAnchor.xCoordinate - markAnchor.xCoordinate;
+			markPos.yOffset = ligAnchor.yCoordinate - markAnchor.yCoordinate;
+			if (attachments?.spacing && i > ligIndex + 1) {
+				attachments.parents ??= new Int32Array(infos.length);
+				attachments.parents[i] = ligIndex + 1;
+			} else {
+				if (attachments?.parents) attachments.parents[i] = 0;
+				markPos.xOffset +=
+					ligPos.xOffset - (direction === "ltr" ? ligPos.xAdvance : 0);
+				markPos.yOffset += ligPos.yOffset;
+			}
 			markPos.xAdvance = 0;
 			markPos.yAdvance = 0;
 
@@ -2708,6 +2847,7 @@ function applyMarkMarkPosLookup(
 	attachments?: MarkAttachments,
 ): void {
 	const props = lookupProps(lookup);
+	const gdef = props ? font.gdef : null;
 	const digest = lookup.digest;
 	const infos = buffer.infos;
 	const positions = buffer.positions;
@@ -2729,7 +2869,7 @@ function applyMarkMarkPosLookup(
 			(!indices &&
 				getCachedGlyphClass(font, mark1Info.glyphId, glyphClassCache) !==
 					GlyphClass.Mark) ||
-			(props && font.gdef && skipMark(font.gdef, mark1Info.glyphId, props))
+			(gdef && skipMark(gdef, mark1Info.glyphId, props))
 		)
 			continue;
 
@@ -2748,8 +2888,7 @@ function applyMarkMarkPosLookup(
 				mark2Index = -1;
 				break;
 			}
-			if (!props || !font.gdef || !skipMark(font.gdef, prev.glyphId, props))
-				break;
+			if (!gdef || !skipMark(gdef, prev.glyphId, props)) break;
 		}
 		if (mark2Index < 0) continue;
 		const mark2Info = infos[mark2Index];
@@ -3186,6 +3325,7 @@ function matchChainingContextPosFormat2(
 				rule.lookaheadClasses,
 				subtable.lookaheadClassDef,
 				lookupFlag,
+				true,
 			)
 		) {
 			continue;
@@ -3253,13 +3393,18 @@ function matchGlyphSequence(
 	startPos: number,
 	glyphs: GlyphId[],
 	lookupFlag: number,
+	context = false,
 ): boolean {
 	let pos = startPos;
 	for (let g = 0; g < glyphs.length; g++) {
 		const glyph = glyphs[g]!;
 		while (
 			pos < buffer.infos.length &&
-			shouldSkipGlyph(font, buffer.infos[pos]?.glyphId, lookupFlag)
+			(shouldSkipGlyph(font, buffer.infos[pos]?.glyphId, lookupFlag) ||
+				(context &&
+					buffer.infos[pos]!.codepoint === 0x200d &&
+					glyph !== buffer.infos[pos]!.glyphId &&
+					isHiddenControl(font, buffer.infos[pos]!)))
 		) {
 			pos++;
 		}
@@ -3282,7 +3427,13 @@ function matchGlyphSequenceBackward(
 	let pos = startPos;
 	for (let g = 0; g < glyphs.length; g++) {
 		const glyph = glyphs[g]!;
-		while (pos >= 0 && shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag)) {
+		while (
+			pos >= 0 &&
+			(shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag) ||
+				(infos[pos]!.codepoint === 0x200d &&
+					glyph !== infos[pos]!.glyphId &&
+					isHiddenControl(font, infos[pos]!)))
+		) {
 			pos--;
 		}
 		if (pos < 0) return false;
@@ -3300,6 +3451,7 @@ function matchClassSequence(
 	classes: number[],
 	classDef: ClassDef,
 	lookupFlag: number,
+	context = false,
 ): boolean {
 	const infos = buffer.infos;
 	let pos = startPos;
@@ -3307,7 +3459,11 @@ function matchClassSequence(
 		const cls = classes[c]!;
 		while (
 			pos < infos.length &&
-			shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag)
+			(shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag) ||
+				(context &&
+					infos[pos]!.codepoint === 0x200d &&
+					classDef.get(infos[pos]!.glyphId) !== cls &&
+					isHiddenControl(font, infos[pos]!)))
 		) {
 			pos++;
 		}
@@ -3331,7 +3487,13 @@ function matchClassSequenceBackward(
 	let pos = startPos;
 	for (let c = 0; c < classes.length; c++) {
 		const cls = classes[c]!;
-		while (pos >= 0 && shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag)) {
+		while (
+			pos >= 0 &&
+			(shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag) ||
+				(infos[pos]!.codepoint === 0x200d &&
+					classDef.get(infos[pos]!.glyphId) !== cls &&
+					isHiddenControl(font, infos[pos]!)))
+		) {
 			pos--;
 		}
 		if (pos < 0) return false;

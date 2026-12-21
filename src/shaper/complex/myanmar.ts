@@ -257,11 +257,11 @@ export function myanmarBaseIndex(codepoints: number[], i: number): number {
 		const before = codepoints[i - 2];
 		if (before === 0x1037 && cp !== 0x1038 && cp !== 0x102b && cp !== 0x102c)
 			return i;
-		if (
-			(before === 0x102b || before === 0x102c) &&
-			(cp >= 0x103b || cp === 0x1031 || cp === 0x102f || cp === 0x1030)
-		)
-			return i;
+		if (cp >= 0x103b || cp === 0x1031 || cp === 0x102f || cp === 0x1030) {
+			let j = i - 2;
+			while (codepoints[j] === 0x103a) j--;
+			if (codepoints[j] === 0x102b || codepoints[j] === 0x102c) return i;
+		}
 		if ((before === 0x103d || before === 0x103e) && cp >= 0x103a) return i;
 		if (before === 0x103b && (cp === 0x103a || cp === 0x103b)) return i;
 	}
@@ -285,6 +285,14 @@ export function myanmarBaseIndex(codepoints: number[], i: number): number {
 	if (!order) return -1;
 	if (previous <= 0x102c)
 		return order === VowelOrder.Pre || order === VowelOrder.Below ? i : -1;
+	// Above vowels and medial Ha can extend a post vowel group.
+	if (order === VowelOrder.Pre || order === VowelOrder.Below) {
+		let j = i - 1;
+		while (j > 0 && vowelOrder(codepoints[j]!) === VowelOrder.Above) j--;
+		if (codepoints[j] === 0x103a) j--;
+		if (codepoints[j] === 0x103e) j--;
+		if (codepoints[j] === 0x102b || codepoints[j] === 0x102c) return i;
+	}
 	const last = vowelOrder(previous);
 	return order < last || (order === VowelOrder.Dot && last === order) ? i : -1;
 }
