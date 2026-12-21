@@ -109,13 +109,16 @@ export interface PairPosLookup extends GposLookup {
 export type PairPosSubtable = PairPosFormat1 | PairPosFormat2;
 
 const packedPairs = Symbol("packedPairs");
+// Keep the original layout even if a caller edits the public format flags.
+interface PackedPairs {
+	offsets: Uint16Array;
+	data: DataView;
+	stride: number;
+	format1: number;
+	format2: number;
+}
 export interface PairPosFormat1 {
-	[packedPairs]?: {
-		offsets: Uint16Array;
-		data: DataView;
-		stride: number;
-		advanceOnly: boolean;
-	};
+	[packedPairs]?: PackedPairs;
 	format: 1;
 	coverage: Coverage;
 	valueFormat1: uint16;
@@ -372,7 +375,6 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 	// for these rows, including shared, unordered and unaligned rows.
 	// Device offsets still need the original pair set as their origin.
 	if (((valueFormat1 | valueFormat2) & ~0xf) === 0) {
-		const advanceOnly = valueFormat1 === ValueFormat.XAdvance && !valueFormat2;
 		const stride =
 			2 + valueRecordSize(valueFormat1) + valueRecordSize(valueFormat2);
 		let end = 0;
@@ -389,7 +391,13 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 			coverage,
 			valueFormat1,
 			valueFormat2,
-			[packedPairs]: { offsets: pairSetOffsets, data, stride, advanceOnly },
+			[packedPairs]: {
+				offsets: pairSetOffsets,
+				data,
+				stride,
+				format1: valueFormat1,
+				format2: valueFormat2,
+			},
 			get pairSets() {
 				const rows = readPairSets(
 					new Reader(data),
@@ -570,8 +578,23 @@ export function explicitPair(
 			? (findPairValueRecord(set.pairValueRecords, second) ?? undefined)
 			: undefined;
 	}
+	const offset = packedOffset(packed, index, second);
+	if (offset < 0) return;
+	if (packed.format1 === ValueFormat.XAdvance && !packed.format2)
+		return packed.data.getInt16(offset);
+	// Skip the pair count and second glyph ID to recover the matched row index.
+	const mid = (offset - packed.offsets[index]! - 4) / packed.stride;
+	return table.pairSets[index]!.pairValueRecords[mid];
+}
+
+// Byte offset of the first value record, or -1 when this pair is absent.
+function packedOffset(
+	packed: PackedPairs,
+	index: number,
+	second: GlyphId,
+): number {
 	const start = packed.offsets[index];
-	if (start === undefined) return;
+	if (start === undefined) return -1;
 	const data = packed.data;
 	let low = 0,
 		high = data.getUint16(start) - 1;
@@ -581,14 +604,36 @@ export function explicitPair(
 		const glyph = data.getUint16(offset);
 		if (glyph < second) low = mid + 1;
 		else if (glyph > second) high = mid - 1;
-		else {
-			// Keep plain advances packed. For a more complex match, switch
-			// to the mutable records and reuse the index we already found.
-			return packed.advanceOnly
-				? data.getInt16(offset + 2)
-				: table.pairSets[index]!.pairValueRecords[mid];
-		}
+		else return offset + 2;
 	}
+	return -1;
+}
+
+// Inline fields are signed 16-bit values in bit order. Return the start
+// of the next record so a second glyph may have a different layout.
+function adjustPacked(
+	position: GlyphPosition,
+	data: DataView,
+	offset: number,
+	format: number,
+): number {
+	if (format & ValueFormat.XPlacement) {
+		position.xOffset += data.getInt16(offset);
+		offset += 2;
+	}
+	if (format & ValueFormat.YPlacement) {
+		position.yOffset += data.getInt16(offset);
+		offset += 2;
+	}
+	if (format & ValueFormat.XAdvance) {
+		position.xAdvance += data.getInt16(offset);
+		offset += 2;
+	}
+	if (format & ValueFormat.YAdvance) {
+		position.yAdvance += data.getInt16(offset);
+		offset += 2;
+	}
+	return offset;
 }
 
 // A zero adjustment still matches and stops the search for another subtable.
@@ -649,12 +694,43 @@ export function applyKerningDirect(
 	pos1: GlyphPosition,
 	pos2: GlyphPosition,
 ): boolean {
-	const subtables = lookup.subtables;
+	return applyPairSubtables(
+		lookup.subtables,
+		firstGlyph,
+		secondGlyph,
+		pos1,
+		pos2,
+	);
+}
+
+// Resolve lazy subtables once per lookup, outside the glyph loop.
+export function applyPairSubtables(
+	subtables: PairPosSubtable[],
+	firstGlyph: GlyphId,
+	secondGlyph: GlyphId,
+	pos1: GlyphPosition,
+	pos2: GlyphPosition,
+): boolean {
 	for (let i = 0; i < subtables.length; i++) {
 		const subtable = subtables[i]!;
 		const coverageIndex = subtable.coverage.get(firstGlyph);
 		if (coverageIndex === null) continue;
 
+		if (subtable.format === 1) {
+			const packed = subtable[packedPairs];
+			if (packed) {
+				const offset = packedOffset(packed, coverageIndex, secondGlyph);
+				if (offset < 0) continue;
+				if (packed.format1 === ValueFormat.XAdvance && !packed.format2)
+					pos1.xAdvance += packed.data.getInt16(offset);
+				else {
+					const next = adjustPacked(pos1, packed.data, offset, packed.format1);
+					if (packed.format2)
+						adjustPacked(pos2, packed.data, next, packed.format2);
+				}
+				return true;
+			}
+		}
 		const record =
 			subtable.format === 1
 				? explicitPair(subtable, coverageIndex, secondGlyph)

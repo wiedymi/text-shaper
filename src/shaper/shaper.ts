@@ -16,7 +16,7 @@ import {
 } from "../font/tables/gdef.ts";
 import {
 	type AnyGposLookup,
-	applyKerningDirect,
+	applyPairSubtables,
 	type CursivePosLookup,
 	classAdvances,
 	explicitPair,
@@ -2583,8 +2583,8 @@ function applyPairPosLookup(
 		)
 			j++;
 		if (j < len)
-			applyKerningDirect(
-				lookup,
+			applyPairSubtables(
+				subtables,
 				infos[target]!.glyphId,
 				infos[j]!.glyphId,
 				positions[target]!,
@@ -2707,7 +2707,7 @@ function applyPairPosLookup(
 			const info2 = infos[i + 1]!;
 			const pos1 = positions[i]!;
 			const pos2 = positions[i + 1]!;
-			applyKerningDirect(lookup, info1.glyphId, info2.glyphId, pos1, pos2);
+			applyPairSubtables(subtables, info1.glyphId, info2.glyphId, pos1, pos2);
 		}
 		return;
 	}
@@ -2727,8 +2727,8 @@ function applyPairPosLookup(
 		if (gdef && skipClass(gdef, info.glyphId, props)) continue;
 		if (left >= 0) {
 			const glyphId = infos[left]!.glyphId;
-			applyKerningDirect(
-				lookup,
+			applyPairSubtables(
+				subtables,
 				glyphId,
 				info.glyphId,
 				positions[left]!,

@@ -328,7 +328,7 @@ test("GDEF mark filtering only reads the set when queried and retries after erro
 	expect(table.markGlyphSets![markSetCoverage]?.(0)).toBeUndefined();
 });
 
-test("inline pairs keep their stride and snapshot until the first matching record", () => {
+test("inline pairs stay packed across misses and multi-field positioning", () => {
 	// Two pairs with the same first glyph, both with placements and advances.
 	const values = [
 		2, 0, 1, 8, 1, 12, 5, 10, 1, 18, 1, 1, 5, 2, 7, 1, 2, 3, 4, 9, -10, -20,
@@ -350,7 +350,37 @@ test("inline pairs keep their stride and snapshot until the first matching recor
 	expect([a!.xOffset, a!.xAdvance, b!.yOffset, b!.yAdvance]).toEqual([
 		-10, -20, -30, -40,
 	]);
-	table.pairSets[0]!.pairValueRecords[1]!.value1.xAdvance = 11;
+	expect(Object.getOwnPropertyDescriptor(table, "pairSets")?.get).toBeDefined();
+ table.pairSets[0]!.pairValueRecords[1]!.value1.xAdvance = 11;
 	expect(getKerning(lookup, 5, 9)?.xAdvance1).toBe(11);
 	expect(getKerning(lookup, 5, 7)?.xAdvance1).toBe(2);
+});
+
+test("packed and editable pair records agree for all inline value formats", () => {
+	// The four low bits select X/Y placement and X/Y advance for each glyph.
+	for (let flags = 0; flags < 256; flags++) {
+		const fields = [-32768, 32767, 0, -1, 23, -42, 510, 90].filter(
+			(_, bit) => flags & (1 << bit),
+		);
+		const data = [
+			2, 0, 1, 8, 1, 12, flags & 15, flags >> 4, 1, 18, 1, 1, 5, 1, 7, ...fields,
+		];
+		const lookup = __testing.parseGposLookup(words(data));
+		if (lookup?.type !== GposLookupType.Pair) throw new Error("expected a pair");
+		const table = lookup.subtables[0]!;
+		if (table.format !== 1) throw new Error("expected explicit pairs");
+		const apply = () => {
+			const a = { xOffset: 2, yOffset: 3, xAdvance: 5, yAdvance: 7 };
+			const b = { ...a };
+			expect(applyKerningDirect(lookup, 5, 7, a, b)).toBe(true);
+			return [a, b];
+		};
+		const packed = apply();
+		expect(table.pairSets).toHaveLength(1);
+		expect(apply()).toEqual(packed);
+		expect(() => {
+			const truncated = words(data, data.length * 2 - 1);
+			return __testing.parseGposLookup(truncated)?.subtables;
+		}).toThrow();
+	}
 });
