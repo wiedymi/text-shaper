@@ -94,6 +94,9 @@ function addCoverage(reader: Reader, offset: number, digest: SetDigest): void {
 export const lastInput = Symbol("lastInput");
 function finalCoverage(reader: Reader, offsets: number[]) {
 	let digest: SetDigest | undefined;
+	// Different rules can point to the same final coverage. Deduplicate
+	// lookup-relative addresses, just as for the first input.
+	const seen = offsets.length > 1 ? new Set<number>() : undefined;
 	for (const offset of offsets) {
 		reader.seek(offset);
 		reader.ensureRemaining(4);
@@ -104,6 +107,8 @@ function finalCoverage(reader: Reader, offsets: number[]) {
 		reader.skip(count * 2);
 		reader.ensureRemaining(2);
 		const coverage = offset + reader.offset16();
+		if (seen?.has(coverage)) continue;
+		seen?.add(coverage);
 		digest ??= new SetDigest();
 		addCoverage(reader, coverage, digest);
 	}

@@ -11,6 +11,7 @@ import {
 	__testing as pos,
 	GposLookupType,
 } from "../../../src/font/tables/gpos.ts";
+import { lastInput } from "../../../src/layout/structures/lookup.ts";
 import { __testing as shaper } from "../../../src/shaper/shaper.ts";
 import type { ShapePlan } from "../../../src/shaper/shape-plan.ts";
 
@@ -88,6 +89,32 @@ for (const extension of [false, true]) {
 		}
 	});
 }
+
+test("context lookups scan each shared final coverage once", () => {
+	// The three rules start at 12, 22 and 32. Their final coverages
+	// start at 48, 54 and 48, relative to the lookup.
+	const reader = words([
+		GsubLookupType.Context, 0, 3, 12, 22, 32,
+		3, 2, 0, 30, 36,
+		3, 2, 0, 20, 32,
+		3, 2, 0, 10, 16,
+		1, 1, 7, 1, 1, 8, 1, 1, 9,
+	]);
+	let scans = 0;
+	const seek = reader.seek.bind(reader);
+	reader.seek = (offset) => {
+		if (offset === 48) scans++;
+		seek(offset);
+	};
+	const lookup = sub.parseGsubLookup(reader)!;
+	if (lookup.type !== GsubLookupType.Context)
+		throw new Error("Expected a context lookup");
+	expect(lookup[lastInput]?.mayHave(8)).toBe(true);
+	expect(lookup[lastInput]?.mayHave(9)).toBe(true);
+	expect(lookup[lastInput]?.mayHave(7)).toBe(false);
+	expect(scans).toBe(1);
+	expect(lookup.subtables).toHaveLength(3);
+});
 
 test("extension offsets are relative to each wrapper", () => {
 	const lookup = sub.parseGsubLookup(
