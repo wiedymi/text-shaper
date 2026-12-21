@@ -4,7 +4,7 @@ import {
 	ClassDef,
 	parseClassDef,
 } from "../../../src/layout/structures/class-def.ts";
-import { parseCoverage } from "../../../src/layout/structures/coverage.ts";
+import { Coverage, parseCoverage } from "../../../src/layout/structures/coverage.ts";
 
 function truncated(values: number[]) {
 	const bytes = new ArrayBuffer(values.length * 2);
@@ -139,4 +139,24 @@ test("single glyph coverage owns its ID and returns independent glyph lists", ()
 	expect(table.get(65535)).toBe(0);
 	expect(table.get(65534)).toBeNull();
 	expect(table.get(65536)).toBeNull();
+});
+
+test("coverage membership agrees with index lookup for all storage formats", () => {
+	const tables = [
+		Coverage.format1(new Uint16Array([])),
+		Coverage.format1(new Uint16Array([0])),
+		Coverage.format1(new Uint16Array([5, 8, 20])),
+		Coverage.format1(new Uint16Array([0, 65535])),
+		...[28, 200, 65535].map((last) =>
+			Coverage.format2([
+				{ startGlyphId: 5, endGlyphId: 20, startCoverageIndex: 0 },
+				{ startGlyphId: last, endGlyphId: last, startCoverageIndex: 16 },
+			]),
+		),
+	];
+	for (const table of tables) {
+		for (const glyph of [-1, 0, 4, 5, 5.5, 8, 19, 20, 21, 28, 200, 65535, 2 ** 32 + 5]) {
+			expect(table.covers(glyph)).toBe(table.get(glyph) !== null);
+		}
+	}
 });

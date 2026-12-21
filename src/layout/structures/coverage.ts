@@ -205,7 +205,16 @@ export class Coverage {
 	 * @returns True if the glyph is in this coverage table
 	 */
 	covers(glyphId: GlyphId): boolean {
-		return this.get(glyphId) !== null;
+		if (this.indices) return !!this.indices[glyphId - this.first];
+		if (this.glyphMap) return this.glyphMap.has(glyphId);
+		if (this.blocks) {
+			const offset = glyphId - this.first;
+			return (
+				offset === offset >>> 0 &&
+				!!(this.blocks[offset >>> 4]! & (1 << (offset & 15)))
+			);
+		}
+		return findRange(this.ranges!, glyphId) >= 0;
 	}
 
 	/**

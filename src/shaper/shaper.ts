@@ -613,8 +613,11 @@ function normalizeLatin(
 			result.codepoints.push(cp);
 			result.clusters.push(clusters[i]!);
 		} else {
-			for (const char of normalizeCluster(font, codepoints, i, end)) {
-				result.codepoints.push(char.codePointAt(0)!);
+			const normalized = normalizeCluster(font, codepoints, i, end);
+			for (let k = 0; k < normalized.length; ) {
+				const scalar = normalized.codePointAt(k)!;
+				k += scalar > 0xffff ? 2 : 1;
+				result.codepoints.push(scalar);
 				result.clusters.push(clusters[i]!);
 			}
 		}
@@ -624,8 +627,11 @@ function normalizeLatin(
 }
 
 function canRender(font: Font, text: string): boolean {
-	for (const char of text)
-		if (!font.glyphId(char.codePointAt(0)!)) return false;
+	for (let i = 0; i < text.length; ) {
+		const cp = text.codePointAt(i)!;
+		if (!font.glyphId(cp)) return false;
+		i += cp > 0xffff ? 2 : 1;
+	}
 	return true;
 }
 
@@ -963,14 +969,10 @@ function applyGsub(
 		// Short runs use coarse masks. Probe the lookup's wider filter before
 		// decoding a possible match. Cap this extra scan at eight glyphs.
 		if (infos.length <= 8 && filter.glyphSlots) {
-			const slots = filter.glyphSlots;
 			let n = 0;
-			// A covered glyph still needs the feature enabled at this position.
-			const mask = entry.featureMask;
 			while (
 				n < infos.length &&
-				((mask && !(infos[n]!.mask & mask)) ||
-					!mayHaveGlyph(slots, infos[n]!.glyphId))
+				!maySubstitute(infos[n]!, filter, entry.featureMask ?? 0)
 			)
 				n++;
 			if (n === infos.length) continue;
