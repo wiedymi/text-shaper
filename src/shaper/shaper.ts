@@ -88,6 +88,7 @@ import { setupHebrewMasks } from "./complex/hebrew.ts";
 import {
 	isIndic,
 	shapeIndic,
+	startsBrokenDevanagariRun,
 	startsBrokenIndicSyllable,
 } from "./complex/indic.ts";
 import {
@@ -145,11 +146,6 @@ export interface ShapeOptions {
  * Use Font for static fonts or when default axis values are acceptable.
  */
 export type FontLike = Font | Face;
-
-/** Get the underlying Font from a FontLike */
-function getFont(fontLike: FontLike): Font {
-	return fontLike instanceof Face ? fontLike.font : fontLike;
-}
 
 /** Cached Face per Font for avoiding allocation overhead */
 const _faceCache = new WeakMap<Font, Face>();
@@ -384,6 +380,57 @@ function isIndicScript(script: string): boolean {
 	);
 }
 
+// Nukta and dot below (combining class 7) sort before virama and asat
+// (class 9). Partition each run once, retaining the original source indices
+// in character mode. Most input needs no copy.
+function orderCombiningSigns(
+	buffer: UnicodeBuffer,
+	mark: number,
+	virama: number,
+	asat = virama,
+): Pick<UnicodeBuffer, "codepoints" | "clusters"> {
+	const { codepoints, clusters } = buffer;
+	// Only a class-7 sign immediately after a class-9 sign starts
+	// an inversion. Avoid scanning all class-9 runs in well-ordered text.
+	let start = codepoints.indexOf(mark);
+	if (start === -1) return buffer;
+	while (
+		start > 0 &&
+		(codepoints[start - 1] === virama || codepoints[start - 1] === asat)
+	)
+		start--;
+	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
+	for (let i = start; i < codepoints.length; i++) {
+		const cp = codepoints[i]!;
+		if (cp === virama || cp === asat) {
+			let end = i + 1,
+				marks = 0;
+			while (end < codepoints.length) {
+				const next = codepoints[end]!;
+				if (next === mark) marks++;
+				else if (next !== virama && next !== asat) break;
+				end++;
+			}
+			if (marks) {
+				result ??= {
+					codepoints: codepoints.slice(),
+					clusters: clusters.slice(),
+				};
+				let first = i,
+					other = i + marks;
+				for (let j = i; j < end; j++) {
+					const k = codepoints[j] === mark ? first++ : other++;
+					result.codepoints[k] = codepoints[j]!;
+					result.clusters[k] =
+						clusters[buffer.clusterLevel === ClusterLevel.Characters ? j : i]!;
+				}
+			}
+			i = end - 1;
+		}
+	}
+	return result ?? buffer;
+}
+
 // Repair broken syllables before glyph mapping. Keep normal input untouched
 // and allocate only on the first insertion. Khmer handles split vowels itself.
 function insertDottedCircles(
@@ -422,11 +469,17 @@ function insertDottedCircles(
 	for (let i = 0; i < end; i++) {
 		const cp = codepoints[i]!;
 		const previous = codepoints[i - 1] ?? 0;
-		const baseIndex = myanmar ? myanmarBaseIndex(codepoints, i) : -1;
+		const baseIndex = myanmar
+			? myanmarBaseIndex(codepoints, i)
+			: (cp === 0x200d || cp === 0x200c) &&
+					script === "deva" &&
+					startsBrokenDevanagariRun(codepoints, i)
+				? i
+				: -1;
 		const boundary =
 			previous <= 0x20 || previous === 0x2028 || previous === 0x2029;
 		const orphan =
-			(boundary || (indic && startsBrokenIndicSyllable(previous, cp))) &&
+			(boundary || (indic && startsBrokenIndicSyllable(codepoints, i))) &&
 			cp >= 0x300 &&
 			cp <= 0x10ffff &&
 			markCached(cp) &&
@@ -444,6 +497,7 @@ function insertDottedCircles(
 			let cluster = baseIndex >= 0 ? baseIndex : i;
 			if (
 				cluster === i &&
+				cp !== 0x200c &&
 				i > 0 &&
 				buffer.clusterLevel === ClusterLevel.MonotoneGraphemes
 			)
@@ -570,6 +624,65 @@ function canRender(font: Font, text: string): boolean {
 	return true;
 }
 
+function prepareInput(
+	font: Font,
+	buffer: UnicodeBuffer,
+	script: string,
+	indic: boolean,
+) {
+	let input: Pick<UnicodeBuffer, "codepoints" | "clusters"> = buffer;
+	if (script === "thai" || script === "lao ") input = preprocessThaiLao(buffer);
+	else if (script === "sinh") input = preprocessSinhala(buffer);
+	else if (script === "mymr")
+		input = orderCombiningSigns(buffer, 0x1037, 0x1039, 0x103a);
+	else if (script === "deva") input = orderCombiningSigns(buffer, 0x93c, 0x94d);
+	else if (script === "khmr")
+		input = preprocessKhmer(
+			buffer,
+			!!font.glyphId(0x25cc),
+			!!font.glyphId(0x17c1),
+		);
+	else if (
+		buffer.clusterLevel === ClusterLevel.MonotoneGraphemes &&
+		(script === "latn" ||
+			script === "Zyyy" ||
+			script === "Zinh" ||
+			script === "Zzzz" ||
+			script === "DFLT")
+	)
+		input = normalizeLatin(font, buffer);
+	if (indic || script === "mymr" || buffer.flags & BufferFlags.BeginningOfText)
+		input = insertDottedCircles(font, buffer, script, indic, input);
+	return input;
+}
+
+// Fresh and pooled results both fill their arrays in a single pass.
+// Only the fresh path can rule out variation selectors while mapping.
+function mapFresh(
+	font: Font,
+	glyphBuffer: GlyphBuffer,
+	input: Pick<UnicodeBuffer, "codepoints" | "clusters">,
+): boolean {
+	let mayHaveSelectors = false;
+	const length = input.codepoints.length;
+	const infos = new Array<GlyphInfo>(length);
+	const positions = new Array<GlyphPosition>(length);
+	for (let i = 0; i < length; i++) {
+		const cp = input.codepoints[i]!;
+		if (cp >= 0xfe00) mayHaveSelectors = true;
+		infos[i] = {
+			glyphId: font.glyphId(cp),
+			cluster: input.clusters[i]!,
+			mask: 0xffffffff,
+			codepoint: cp,
+		};
+		positions[i] = { xAdvance: 0, yAdvance: 0, xOffset: 0, yOffset: 0 };
+	}
+	glyphBuffer.infos = infos;
+	glyphBuffer.positions = positions;
+	return mayHaveSelectors;
+}
+
 function shapeBuffer(
 	fontLike: FontLike,
 	buffer: UnicodeBuffer,
@@ -577,8 +690,8 @@ function shapeBuffer(
 	options: ShapeOptions,
 	reuse: boolean,
 ): void {
-	const font = getFont(fontLike);
 	const face = getFace(fontLike);
+	const font = face.font;
 
 	const requestedScript = options.script ?? buffer.script;
 	let script = requestedScript;
@@ -629,28 +742,8 @@ function shapeBuffer(
 	glyphBuffer.clusterLevel = buffer.clusterLevel;
 	glyphBuffer.language = language;
 
-	// Use pooled object initialization - inline glyphId lookup to avoid closure
-	let input: Pick<UnicodeBuffer, "codepoints" | "clusters"> = buffer;
-	if (script === "thai" || script === "lao ") input = preprocessThaiLao(buffer);
-	else if (script === "sinh") input = preprocessSinhala(buffer);
-	else if (script === "khmr")
-		input = preprocessKhmer(
-			buffer,
-			!!font.glyphId(0x25cc),
-			!!font.glyphId(0x17c1),
-		);
-	else if (
-		buffer.clusterLevel === ClusterLevel.MonotoneGraphemes &&
-		(script === "latn" ||
-			script === "Zyyy" ||
-			script === "Zinh" ||
-			script === "Zzzz" ||
-			script === "DFLT")
-	)
-		input = normalizeLatin(font, buffer);
 	const indic = isIndicScript(script);
-	if (indic || script === "mymr" || buffer.flags & BufferFlags.BeginningOfText)
-		input = insertDottedCircles(font, buffer, script, indic, input);
+	const input = prepareInput(font, buffer, script, indic);
 	// The pooled initializer owns its loop, so keep the full check for reused buffers.
 	let mayHaveSelectors = reuse;
 	if (reuse) {
@@ -660,23 +753,7 @@ function shapeBuffer(
 			font,
 		);
 	} else {
-		// A new result has no pool to reuse. Fill the output arrays just once.
-		const length = input.codepoints.length;
-		const infos = new Array<GlyphInfo>(length);
-		const positions = new Array<GlyphPosition>(length);
-		for (let i = 0; i < length; i++) {
-			const cp = input.codepoints[i]!;
-			if (cp >= 0xfe00) mayHaveSelectors = true;
-			infos[i] = {
-				glyphId: font.glyphId(cp),
-				cluster: input.clusters[i]!,
-				mask: 0xffffffff,
-				codepoint: cp,
-			};
-			positions[i] = { xAdvance: 0, yAdvance: 0, xOffset: 0, yOffset: 0 };
-		}
-		glyphBuffer.infos = infos;
-		glyphBuffer.positions = positions;
+		mayHaveSelectors = mapFresh(font, glyphBuffer, input);
 	}
 
 	if (direction === "rtl") {
@@ -723,7 +800,7 @@ function shapeBuffer(
 	preShape(glyphBuffer, script, buffer.clusterLevel, indic);
 
 	// Apply GSUB
-	applyGsub(font, glyphBuffer, plan);
+	const digest = applyGsub(font, glyphBuffer, plan);
 
 	// Apply AAT morx substitutions if no GSUB
 	if (!font.gsub && font.morx) {
@@ -738,12 +815,11 @@ function shapeBuffer(
 	}
 
 	// Initialize positions (using Face for variable font metrics)
-	const hasIgnorables = initializePositions(face, glyphBuffer);
+	const hasIgnorables = initializePositions(face, glyphBuffer, digest);
 
 	// Apply GPOS or fallback positioning
-	const hasGpos = font.gpos !== null && plan.gposLookups.length > 0;
-	if (hasGpos) {
-		applyGpos(font, glyphBuffer, plan);
+	if (plan.gposLookups.length) {
+		applyGpos(font, glyphBuffer, plan, hasIgnorables, digest);
 	} else {
 		if (fallbackKerningEnabled(features)) {
 			applyFallbackKerning(font, glyphBuffer.infos, glyphBuffer.positions);
@@ -762,7 +838,7 @@ function shapeBuffer(
 	) {
 		for (let i = 0; i < glyphBuffer.length; i++) {
 			const info = glyphBuffer.infos[i]!;
-			if (info.codepoint < 0x200b || info.codepoint > 0x200d) continue;
+			if (!isHiddenControl(font, info)) continue;
 			if (buffer.flags & BufferFlags.RemoveDefaultIgnorables)
 				glyphBuffer.markDeleted(i);
 			else {
@@ -850,7 +926,11 @@ function preShape(
 }
 
 // GSUB application
-function applyGsub(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
+function applyGsub(
+	font: Font,
+	buffer: GlyphBuffer,
+	plan: ShapePlan,
+): SetDigest | undefined {
 	const lookups = plan.gsubLookups;
 
 	if (!lookups.length) return;
@@ -878,6 +958,7 @@ function applyGsub(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
 		// Subsequent contextual rules must see the actual neighbors.
 		if (buffer.hasPendingDeletions()) buffer.compact();
 	}
+	return bufferDigest;
 }
 
 function maySubstitute(
@@ -1193,6 +1274,9 @@ function applyLigatureSubstLookup(
 					if (props && shouldSkipGlyph(font, infos[j]!.glyphId, props)) {
 						buffer.ligatureComponents ??= new Map();
 						buffer.ligatureComponents.set(infos[j]!, component);
+						// A skipped mark survives inside the ligature's source span.
+						if (buffer.clusterLevel !== ClusterLevel.Characters)
+							infos[j]!.cluster = info.cluster;
 						continue;
 					}
 					component++;
@@ -1787,7 +1871,21 @@ function applyNestedLookups(
 
 // Check for zero-width characters after substitution. Their final handling
 // must wait until after pair and mark positioning.
-function initializePositions(face: Face, buffer: GlyphBuffer): boolean {
+// A GSUB ligature can start with a joiner. Its replacement is visible and
+// can itself be an attachment target.
+function isHiddenControl(font: Font, info: GlyphInfo): boolean {
+	return (
+		info.codepoint >= 0x200b &&
+		info.codepoint <= 0x200d &&
+		info.glyphId === font.glyphId(info.codepoint)
+	);
+}
+
+function initializePositions(
+	face: Face,
+	buffer: GlyphBuffer,
+	digest?: SetDigest,
+): boolean {
 	const infos = buffer.infos;
 	const positions = buffer.positions;
 	const len = infos.length;
@@ -1811,6 +1909,7 @@ function initializePositions(face: Face, buffer: GlyphBuffer): boolean {
 				const space = font.glyphId(0x20);
 				if (space) {
 					info.glyphId = space;
+					digest?.add(space);
 					width = font.unitsPerEm;
 				}
 			}
@@ -1859,12 +1958,21 @@ interface MarkAttachments {
 	parents?: Int32Array;
 }
 
-function applyGpos(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
+function applyGpos(
+	font: Font,
+	buffer: GlyphBuffer,
+	plan: ShapePlan,
+	hasIgnorables = false,
+	substitutions?: SetDigest,
+): void {
 	// Index bases while building the lookup digest. Allocate only when
 	// the first mark appears. A non-mark always has a negative base index.
 	const infos = buffer.infos;
 	const len = infos.length;
-	const bufferDigest = SetDigest.forBuffer(len);
+	// GSUB adds every replacement, including nested and multiple substitutions.
+	// A removed glyph can only cause an extra check. AAT and runs without
+	// GSUB build their own filter from the final IDs.
+	const bufferDigest = substitutions ?? SetDigest.forBuffer(len);
 	const gdef = font.gdef;
 	const glyphClassCache = gdef ? classesForFont(font) : _emptyGlyphClassCache;
 	let baseIndexArray = _emptyBaseIndex;
@@ -1873,15 +1981,21 @@ function applyGpos(font: Font, buffer: GlyphBuffer, plan: ShapePlan): void {
 	let attachments: MarkAttachments | undefined;
 	for (let i = 0; i < len; i++) {
 		const id = infos[i]!.glyphId;
-		bufferDigest.add(id);
-		if (!gdef) continue;
+		if (!substitutions) bufferDigest.add(id);
+		if (!gdef || (hasIgnorables && isHiddenControl(font, infos[i]!))) continue;
 		const cls = glyphClassCache[id]
 			? glyphClassCache[id]! - 1
 			: getCachedGlyphClass(font, id, glyphClassCache);
 		if (cls === GlyphClass.Mark) {
 			if (lastMark < 0) baseIndexArray = new Int32Array(len).fill(-1);
 			baseIndexArray[i] = lastBase;
-			if (lastMark === i - 1) {
+			// Hidden controls between two marks do not interrupt attachment.
+			if (
+				lastMark === i - 1 ||
+				(hasIgnorables &&
+					lastMark > lastBase &&
+					isHiddenControl(font, infos[i - 1]!))
+			) {
 				attachments ??= { indices: [] };
 				attachments.indices.push(i);
 			}
@@ -2464,9 +2578,10 @@ function applyMarkBasePosLookup(
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			const markCoverageIndex = subtable.markCoverage.get(markInfo.glyphId);
+			if (markCoverageIndex === null) continue;
 			const baseCoverageIndex = subtable.baseCoverage.get(baseInfo.glyphId);
 
-			if (markCoverageIndex === null || baseCoverageIndex === null) continue;
+			if (baseCoverageIndex === null) continue;
 
 			const markRecord = subtable.markArray.markRecords[markCoverageIndex];
 			const baseRecord = subtable.baseArray[baseCoverageIndex];
@@ -2546,9 +2661,10 @@ function applyMarkLigaturePosLookup(
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			const markCoverageIndex = subtable.markCoverage.get(markInfo.glyphId);
+			if (markCoverageIndex === null) continue;
 			const ligCoverageIndex = subtable.ligatureCoverage.get(ligInfo.glyphId);
 
-			if (markCoverageIndex === null || ligCoverageIndex === null) continue;
+			if (ligCoverageIndex === null) continue;
 
 			const markRecord = subtable.markArray.markRecords[markCoverageIndex];
 			const ligAttach = subtable.ligatureArray[ligCoverageIndex];
@@ -2599,7 +2715,7 @@ function applyMarkMarkPosLookup(
 	const positions = buffer.positions;
 	const subtables = lookup.subtables;
 
-	// Only an adjacent pair of marks can start a stack. The index was
+	// Only adjacent visible marks can start a stack. The index was
 	// built once while classifying glyphs, independently of lookup filters.
 	const indices = target < 0 ? attachments?.indices : undefined;
 	const end = target < 0 ? (indices?.length ?? infos.length) : target + 1;
@@ -2619,11 +2735,12 @@ function applyMarkMarkPosLookup(
 		)
 			continue;
 
-		// Only excluded marks are transparent. Each search stops at the
+		// Skip excluded marks and hidden controls. Each search stops at the
 		// previous eligible mark or a non-mark, so skipped spans are disjoint.
 		let mark2Index = i - 1;
 		for (; mark2Index >= 0; mark2Index--) {
 			const prev = infos[mark2Index];
+			if (prev && isHiddenControl(font, prev)) continue;
 			if (
 				!prev ||
 				((!indices || mark2Index !== i - 1) &&
@@ -2656,9 +2773,10 @@ function applyMarkMarkPosLookup(
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
 			const mark1CoverageIndex = subtable.mark1Coverage.get(mark1Info.glyphId);
+			if (mark1CoverageIndex === null) continue;
 			const mark2CoverageIndex = subtable.mark2Coverage.get(mark2Info.glyphId);
 
-			if (mark1CoverageIndex === null || mark2CoverageIndex === null) continue;
+			if (mark2CoverageIndex === null) continue;
 
 			const mark1Record = subtable.mark1Array.markRecords[mark1CoverageIndex];
 			const mark2Record = subtable.mark2Array[mark2CoverageIndex];

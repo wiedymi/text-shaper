@@ -17,6 +17,7 @@ import { getEthiopicFeatures, usesEthiopic } from "./complex/ethiopic.ts";
 import { getGeorgianFeatures, usesGeorgian } from "./complex/georgian.ts";
 import { IndicFeatureMask } from "./complex/indic.ts";
 import { getMongolianFeatures, usesMongolian } from "./complex/mongolian.ts";
+import { MyanmarFeatureMask } from "./complex/myanmar.ts";
 import { getSyriacFeatures, usesSyriac } from "./complex/syriac.ts";
 import { getTibetanFeatures, usesTibetan } from "./complex/tibetan.ts";
 
@@ -357,6 +358,8 @@ const joiningForms = new Map([
 	[tag("init"), ArabicFeatureMask.Init],
 ]);
 
+const myanmarForms = new Map([[tag("blwf"), MyanmarFeatureMask.blwf]]);
+
 const indicForms = new Map([
 	[tag("half"), IndicFeatureMask.half],
 	[tag("rphf"), IndicFeatureMask.rphf],
@@ -395,9 +398,11 @@ function collectLookups<T extends { lookups: unknown[] }>(
 	const forms =
 		scriptTag === tag("deva")
 			? indicForms
-			: scriptTag === tag("arab")
-				? joiningForms
-				: undefined;
+			: stages && scriptTag === tag("mymr")
+				? myanmarForms
+				: scriptTag === tag("arab")
+					? joiningForms
+					: undefined;
 	const order = stages ? new Map<number, number>() : undefined;
 
 	// Find script

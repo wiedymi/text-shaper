@@ -88,3 +88,52 @@ test("candidate filtering keeps rule order, checks context again and handles a f
 		}
 	}
 });
+
+test("positioning filter includes every glyph produced by nested substitutions", () => {
+	const coverage = Coverage.format1(Uint16Array.of(5));
+	const digest = new SetDigest();
+	digest.addCoverage(coverage);
+	const lookup: ChainingContextSubstLookup = {
+		type: GsubLookupType.ChainingContext,
+		flag: 0,
+		digest,
+		subtables: [
+			{
+				format: 3,
+				inputCoverages: [coverage],
+				backtrackCoverages: [],
+				lookaheadCoverages: [],
+				lookupRecords: [{ sequenceIndex: 0, lookupListIndex: 1 }],
+			},
+		],
+	};
+	const nested = {
+		index: 1,
+		lookup: {
+			type: GsubLookupType.Multiple,
+			flag: 0,
+			digest,
+			subtables: [{ coverage, sequences: [[31, 32, 1025]] }],
+		},
+	};
+	const plan = {
+		gsubLookups: [{ index: 0, lookup }],
+		gsubLookupMap: new Map([[1, nested]]),
+	} as unknown as ShapePlan;
+	const font = { gdef: null } as Font;
+	for (const length of [1, 47, 48]) {
+		const buffer = new GlyphBuffer();
+		const ids = Array.from({ length }, (_, i) => (i ? 9 : 5));
+		buffer.initFromCodepoints(
+			ids,
+			ids.map((_, i) => i),
+			(cp) => cp,
+		);
+		const filter = __testing.applyGsub(font, buffer, plan);
+		expect(buffer.infos.slice(0, 3).map((g) => g.glyphId)).toEqual([
+			31, 32, 1025,
+		]);
+		for (const glyph of buffer.infos)
+			expect(filter?.mayHave(glyph.glyphId)).toBe(true);
+	}
+});

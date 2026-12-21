@@ -149,19 +149,43 @@ function isKhmerPlaceholder(cp: number): boolean {
 	);
 }
 
-// COENG must take a consonant. A second pre-base vowel starts a
-// new syllable, including the pre-base half of a split vowel.
-function needsKhmerBase(previous: number, cp: number, split: boolean): boolean {
-	if (previous === 0x17d2) return true;
-	if (previous < 0x1780 || previous > 0x17d3)
-		return !isKhmerPlaceholder(previous);
-	if (
-		previous >= 0x17b6 &&
-		previous <= 0x17c5 &&
-		(split || (cp >= 0x17c1 && cp <= 0x17c3))
-	)
-		return true;
-	return false;
+function isKhmerConsonant(cp: number): boolean {
+	// Consonants and independent vowels can both follow COENG.
+	return cp >= 0x1780 && cp <= 0x17b3;
+}
+
+// The vowel slots are optional but must occur in order. Intervening
+// signs do not reset the last occupied slot.
+enum KhmerStage {
+	None,
+	Base,
+	Register,
+	Stack,
+	Signs,
+	Pre,
+	Below,
+	Above,
+	Post,
+	Final,
+}
+
+function isRegister(cp: number): boolean {
+	return cp === 0x17c9 || cp === 0x17ca || cp === 0x17cc;
+}
+
+function followsKhmerJoiner(cp: number): boolean {
+	return (
+		(cp >= 0x17b7 && cp <= 0x17ba) ||
+		cp === 0x17c6 ||
+		(cp >= 0x17c9 && cp <= 0x17d1)
+	);
+}
+
+function vowelStage(cp: number): KhmerStage {
+	if (cp >= 0x17c1 && cp <= 0x17c3) return KhmerStage.Pre;
+	if (cp >= 0x17bb && cp <= 0x17bd) return KhmerStage.Below;
+	if ((cp >= 0x17b7 && cp <= 0x17ba) || cp === 0x17be) return KhmerStage.Above;
+	return KhmerStage.Post;
 }
 
 /** Khmer split vowels use the original glyph for the second part. */
@@ -173,31 +197,87 @@ export function preprocessKhmer(
 	const { codepoints, clusters } = buffer;
 	const insertCircle =
 		hasDottedCircle && !(buffer.flags & BufferFlags.DoNotInsertDottedCircle);
+	let stage: KhmerStage = KhmerStage.None;
 	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
 	for (let i = 0; i < codepoints.length; i++) {
 		const cp = codepoints[i]!;
 		const split =
 			hasPrebaseVowel &&
 			((cp >= 0x17be && cp <= 0x17c0) || cp === 0x17c4 || cp === 0x17c5);
-		const previous = codepoints[i - 1] ?? 0;
-		const orphan =
-			insertCircle &&
-			cp >= 0x17b6 &&
-			(cp <= 0x17d3 || cp === 0x17dd) &&
-			needsKhmerBase(previous, cp, split);
+		let orphan = false;
+		if (insertCircle) {
+			if (isKhmerConsonant(cp)) {
+				if (codepoints[i - 1] !== 0x17d2) stage = KhmerStage.Base;
+			} else if (cp === 0x200c || cp === 0x200d) {
+				const next = codepoints[i + 1] ?? 0;
+				// A joiner can introduce a sign or an above-base vowel.
+				if (
+					!followsKhmerJoiner(next) ||
+					(isRegister(next) && !isKhmerConsonant(codepoints[i - 1] ?? 0))
+				)
+					stage = KhmerStage.None;
+			} else if (cp < 0x17b6 || (cp > 0x17d3 && cp !== 0x17dd)) {
+				stage = isKhmerPlaceholder(cp) ? KhmerStage.Register : KhmerStage.None;
+			} else {
+				orphan = stage === KhmerStage.None;
+				if (cp <= 0x17c5) {
+					const slot = vowelStage(cp);
+					orphan ||= stage >= (split ? KhmerStage.Pre : slot);
+					stage = slot;
+				} else if (cp === 0x17d2) {
+					// A subscript after a vowel closes the vowel group. A bare
+					// COENG is allowed only before that group has started.
+					const pair = isKhmerConsonant(codepoints[i + 1] ?? 0);
+					orphan ||=
+						stage === KhmerStage.Final || (!pair && stage >= KhmerStage.Signs);
+					stage = !pair
+						? KhmerStage.None
+						: !orphan && stage >= KhmerStage.Signs
+							? KhmerStage.Final
+							: KhmerStage.Register;
+				} else if (isRegister(cp)) {
+					orphan ||= stage > KhmerStage.Register;
+					stage =
+						stage === KhmerStage.Base ? KhmerStage.Register : KhmerStage.Stack;
+				} else if (
+					cp === 0x17c7 ||
+					cp === 0x17c8 ||
+					cp === 0x17d3 ||
+					cp === 0x17dd
+				) {
+					stage = KhmerStage.Final;
+				} else {
+					orphan ||= stage === KhmerStage.Final;
+					if (orphan || stage < KhmerStage.Signs) stage = KhmerStage.Signs;
+				}
+			}
+		}
 		if (split || orphan) {
 			result ??= {
 				codepoints: codepoints.slice(0, i),
 				clusters: clusters.slice(0, i),
 			};
 			if (orphan) {
-				result.codepoints.push(0x25cc);
-				// The inserted base inherits the orphan mark's grapheme cluster.
-				result.clusters.push(
-					buffer.clusterLevel === ClusterLevel.MonotoneGraphemes && i > 0
-						? clusters[i - 1]!
-						: clusters[i]!,
-				);
+				// An above-base vowel or sign can start with a joiner. Keep
+				// them together when supplying the missing base.
+				const prev = codepoints[i - 1];
+				const joined =
+					(prev === 0x200c || prev === 0x200d) &&
+					followsKhmerJoiner(cp) &&
+					!isRegister(cp);
+				if (joined) {
+					result.codepoints[result.codepoints.length - 1] = 0x25cc;
+					result.codepoints.push(prev);
+					result.clusters.push(clusters[i - 1]!);
+				} else {
+					result.codepoints.push(0x25cc);
+					// The inserted base inherits the orphan mark's grapheme cluster.
+					result.clusters.push(
+						buffer.clusterLevel === ClusterLevel.MonotoneGraphemes && i > 0
+							? clusters[i - 1]!
+							: clusters[i]!,
+					);
+				}
 			}
 			if (split) {
 				result.codepoints.push(0x17c1);
@@ -212,66 +292,79 @@ export function preprocessKhmer(
 	return result ?? buffer;
 }
 
-function isKhmerBase(cp: number): boolean {
-	// Consonants and independent vowels form one contiguous range.
-	return (cp >= 0x1780 && cp <= 0x17b3) || cp === 0x25cc;
-}
-
 /** Keep COENG pairs together while moving RO and pre-base vowels. */
 export function reorderKhmer(
 	infos: GlyphInfo[],
 	clusterLevel = ClusterLevel.MonotoneGraphemes,
 ): void {
+	const moved: GlyphInfo[] = [];
 	let i = 0;
 	while (i < infos.length) {
 		const start = i;
 		const base = infos[i++];
-		if (!base || !isKhmerBase(base.codepoint)) continue;
-
-		// A Khmer syllable has at most two subscripts.
-		for (let n = 0; n < 2 && infos[i]?.codepoint === 0x17d2; n++) {
-			const coeng = infos[i]!;
-			const next = infos[i + 1];
-			if (!next || !isKhmerBase(next.codepoint)) break;
-			if (clusterLevel === ClusterLevel.MonotoneGraphemes) {
-				coeng.cluster = base.cluster;
-				const cluster = next.cluster;
-				for (
-					let j = i + 1;
-					j < infos.length && infos[j]!.cluster === cluster;
-					j++
-				)
-					infos[j]!.cluster = base.cluster;
-			}
-			if (next.codepoint === 0x179a) {
-				// The pref lookup expects COENG RO before the base.
-				for (let j = i - 1; j >= start; j--) infos[j + 2] = infos[j]!;
-				infos[start] = coeng;
-				infos[start + 1] = next;
-				if (clusterLevel !== ClusterLevel.Characters) {
-					for (let j = start; j <= i + 1; j++) infos[j]!.cluster = base.cluster;
+		if (
+			!base ||
+			(!isKhmerConsonant(base.codepoint) && !isKhmerPlaceholder(base.codepoint))
+		)
+			continue;
+		let write = i,
+			mergeEnd = start,
+			tail = base.cluster;
+		while (i < infos.length) {
+			const glyph = infos[i];
+			if (!glyph) break;
+			const cp = glyph.codepoint;
+			if (cp === 0x200c || cp === 0x200d) {
+				if (!followsKhmerJoiner(infos[i + 1]?.codepoint ?? 0)) break;
+			} else if (cp < 0x17b6 || cp > 0x17d2) break;
+			if (cp === 0x17d2) {
+				const next = infos[i + 1];
+				if (!next || !isKhmerConsonant(next.codepoint)) break;
+				const ro = next.codepoint === 0x179a;
+				if (
+					clusterLevel === ClusterLevel.MonotoneGraphemes ||
+					(ro && clusterLevel === ClusterLevel.MonotoneCharacters)
+				) {
+					mergeEnd = i + 2;
+					tail = next.cluster;
 				}
+				if (ro) moved.push(next, glyph);
+				else {
+					if (write !== i) {
+						infos[write] = glyph;
+						infos[write + 1] = next;
+					}
+					write += 2;
+				}
+				i += 2;
+				continue;
 			}
-			i += 2;
-		}
-
-		if (infos[i]?.codepoint === 0x17c9 || infos[i]?.codepoint === 0x17ca) i++;
-		const vowel = infos[i];
-		if (vowel && vowel.codepoint >= 0x17c1 && vowel.codepoint <= 0x17c3) {
-			for (let j = i - 1; j >= start; j--) infos[j + 1] = infos[j]!;
-			infos[start] = vowel;
-			if (clusterLevel !== ClusterLevel.Characters) {
-				const cluster = vowel.cluster;
-				for (let j = start; j <= i; j++) infos[j]!.cluster = base.cluster;
-				// Include the second half of a split vowel.
-				for (
-					let j = i + 1;
-					j < infos.length && infos[j]!.cluster === cluster;
-					j++
-				)
-					infos[j]!.cluster = base.cluster;
+			if (cp >= 0x17c1 && cp <= 0x17c3) {
+				moved.push(glyph);
+				if (clusterLevel !== ClusterLevel.Characters) {
+					mergeEnd = i + 1;
+					tail = glyph.cluster;
+				}
+			} else {
+				if (write !== i) infos[write] = glyph;
+				write++;
 			}
 			i++;
+		}
+		if (moved.length) {
+			// Each later pre-base form goes in front of the preceding ones.
+			// Shift the remaining glyphs only once, even for repeated COENG RO.
+			infos.copyWithin(start + moved.length, start, write);
+			for (let j = 0; j < moved.length; j++)
+				infos[start + j] = moved[moved.length - j - 1]!;
+			moved.length = 0;
+		}
+		if (mergeEnd > start) {
+			// Include the rest of a split vowel or a subscript's grapheme.
+			if (tail !== base.cluster)
+				while (mergeEnd < infos.length && infos[mergeEnd]?.cluster === tail)
+					mergeEnd++;
+			for (let k = start; k < mergeEnd; k++) infos[k]!.cluster = base.cluster;
 		}
 	}
 }

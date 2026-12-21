@@ -269,11 +269,82 @@ function classifyIndic(cp: number): IndicCategory {
 	return IndicCategory.X;
 }
 
+function isJoiner(cp: number): boolean {
+	return cp === 0x200c || cp === 0x200d;
+}
+
+// A joiner belongs to the following mark unless it follows a halant.
+// Inspect each run only at its first joiner.
+export function startsBrokenDevanagariRun(
+	codepoints: number[],
+	i: number,
+): boolean {
+	const previous = codepoints[i - 1] ?? 0;
+	if (isJoiner(previous)) return false;
+	const category = getIndicCategory(previous);
+	if (category === IndicCategory.SM && codepoints[i] === 0x200c) return false;
+	if (category !== IndicCategory.SM && category !== IndicCategory.X)
+		return false;
+	if (
+		category === IndicCategory.X &&
+		previous > 0x20 &&
+		previous !== 0x964 &&
+		previous !== 0x965
+	)
+		return false;
+	let j = i + 1;
+	while (isJoiner(codepoints[j] ?? 0)) j++;
+	const next = getIndicCategory(codepoints[j] ?? 0);
+	return (
+		isDevanagari(codepoints[j] ?? 0) &&
+		(next === IndicCategory.M ||
+			next === IndicCategory.SM ||
+			next === IndicCategory.H)
+	);
+}
+
 /** A final halant or syllable modifier closes the vowel sequence. */
 export function startsBrokenIndicSyllable(
-	previous: number,
-	cp: number,
+	codepoints: number[],
+	i: number,
 ): boolean {
+	const cp = codepoints[i]!;
+	let previous = codepoints[i - 1] ?? 0;
+	if (isDevanagari(cp)) {
+		if (previous === 0x964 || previous === 0x965) return true;
+		if (cp === 0x93c) {
+			if (
+				previous === 0x200c ||
+				getIndicCategory(previous) === IndicCategory.SM
+			)
+				return true;
+			if (previous === 0x200d) {
+				const base = getIndicCategory(codepoints[i - 2] ?? 0);
+				return (
+					base !== IndicCategory.C &&
+					base !== IndicCategory.Ra &&
+					base !== IndicCategory.H
+				);
+			}
+		}
+		if (
+			previous === 0x200c &&
+			getIndicCategory(codepoints[i - 2] ?? 0) === IndicCategory.SM
+		)
+			return true;
+		let before = codepoints[i - 2] ?? 0;
+		if (isJoiner(previous) && before === 0x94d) {
+			previous = before;
+			before = codepoints[i - 3] ?? 0;
+		}
+		// A matra can take its own halant before another vowel.
+		if (
+			previous === 0x94d &&
+			getIndicCategory(before) === IndicCategory.M &&
+			getIndicCategory(cp) === IndicCategory.M
+		)
+			return false;
+	}
 	const prev = getIndicCategory(previous);
 	if (prev !== IndicCategory.H && prev !== IndicCategory.SM) return false;
 	const next = getIndicCategory(cp);
@@ -331,7 +402,11 @@ function parseSyllable(infos: GlyphInfo[], start: number): Syllable {
 			if (
 				cat1 === IndicCategory.Ra &&
 				cat2 === IndicCategory.H &&
-				(next === IndicCategory.C || next === IndicCategory.Ra)
+				(next === IndicCategory.C ||
+					next === IndicCategory.Ra ||
+					(info1.codepoint === 0x930 &&
+						infos[pos - 1]?.codepoint !== 0x94d &&
+						next === IndicCategory.Dotted_Circle))
 			) {
 				hasReph = true;
 				pos += 2;
@@ -426,7 +501,35 @@ function parseSyllable(infos: GlyphInfo[], start: number): Syllable {
 			cat === IndicCategory.N
 		) {
 			pos++;
+		} else if (isJoiner(cp)) {
+			// A trailing non-joiner closes the modifier group.
+			if (
+				cp === 0x200c &&
+				getIndicCategory(infos[pos - 1]?.codepoint ?? 0) === IndicCategory.SM
+			) {
+				pos++;
+				break;
+			}
+			// A joiner before a matra stays in the same syllable. Leave
+			// unrelated joiners outside the range moved with the matra.
+			let next = pos + 1;
+			while (isJoiner(infos[next]?.codepoint ?? 0)) next++;
+			const mark = infos[next]?.codepoint ?? 0;
+			if (mark !== 0x93f) {
+				if (isJoiner(infos[start]?.codepoint ?? 0)) pos = next;
+				break;
+			}
+			pos = next;
 		} else if (cat === IndicCategory.H) {
+			if (
+				cp === 0x94d &&
+				getIndicCategory(infos[pos - 1]?.codepoint ?? 0) === IndicCategory.M &&
+				(getIndicCategory(infos[pos + 1]?.codepoint ?? 0) === IndicCategory.M ||
+					isJoiner(infos[pos + 1]?.codepoint ?? 0))
+			) {
+				pos++;
+				continue;
+			}
 			// Halant at end (final form)
 			pos++;
 			break;
@@ -735,10 +838,34 @@ function reorderSyllable(
 		}
 	}
 	if (preBase.length) {
+		if (mergeClusters && preBase[0]!.cluster !== infos[start]!.cluster) {
+			const cluster = infos[start]!.cluster;
+			for (let j = start; j < write; j++) infos[j]!.cluster = cluster;
+			for (const glyph of preBase) glyph.cluster = cluster;
+		}
 		const at = hasReph ? start + 2 : start;
 		infos.copyWithin(at + preBase.length, at, write);
 		for (let k = 0; k < preBase.length; k++) infos[at + k] = preBase[k]!;
 		preBase.length = 0;
+	}
+
+	// A final non-joiner precedes the modifier group in visual order.
+	const last = infos[end - 1];
+	if (last?.codepoint === 0x200c) {
+		let at = end - 1;
+		while (
+			at > start &&
+			getIndicCategory(infos[at - 1]?.codepoint ?? 0) === IndicCategory.SM
+		)
+			at--;
+		if (at < end - 1) {
+			if (mergeClusters) {
+				for (let j = at + 1; j < end; j++)
+					infos[j]!.cluster = infos[at]!.cluster;
+			}
+			infos.copyWithin(at + 1, at, end - 1);
+			infos[at] = last;
+		}
 	}
 
 	// Handle reph movement (Ra + Halant at start moves to end of syllable)

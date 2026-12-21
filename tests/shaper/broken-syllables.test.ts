@@ -55,6 +55,65 @@ test("beginning-of-text marks respect preceding context and caller clusters", ()
 });
 
 for (const [script, name, text, ids] of [
+	["deva", "Devanagari", [0x915, 0x94d, 0x93c], [92, 81]],
+	["deva", "Devanagari", [0x915, 0x902, 0x93c], [25, 6, 134, 64]],
+	["deva", "Devanagari", [0x915, 0x902, 0x200c], [25, 3, 6]],
+	["deva", "Devanagari", [0x915, 0x902, 0x902, 0x200c], [25, 3, 6, 6]],
+	["mymr", "Myanmar", [0x1000, 0x102f, 0x1032], [4, 373, 209]],
+	[
+		"mymr",
+		"Myanmar",
+		[0x1000, 0x102f, 0x1030, 0x1036, 0x1032],
+		[4, 377, 373, 209, 361],
+	],
+	["khmr", "Khmer", [0x25cc, 0x200d, 0x17ca], [384, 3, 384, 144]],
+	["khmr", "Khmer", [0x1780, 0x17ca, 0x200d, 0x17ca], [49, 144, 3, 384, 144]],
+	["deva", "Devanagari", [0x964, 0x93f], [104, 67, 134]],
+	["deva", "Devanagari", [0x915, 0x200d, 0x93f], [601, 25, 3]],
+	["deva", "Devanagari", [0x915, 0x94d, 0x200d, 0x93f], [183, 3, 67, 134]],
+	["deva", "Devanagari", [0x200d, 0x93f], [67, 134, 3]],
+	["deva", "Devanagari", [0x915, 0x902, 0x200d, 0x93f], [25, 6, 67, 134, 3]],
+	["deva", "Devanagari", [0x915, 0x93f, 0x94d, 0x93f], [598, 601, 25, 81]],
+	["deva", "Devanagari", [0x930, 0x94d, 0x25cc, 0x93f], [67, 134, 181]],
+	["mymr", "Myanmar", [0x1000, 0x1032, 0x102e], [4, 373, 386, 370]],
+	["mymr", "Myanmar", [0x1000, 0x103d, 0x103a, 0x103e], [4, 48, 381, 386, 384]],
+	["mymr", "Myanmar", [0x1000, 0x102b, 0x103a, 0x1031], [4, 174, 372, 386]],
+	[
+		"mymr",
+		"Myanmar",
+		[0x1000, 0x103b, 0x103a, 0x103b],
+		[4, 382, 381, 386, 382],
+	],
+	["khmr", "Khmer", [0x1780, 0x17c9, 0x17d2, 0x179a], [220, 49, 141]],
+	["mymr", "Myanmar", [0x1000, 0x103a, 0x1037], [4, 378, 381]],
+	["mymr", "Myanmar", [0x1000, 0x102f, 0x103a, 0x1037], [4, 395, 381]],
+	[
+		"mymr",
+		"Myanmar",
+		[0x1004, 0x1037, 0x103a, 0x1031],
+		[8, 378, 381, 372, 386],
+	],
+	[
+		"mymr",
+		"Myanmar",
+		[0x1000, 0x1039, 0x1000, 0x1031, 0x103a],
+		[372, 4, 211, 386, 381],
+	],
+	["mymr", "Myanmar", [0x103c, 0x103a], [47, 386, 386, 381]],
+	["mymr", "Myanmar", [0x1000, 0x1031, 0x1039, 0x1000], [372, 4, 386, 211]],
+	["mymr", "Myanmar", [0x1000, 0x103c, 0x103c], [198, 4, 47, 386]],
+	["mymr", "Myanmar", [0x1000, 0x200d, 0x1031], [4, 3, 372, 386]],
+	["mymr", "Myanmar", [0x1040, 0x1031], [372, 50]],
+	["mymr", "Myanmar", [0x1000, 0x1031, 0x1031], [372, 372, 4]],
+	["khmr", "Khmer", [0x17d2, 0x179a, 0x17d2, 0x179a], [220, 220, 384]],
+	["khmr", "Khmer", [0x200d, 0x17b7], [384, 3, 105]],
+	["khmr", "Khmer", [0x1780, 0x200d, 0x17ca], [49, 144]],
+	["khmr", "Khmer", [0x1780, 0x200c, 0x17ca, 0x17c1], [131, 49, 3, 144]],
+	["khmr", "Khmer", [0x17c1, 0x17ca], [131, 384, 384, 144]],
+	["khmr", "Khmer", [0x17c6, 0x17c1], [131, 384, 137]],
+	["khmr", "Khmer", [0x1780, 0x17d2, 0x17c4], [49, 159, 131, 384, 104]],
+	["khmr", "Khmer", [0x1780, 0x17c1, 0x17c6, 0x17c1], [131, 49, 137, 131, 384]],
+	["khmr", "Khmer", [0x1780, 0x17c1, 0x17d2, 0x179a], [220, 131, 49]],
 	["deva", "Devanagari", [0x93f], [67, 134]],
 	["mymr", "Myanmar", [0x103d, 0x103e, 0x1031], [372, 386, 362]],
 	["khmr", "Khmer", [0x17d2, 0x179a], [220, 384]],
@@ -165,3 +224,123 @@ test("a leading accent does not truncate the rest of the run", () => {
 		shape(font, input, { script: "latn" }).infos.map((g) => g.codepoint),
 	).toEqual([0x25cc, 0x301, 0x41, 0x42]);
 });
+
+test("COENG cannot take an explicit dotted circle as its subscript", () => {
+	const input = new UnicodeBuffer().addCodepoints([0x1780, 0x17d2, 0x25cc], 12);
+	expect(
+		shape(font, input, { script: "khmr" }).infos.map((g) => g.cluster),
+	).toEqual([12, 12, 14]);
+});
+
+const myanmarPath =
+	"reference/rustybuzz/benches/fonts/NotoSansMyanmar-Regular.ttf";
+test.skipIf(!(await Bun.file(myanmarPath).exists()))(
+	"kinzi cannot stack the next syllable",
+	async () => {
+		const f = await Font.fromFile(myanmarPath);
+		const input = new UnicodeBuffer().addCodepoints([
+			0x1004, 0x103a, 0x1039, 0x1000, 0x1000,
+		]);
+		const out = shape(f, input, { script: "mymr" });
+		expect(out.infos.map((g) => [g.glyphId, g.cluster])).toEqual([
+			[4, 0],
+			[189, 0],
+			[4, 4],
+		]);
+	},
+);
+
+const khmerPath = "reference/rustybuzz/benches/fonts/NotoSansKhmer-Regular.ttf";
+test.skipIf(!(await Bun.file(khmerPath).exists()))(
+	"a joiner cannot act as the base for mark positioning",
+	async () => {
+		const f = await Font.fromFile(khmerPath);
+		for (const joiner of [0x200c, 0x200d]) {
+			const input = new UnicodeBuffer().addCodepoints([0x1785, joiner, 0x17c6]);
+			const out = shape(f, input, { script: "khmr" });
+			expect(out.positions[2]).toMatchObject({ xOffset: -32, yOffset: -29 });
+		}
+	},
+);
+
+test("ordering combining marks keeps source clusters in character mode", () => {
+	const input = new UnicodeBuffer()
+		.addCodepoints([0x1000, 0x103a, 0x1037], 17)
+		.setClusterLevel(ClusterLevel.Characters);
+	const out = shape(font, input, { script: "mymr" });
+	expect(out.infos.map((g) => g.cluster)).toEqual([17, 19, 18]);
+	expect(input.clusters).toEqual([17, 18, 19]);
+	expect(input.codepoints).toEqual([0x1000, 0x103a, 0x1037]);
+});
+
+test("a non-joiner ends a modifier group but keeps the following mark's source index", () => {
+	for (const [codepoints, clusters] of [
+		[
+			[0x915, 0x200c, 0x93c],
+			[0, 1, 1, 1],
+		],
+		[
+			[0x915, 0x902, 0x200c, 0x93e],
+			[0, 0, 0, 2, 2],
+		],
+	] as const) {
+		const input = new UnicodeBuffer().addCodepoints([...codepoints], 13);
+		const out = shape(font, input, { script: "deva" });
+		expect(out.infos.map((g) => g.cluster)).toEqual(
+			clusters.map((i) => 13 + i),
+		);
+		expect(out.infos.at(-2)?.codepoint).toBe(0x25cc);
+	}
+});
+
+test("monotone character mode merges only the signs that crossed", () => {
+	for (const [script, codepoints, expected] of [
+		["mymr", [0x1000, 0x102f, 0x1030, 0x1036, 0x1032], [0, 1, 1, 1, 1]],
+		["deva", [0x915, 0x902, 0x902, 0x200c], [0, 1, 1, 1]],
+	] as const) {
+		const input = new UnicodeBuffer()
+			.addCodepoints([...codepoints])
+			.setClusterLevel(ClusterLevel.MonotoneCharacters);
+		const out = shape(font, input, { script });
+		expect(out.infos.map((g) => g.cluster)).toEqual([...expected]);
+	}
+});
+
+test.skipIf(!(await Bun.file(khmerPath).exists()))(
+	"joiners are transparent between stacked marks",
+	async () => {
+		const f = await Font.fromFile(khmerPath);
+		for (const joiner of [0x200c, 0x200d]) {
+			const input = new UnicodeBuffer().addCodepoints([
+				0x1780,
+				0x17ca,
+				joiner,
+				0x17b8,
+			]);
+			const out = shape(f, input, { script: "khmr" });
+			expect(out.positions[3]).toMatchObject({ xOffset: -23, yOffset: 113 });
+		}
+	},
+);
+
+test.skipIf(!(await Bun.file(khmerPath).exists()))(
+	"a mark skipped inside a ligature shares its monotone cluster",
+	async () => {
+		const f = await Font.fromFile(khmerPath);
+		const input = new UnicodeBuffer().addCodepoints(
+			[0x1794, 0x17c9, 0x17b6],
+			17,
+		);
+		for (const level of [
+			ClusterLevel.Characters,
+			ClusterLevel.MonotoneCharacters,
+		]) {
+			input.setClusterLevel(level);
+			const out = shape(f, input, { script: "khmr" });
+			expect(out.infos.map((g) => g.glyphId)).toEqual([278, 141]);
+			expect(out.infos.map((g) => g.cluster)).toEqual(
+				level === ClusterLevel.Characters ? [17, 18] : [17, 17],
+			);
+		}
+	},
+);
