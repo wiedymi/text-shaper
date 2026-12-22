@@ -562,3 +562,20 @@ test.skipIf(!(await Bun.file(devaPath).exists()))(
 		}
 	},
 );
+
+test.skipIf(!(await Bun.file(khmerPath).exists()))(
+	"Khmer substitutions stop at a non-joiner between the shifter and vowel",
+	async () => {
+		const f = await Font.fromFile(khmerPath);
+		const input = new UnicodeBuffer().addCodepoints([
+			0x179f, 0x17ca, 0x200c, 0x17b8,
+		]);
+		const out = shape(f, input, { script: "khmr" });
+		expect(out.infos.map((g) => [g.glyphId, g.cluster])).toEqual([
+			[83, 0],
+			[144, 0],
+			[3, 2],
+			[109, 2],
+		]);
+	},
+);

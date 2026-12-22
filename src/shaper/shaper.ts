@@ -1225,6 +1225,7 @@ function applyGsubLookup(
 				plan,
 				added,
 				featureMask,
+				autoJoiner,
 			);
 			break;
 		// Note: Extension lookups (Type 7) are unwrapped during parsing
@@ -1764,6 +1765,7 @@ function applyChainingContextSubstLookup(
 	plan: ShapePlan,
 	added?: SetDigest,
 	featureMask = 0,
+	skipZwnj = false,
 ): void {
 	const props = lookupProps(lookup);
 	const gdef = filteringGdef(font, props);
@@ -1795,11 +1797,25 @@ function applyChainingContextSubstLookup(
 			let lookupRecords: SequenceLookupRecord[] | null = null;
 
 			if (subtable.format === 1) {
-				lookupRecords = matchChainingFormat1(font, buffer, i, subtable, props);
+				lookupRecords = matchChainingFormat1(
+					font,
+					buffer,
+					i,
+					subtable,
+					props,
+					skipZwnj,
+				);
 			} else if (subtable.format === 2) {
-				lookupRecords = matchChainingFormat2(font, buffer, i, subtable, props);
+				lookupRecords = matchChainingFormat2(
+					font,
+					buffer,
+					i,
+					subtable,
+					props,
+					skipZwnj,
+				);
 			} else if (subtable.format === 3) {
-				inputEnd = chainingInputEnd(font, buffer, i, subtable, props);
+				inputEnd = chainingInputEnd(font, buffer, i, subtable, props, skipZwnj);
 				if (!inputEnd) continue;
 				lookupRecords = subtable.lookupRecords;
 			}
@@ -2019,6 +2035,7 @@ function matchChainingFormat1(
 	startIndex: number,
 	subtable: ChainingContextFormat1,
 	lookupFlag: number,
+	skipZwnj = true,
 ): SequenceLookupRecord[] | null {
 	const firstGlyph = buffer.infos[startIndex]?.glyphId;
 	const coverageIndex = subtable.coverage.get(firstGlyph);
@@ -2040,6 +2057,7 @@ function matchChainingFormat1(
 				startIndex - 1,
 				rule.backtrackSequence,
 				lookupFlag,
+				skipZwnj,
 			)
 		) {
 			continue;
@@ -2079,6 +2097,7 @@ function matchChainingFormat1(
 				rule.lookaheadSequence,
 				lookupFlag,
 				true,
+				skipZwnj,
 			)
 		) {
 			continue;
@@ -2096,6 +2115,7 @@ function matchChainingFormat2(
 	startIndex: number,
 	subtable: ChainingContextFormat2,
 	lookupFlag: number,
+	skipZwnj = true,
 ): SequenceLookupRecord[] | null {
 	const firstGlyph = buffer.infos[startIndex]?.glyphId;
 	const coverageIndex = subtable.coverage.get(firstGlyph);
@@ -2117,7 +2137,7 @@ function matchChainingFormat2(
 		back--;
 	const previous = back >= 0 ? infos[back] : undefined;
 	const backClass =
-		previous && !isJoiner(previous.codepoint)
+		previous && !isContextJoiner(previous.codepoint, skipZwnj)
 			? subtable.backtrackClassDef.get(previous.glyphId)
 			: undefined;
 	// A null class means no preceding glyph. An undefined class (joiner)
@@ -2143,6 +2163,7 @@ function matchChainingFormat2(
 					subtable.backtrackClassDef,
 					lookupFlag,
 					matched,
+					skipZwnj,
 				)
 			)
 				continue;
@@ -2169,6 +2190,7 @@ function matchChainingFormat2(
 				subtable.lookaheadClassDef,
 				lookupFlag,
 				true,
+				skipZwnj,
 			)
 		) {
 			continue;
@@ -2192,6 +2214,7 @@ function chainingInputEnd(
 	startIndex: number,
 	subtable: ChainingContextFormat3,
 	lookupFlag: number,
+	skipZwnj = true,
 ): number {
 	const infos = buffer.infos;
 	// Both GSUB and GPOS already filtered the target. Only subsequent
@@ -2229,7 +2252,10 @@ function chainingInputEnd(
 			if (lookupFlag && shouldSkipGlyph(font, info.glyphId, lookupFlag))
 				continue;
 			if (coverages[i]!.covers(info.glyphId)) i++;
-			else if (!isJoiner(info.codepoint) || !isHiddenControl(font, info))
+			else if (
+				!isContextJoiner(info.codepoint, skipZwnj) ||
+				!isHiddenControl(font, info)
+			)
 				return 0;
 		}
 	}
@@ -2294,8 +2320,10 @@ function applyNestedLookups(
 	}
 }
 
-function isJoiner(cp: number): boolean {
-	return cp === 0x200c || cp === 0x200d;
+// Context always skips an implicit ZWJ. Only GPOS and automatic
+// GSUB features may also skip an implicit ZWNJ.
+function isContextJoiner(cp: number, skipZwnj: boolean): boolean {
+	return cp === 0x200d || (skipZwnj && cp === 0x200c);
 }
 
 // GPOS application
@@ -3603,6 +3631,7 @@ function matchGlyphSequence(
 	glyphs: GlyphId[],
 	lookupFlag: number,
 	context = false,
+	skipZwnj = true,
 ): boolean {
 	let pos = startPos;
 	for (let g = 0; g < glyphs.length; g++) {
@@ -3611,7 +3640,7 @@ function matchGlyphSequence(
 			pos < buffer.infos.length &&
 			(shouldSkipGlyph(font, buffer.infos[pos]?.glyphId, lookupFlag) ||
 				(context &&
-					isJoiner(buffer.infos[pos]!.codepoint) &&
+					isContextJoiner(buffer.infos[pos]!.codepoint, skipZwnj) &&
 					glyph !== buffer.infos[pos]!.glyphId &&
 					isHiddenControl(font, buffer.infos[pos]!)))
 		) {
@@ -3633,6 +3662,7 @@ function matchGlyphSequenceBackward(
 	startPos: number,
 	glyphs: GlyphId[],
 	lookupFlag: number,
+	skipZwnj = true,
 ): boolean {
 	const infos = buffer.infos;
 	let pos = startPos;
@@ -3641,7 +3671,7 @@ function matchGlyphSequenceBackward(
 		while (
 			pos >= 0 &&
 			(shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag) ||
-				(isJoiner(infos[pos]!.codepoint) &&
+				(isContextJoiner(infos[pos]!.codepoint, skipZwnj) &&
 					glyph !== infos[pos]!.glyphId &&
 					isHiddenControl(font, infos[pos]!)))
 		) {
@@ -3663,6 +3693,7 @@ function matchClassSequence(
 	classDef: ClassDef,
 	lookupFlag: number,
 	context = false,
+	skipZwnj = true,
 ): boolean {
 	return (
 		classSequenceEnd(
@@ -3673,6 +3704,7 @@ function matchClassSequence(
 			classDef,
 			lookupFlag,
 			context,
+			skipZwnj,
 		) >= 0
 	);
 }
@@ -3685,6 +3717,7 @@ function classSequenceEnd(
 	classDef: ClassDef,
 	lookupFlag: number,
 	context = false,
+	skipZwnj = true,
 ): number {
 	const infos = buffer.infos;
 	let pos = startPos;
@@ -3694,7 +3727,7 @@ function classSequenceEnd(
 			pos < infos.length &&
 			(shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag) ||
 				(context &&
-					isJoiner(infos[pos]!.codepoint) &&
+					isContextJoiner(infos[pos]!.codepoint, skipZwnj) &&
 					classDef.get(infos[pos]!.glyphId) !== cls &&
 					isHiddenControl(font, infos[pos]!)))
 		) {
@@ -3717,6 +3750,7 @@ function matchClassSequenceBackward(
 	classDef: ClassDef,
 	lookupFlag: number,
 	first = 0,
+	skipZwnj = true,
 ): boolean {
 	const infos = buffer.infos;
 	let pos = startPos;
@@ -3725,7 +3759,7 @@ function matchClassSequenceBackward(
 		while (
 			pos >= 0 &&
 			(shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag) ||
-				(isJoiner(infos[pos]!.codepoint) &&
+				(isContextJoiner(infos[pos]!.codepoint, skipZwnj) &&
 					classDef.get(infos[pos]!.glyphId) !== cls &&
 					isHiddenControl(font, infos[pos]!)))
 		) {
