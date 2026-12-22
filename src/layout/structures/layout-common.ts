@@ -87,29 +87,30 @@ export function getMarkAttachmentType(lookupFlag: uint16): number {
 	return (lookupFlag & LookupFlag.MarkAttachmentTypeMask) >> 8;
 }
 
-// A plan selects a script by tag. Decode its language systems once and
-// keep the same objects when callers request the complete editable list.
-const pendingScripts = Symbol("pendingScripts");
-type LayoutScripts = ScriptList & { [pendingScripts]?: ScriptIndex };
+// Script and feature directories both contain six-byte tag/offset
+// pairs. Decode just the records selected by the plan until a caller
+// requests the entire editable array.
+const pending = Symbol("pending");
+type LayoutScripts = ScriptList & { [pending]?: RecordIndex<ScriptRecord> };
+type LayoutFeatures = FeatureList & { [pending]?: RecordIndex<FeatureRecord> };
 
-class ScriptIndex {
+class RecordIndex<T> {
 	constructor(
-		readonly records: ScriptRecord[],
+		readonly records: T[],
 		public reader: Reader | null,
+		readonly parse: (reader: Reader) => T,
 	) {}
 
-	read(reader: Reader, index: number): ScriptRecord {
+	read(reader: Reader, index: number): T {
 		const cached = this.records[index];
 		if (cached) return cached;
 		reader.seek(2 + index * 6);
-		const scriptTag = reader.tag();
-		const script = parseScript(reader, reader.offset16());
-		const record = { scriptTag, script };
+		const record = this.parse(reader);
 		this.records[index] = record;
 		return record;
 	}
 
-	all(): ScriptRecord[] {
+	all(): T[] {
 		const reader = this.reader;
 		if (reader) {
 			for (let i = 0; i < this.records.length; i++) this.read(reader, i);
@@ -119,29 +120,41 @@ class ScriptIndex {
 	}
 }
 
-// Complete the index without writing to the list, which may be frozen.
-// After exposure, search the editable array instead of the font bytes.
-const scriptsDescriptor = {
-	configurable: true,
-	enumerable: true,
-	get(this: LayoutScripts) {
-		return this[pendingScripts]!.all();
-	},
-	set(this: LayoutScripts, records: ScriptRecord[]) {
-		this[pendingScripts] = new ScriptIndex(records, null);
-	},
-};
-
-function layoutScripts(reader: Reader): LayoutScripts {
-	const count = reader.uint16();
-	reader.ensureRemaining(count * 6);
-	const index = new ScriptIndex(new Array(count), reader);
-	return Object.defineProperty(
-		{ [pendingScripts]: index },
-		"scripts",
-		scriptsDescriptor,
-	) as LayoutScripts;
+function indexedList<K extends string, T>(
+	key: K,
+	parse: (reader: Reader) => T,
+) {
+	// A frozen list can still finish decoding without replacing its accessor.
+	const descriptor = {
+		configurable: true,
+		enumerable: true,
+		get(this: { [pending]: RecordIndex<T> }) {
+			return this[pending].all();
+		},
+		set(this: { [pending]: RecordIndex<T> }, records: T[]) {
+			this[pending] = new RecordIndex(records, null, parse);
+		},
+	};
+	return (reader: Reader) => {
+		const count = reader.uint16();
+		reader.ensureRemaining(count * 6);
+		const index = new RecordIndex<T>(new Array(count), reader, parse);
+		return Object.defineProperty({ [pending]: index }, key, descriptor) as {
+			[pending]: RecordIndex<T>;
+		} & Record<K, T[]>;
+	};
 }
+
+const layoutScripts = indexedList("scripts", (reader) => {
+	const scriptTag = reader.tag();
+	return { scriptTag, script: parseScript(reader, reader.offset16()) };
+});
+
+const layoutFeatures = indexedList("features", (reader) => {
+	const featureTag = reader.tag();
+	reader.seek(reader.offset16());
+	return { featureTag, feature: parseFeature(reader) };
+});
 
 /** Parse ScriptList */
 export function parseScriptList(reader: Reader): ScriptList {
@@ -254,7 +267,7 @@ export function findScript(
 	scriptList: ScriptList,
 	scriptTag: Tag,
 ): Script | null {
-	const index = (scriptList as LayoutScripts)[pendingScripts];
+	const index = (scriptList as LayoutScripts)[pending];
 	if (index?.reader) {
 		const reader = index.reader;
 		// Search file order, including duplicate tags and unsorted lists.
@@ -308,6 +321,16 @@ export function getFeature(
 	featureList: FeatureList,
 	index: number,
 ): FeatureRecord | null {
+	const directory = (featureList as LayoutFeatures)[pending];
+	if (directory?.reader) {
+		if (
+			index < 0 ||
+			index >= directory.records.length ||
+			!Number.isInteger(index)
+		)
+			return null;
+		return directory.read(directory.reader, index);
+	}
 	return featureList.features[index] ?? null;
 }
 
@@ -344,7 +367,7 @@ export function parseLayoutTable<T>(
 	const variationOffset = major === 1 && minor >= 1 ? reader.offset32() : 0;
 
 	const scriptList = layoutScripts(reader.sliceFrom(scriptOffset));
-	const featureList = parseFeatureList(reader.sliceFrom(featureOffset));
+	const featureList = layoutFeatures(reader.sliceFrom(featureOffset));
 	const list = reader.sliceFrom(lookupOffset);
 	const offsets = list.uint16List(list.uint16());
 	for (let i = 0; i < offsets.length; i++) {
