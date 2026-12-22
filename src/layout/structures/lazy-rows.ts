@@ -2,18 +2,22 @@ export const lazyRows = Symbol("lazyRows");
 
 // Shaping needs only matching glyphs. Public array access fills the remaining
 // rows, preserving the identity of records already used by the shaper.
-export class LazyRows<T> {
+export class LazyRows<T, Context = never> {
 	constructor(
 		readonly rows: T[],
-		private decode?: (index: number) => T,
+		private decode?: (index: number, context?: Context) => T | undefined,
 		private readonly missing?: T,
 	) {}
 
-	read(index: number): T | undefined {
+	read(index: number, context?: Context): T | undefined {
 		if (!this.decode) return this.rows[index];
 		if (index < 0 || index >= this.rows.length) return this.missing;
-		this.rows[index] ??= this.decode(index);
-		return this.rows[index];
+		const row = this.rows[index];
+		if (row !== undefined) return row;
+		// An undefined result rejects only this context. A later read can match.
+		const value = this.decode(index, context);
+		if (value !== undefined) this.rows[index] = value;
+		return value;
 	}
 
 	all(): T[] {
@@ -50,7 +54,7 @@ export function rowTable<K extends string>(key: K) {
 			enumerable: true,
 		});
 	}
-	return <S extends object, T>(table: S, rows: LazyRows<T>) => {
+	return <S extends object, T, C>(table: S, rows: LazyRows<T, C>) => {
 		Object.defineProperty(table, lazyRows, {
 			value: rows,
 			writable: true,

@@ -106,3 +106,50 @@ for (const freeze of [false, true]) {
 		}
 	});
 }
+
+function classRules(first: number[], last = first) {
+	const data = [
+		2, 14, 0, 0, 0, 1, 20, 1, 1, 5,
+		9, ...new Array(8).fill(20), 20 + first.length * 2, ...first, ...last,
+	];
+	const table = parseChainingContextSubst(words(data), [0])[0];
+	if (table?.format !== 2) throw new Error("expected class rules");
+	return table;
+}
+
+test("rejected class sets stay available for later matches and public reads", () => {
+	const table = classRules([1, 31, 1, 0, 1, 0, 6], [1, 0, 1, 0, 1, 0, 8]);
+	const sets = table[chainingRows]!;
+	expect(sets.read(0, null)).toBeUndefined();
+	expect(sets.read(0, 1)).toBeUndefined();
+	expect(sets.rows[0]).toBeUndefined();
+	const row = sets.read(0, 31)!;
+	expect(row[0]!.backtrackClasses).toEqual([31]);
+	expect(row[8]!.lookupRecords[0]!.lookupListIndex).toBe(8);
+	expect(table.chainClassRuleSets[0]).toBe(row);
+	const pending = classRules([1, 65535, 1, 0, 0]);
+	expect(pending[chainingRows]!.read(0, 0)).toBeUndefined();
+	expect(pending.chainClassRuleSets[0]).toHaveLength(9);
+});
+
+test("unconditional rules, class zero and mask collisions cannot be skipped", () => {
+	const rule = [1, 0, 1, 0, 0];
+	expect(classRules(rule)[chainingRows]!.read(0, 0)).toHaveLength(9);
+	expect(classRules(rule)[chainingRows]!.read(0, 32)).toHaveLength(9);
+	const mixed = classRules(rule, [0, 1, 0, 0]);
+	expect(mixed[chainingRows]!.read(0, null)).toHaveLength(9);
+});
+
+test("class filtering still rejects malformed sequences and records", () => {
+	for (const broken of [
+		[2, 3],
+		[1, 3, 0, 0, 0],
+		[1, 3, 2],
+		[1, 3, 1, 1, 2],
+		[1, 3, 1, 0, 1, 0],
+	]) {
+		const sets = classRules([1, 3, 1, 0, 0], broken)[chainingRows]!;
+		expect(() => sets.read(0, 5)).toThrow();
+		expect(sets.rows[0]).toBeUndefined();
+	}
+});

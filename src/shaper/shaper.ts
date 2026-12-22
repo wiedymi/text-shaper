@@ -2040,10 +2040,10 @@ function matchChainingFormat2(
 
 	const firstClass = subtable.inputClassDef.get(firstGlyph);
 	const sets = subtable[chainingRows];
-	const chainClassRuleSet = sets
-		? (sets.rows[firstClass] ?? sets.read(firstClass))
+	const existing = sets
+		? sets.rows[firstClass]
 		: subtable.chainClassRuleSets[firstClass];
-	if (!chainClassRuleSet) return null;
+	if (existing === null || (!existing && !sets)) return null;
 
 	// Every rule starts at the same preceding glyph after lookup filtering.
 	// A ZWJ may match explicitly or be skipped depending on the requested
@@ -2057,6 +2057,12 @@ function matchChainingFormat2(
 		previous && previous.codepoint !== 0x200d
 			? subtable.backtrackClassDef.get(previous.glyphId)
 			: undefined;
+	// A null class means no preceding glyph. An undefined class (ZWJ)
+	// requires the normal per-rule check.
+	const chainClassRuleSet =
+		existing ?? sets?.read(firstClass, previous ? backClass : null);
+	if (!chainClassRuleSet) return null;
+
 	for (let r = 0; r < chainClassRuleSet.length; r++) {
 		const rule = chainClassRuleSet[r]!;
 		const classes = rule.backtrackClasses;

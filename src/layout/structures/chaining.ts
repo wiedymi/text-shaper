@@ -1,4 +1,4 @@
-import type { Reader } from "../../font/binary/reader.ts";
+import { type Reader, uint16At } from "../../font/binary/reader.ts";
 import type { GlyphId, uint16 } from "../../types.ts";
 import { type ClassDef, parseClassDefAt } from "./class-def.ts";
 import { type Coverage, parseCoverageAt } from "./coverage.ts";
@@ -40,7 +40,7 @@ export interface ChainingContextFormat2 {
 	backtrackClassDef: ClassDef;
 	inputClassDef: ClassDef;
 	lookaheadClassDef: ClassDef;
-	[chainingRows]?: LazyRows<ChainClassRule[] | null>;
+	[chainingRows]?: LazyRows<ChainClassRule[] | null, number | null>;
 	chainClassRuleSets: (ChainClassRule[] | null)[];
 }
 
@@ -58,6 +58,31 @@ export interface ChainingContextFormat3 {
 	inputCoverages: Coverage[];
 	lookaheadCoverages: Coverage[];
 	lookupRecords: SequenceLookupRecord[];
+}
+
+// Reject a class rule set only if every rule needs a different preceding
+// class. Low-bit collisions are harmless because a hit uses the full matcher.
+function backtrackMask(reader: Reader, start: number, count: number) {
+	// Zero backtrack length allows any context. For malformed lengths, let
+	// the ordinary decoder report the error at the original read position.
+	let mask = 0;
+	for (let i = 0; i < count; i++) {
+		let p = start + reader[uint16At](start + 2 + i * 2);
+		if (p + 2 > reader.length) return -1;
+		const back = reader[uint16At](p);
+		if (!back || p + 2 * back + 4 > reader.length) return -1;
+		mask |= 1 << reader[uint16At](p + 2);
+		p += 2 + 2 * back;
+		const input = reader[uint16At](p);
+		if (!input || p + 2 * input + 2 > reader.length) return -1;
+		// The input count includes the first glyph, which has no encoded class.
+		p += 2 * input;
+		p += 2 + reader[uint16At](p) * 2;
+		if (p + 2 > reader.length) return -1;
+		const records = reader[uint16At](p);
+		if (p + 2 + 4 * records > reader.length) return -1;
+	}
+	return mask;
 }
 
 // GSUB and GPOS use the same chaining rules. Each offset is relative to its
@@ -78,13 +103,23 @@ function ruleSets<T>(
 		reader.seek(offset);
 		reader.ensureRemaining(reader.uint16() * 2);
 	}
-	return new LazyRows<T[] | null>(
+	// Keep one mask per visited set. Small sets cost less to decode directly.
+	let masks: number[] | undefined;
+	return new LazyRows<T[] | null, number | null>(
 		new Array(offsets.length),
-		(index) => {
+		(index, preceding) => {
 			const start = offsets[index];
 			if (!start) return null;
 			reader.seek(start);
-			const ruleOffsets = reader.uint16Array(reader.uint16());
+			const count = reader.uint16();
+			if (preceding !== undefined && count > 8) {
+				masks ??= [];
+				masks[index] ??= backtrackMask(reader, start, count);
+				const mask = masks[index];
+				if (mask !== -1 && (preceding === null || !(mask & (1 << preceding))))
+					return;
+			}
+			const ruleOffsets = reader.uint16Array(count);
 			const rules = new Array<T>(ruleOffsets.length);
 			for (let i = 0; i < ruleOffsets.length; i++) {
 				reader.seek(start + ruleOffsets[i]!);
