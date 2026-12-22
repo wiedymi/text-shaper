@@ -254,22 +254,22 @@ export class Coverage {
  */
 export function parseCoverage(reader: Reader): Coverage {
 	reader.ensureRemaining(4);
-	const format = reader.uint16();
+	const header = reader.uint32();
+	const format = header >>> 16,
+		count = header & 0xffff;
 
 	if (format === 1) {
-		const glyphCount = reader.uint16();
-		reader.ensureRemaining(glyphCount * 2);
-		if (glyphCount === 1) return Coverage[singleGlyph](reader.uint16());
-		const glyphArray = reader.uint16Array(glyphCount);
-		return Coverage.format1(glyphArray);
+		if (count === 1) {
+			reader.ensureRemaining(2);
+			return Coverage[singleGlyph](reader.uint16());
+		}
+		return Coverage.format1(reader.uint16Array(count));
 	}
 
-	if (format === 2) {
-		const rangeCount = reader.uint16();
-		reader.ensureRemaining(rangeCount * 6);
-		return Coverage[fromRanges](reader.uint16Array(rangeCount * 3));
-	}
+	if (format === 2) return Coverage[fromRanges](reader.uint16Array(count * 3));
 
+	// An unknown format has no defined count field.
+	reader.skip(-2);
 	throw new Error(`Unknown Coverage format: ${format}`);
 }
 

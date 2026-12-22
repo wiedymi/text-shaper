@@ -3,7 +3,7 @@ import {
 	parseCoverageAt,
 } from "../../layout/structures/coverage.ts";
 import type { int16, uint16 } from "../../types.ts";
-import type { Reader } from "../binary/reader.ts";
+import { type Reader, tableView } from "../binary/reader.ts";
 import type { GposLookup } from "./gpos.ts";
 
 /** Anchor point for attachment */
@@ -111,15 +111,15 @@ export interface MarkMarkPosSubtable {
 
 // Parsing functions
 
+function coordinates(xy: number): Anchor {
+	// Sign-extend each design coordinate independently.
+	return { xCoordinate: xy >> 16, yCoordinate: (xy << 16) >> 16 };
+}
+
 export function parseAnchor(reader: Reader): Anchor {
 	reader.ensureRemaining(6);
 	const format = reader.uint16();
-	// Both halves are signed design coordinates. Sign-extend each independently.
-	const xy = reader.int32();
-	const xCoordinate = xy >> 16;
-	const yCoordinate = (xy << 16) >> 16;
-
-	const anchor: Anchor = { xCoordinate, yCoordinate };
+	const anchor = coordinates(reader.int32());
 
 	if (format === 2) {
 		reader.ensureRemaining(2);
@@ -142,11 +142,18 @@ export function parseMarkArray(reader: Reader): MarkArray {
 	reader.ensureRemaining(2);
 	const markCount = reader.uint16();
 	reader.ensureRemaining(markCount * 4);
+	const data = reader[tableView]();
 	const markRecords: MarkRecord[] = new Array(markCount);
 	for (let i = 0; i < markCount; i++) {
 		const entry = reader.uint32();
 		const markClass = entry >>> 16;
-		const markAnchor = reader.readAt(entry & 0xffff, parseAnchor);
+		const offset = entry & 0xffff;
+		// Format 1 contains only coordinates. Leave the cursor on the next
+		// record and keep the full parser for extensions and short reads.
+		const markAnchor =
+			offset + 6 <= data.byteLength && data.getUint16(offset) === 1
+				? coordinates(data.getInt32(offset + 2))
+				: reader.readAt(offset, parseAnchor);
 		markRecords[i] = { markClass, markAnchor };
 	}
 	return { markRecords };

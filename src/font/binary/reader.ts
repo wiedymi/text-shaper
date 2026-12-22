@@ -11,6 +11,8 @@ import type {
 	uint32,
 } from "../../types.ts";
 
+export const tableView = Symbol("tableView");
+
 /**
  * Zero-copy binary reader for OpenType font data.
  * All multi-byte values are big-endian per OpenType spec.
@@ -53,6 +55,15 @@ export class Reader {
 	/** Total length of this reader's view */
 	get length(): number {
 		return this.data.byteLength - this.start;
+	}
+
+	// Random access from this table's origin, independent of the read cursor.
+	[tableView](): DataView {
+		return new DataView(
+			this.data.buffer,
+			this.data.byteOffset + this.start,
+			this.length,
+		);
 	}
 
 	/** Seek to absolute offset (relative to this reader's start) */

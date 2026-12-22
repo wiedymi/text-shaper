@@ -272,8 +272,22 @@ describe("Coverage", () => {
 			));
 
 			expect(() => parseCoverage(reader)).toThrow();
+			expect(reader.offset).toBe(2);
 		});
 	});
+});
+
+test("coverage headers preserve the unsigned count and reject incomplete data", () => {
+	for (const format of [1, 2]) {
+		const size = 4 + 65535 * (format === 1 ? 2 : 6);
+		const bytes = new ArrayBuffer(1 + size);
+		const view = new DataView(bytes, 1);
+		view.setUint16(0, format);
+		view.setUint16(2, 65535);
+		const reader = new Reader(view, 0, size - 1);
+		expect(() => parseCoverage(reader)).toThrow();
+		expect(reader.offset).toBe(4);
+	}
 });
 
 test("format 1 keeps coverage indices and gaps across the byte index limit", () => {

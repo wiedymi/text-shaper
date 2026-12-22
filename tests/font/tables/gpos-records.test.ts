@@ -92,6 +92,60 @@ test("mark records keep unsigned classes and offsets and signed anchor coordinat
 	});
 });
 
+test("simple mark anchors use table offsets without moving the record cursor", () => {
+	// Both records use one anchor at an odd offset. Start the list two bytes
+	// into a reader that is itself inside a nonzero DataView.
+	const bytes = new ArrayBuffer(24);
+	const view = new DataView(bytes, 3);
+	const data = new DataView(bytes, 5);
+	[2, 65535, 13, 1, 13].forEach((word, i) => data.setUint16(2 + i * 2, word));
+	[1, -32768, 32767].forEach((word, i) => data.setUint16(13 + i * 2, word));
+	const reader = new Reader(view, 2, 19);
+	reader.seek(2);
+	let seeks = 0;
+	const seek = reader.seek.bind(reader);
+	reader.seek = (offset) => {
+		seeks++;
+		seek(offset);
+	};
+	const { markRecords } = parseMarkArray(reader);
+	expect(seeks).toBe(0);
+	expect(reader.offset).toBe(12);
+	expect(markRecords.map((r) => r.markClass)).toEqual([65535, 1]);
+
+	const short = new Reader(view, 2, 18);
+	short.seek(2);
+	expect(() => parseMarkArray(short)).toThrow();
+	expect(short.offset).toBe(8);
+
+	new Uint8Array(bytes).fill(0);
+	markRecords[0]!.markAnchor.xCoordinate = 100;
+	expect(markRecords[1]!.markAnchor).toEqual({
+		xCoordinate: -32768,
+		yCoordinate: 32767,
+	});
+});
+
+test("simple and extended mark anchors can occur in any order", () => {
+	const data = [
+		3, 3, 24, 2, 14, 1, 32,
+		3, -11, 12, 65535, 32768,
+		2, 13, -14, 65534,
+		1, -15, 16,
+	];
+	const reader = words(data);
+	const { markRecords } = parseMarkArray(reader);
+	expect(markRecords.map((r) => r.markAnchor)).toEqual([
+		{ xCoordinate: 13, yCoordinate: -14, anchorPoint: 65534 },
+		{ xCoordinate: -11, yCoordinate: 12, xDeviceOffset: 65535, yDeviceOffset: 32768 },
+		{ xCoordinate: -15, yCoordinate: 16 },
+	]);
+	expect(reader.offset).toBe(14);
+	const short = words(data, 31);
+	expect(() => parseMarkArray(short)).toThrow();
+	expect(short.offset).toBe(6);
+});
+
 test("anchor matrices keep null cells and reject a truncated final row", () => {
 	// Header, two coverage tables, a mark array, then two rows of two offsets.
 	const data = [
