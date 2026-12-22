@@ -124,7 +124,7 @@ export class ClassDef {
 		if (this.classValueArray) {
 			const index = glyphId - this.startGlyphId;
 			return index >= 0 && index < this.classValueArray.length
-				? this.classValueArray[index]!
+				? (this.classValueArray[index] ?? 0)
 				: 0;
 		}
 		return this.lookupRange(glyphId);
@@ -136,11 +136,11 @@ export class ClassDef {
 		if (
 			this.readsBeforeIndex &&
 			(Object.isExtensible(this) || !Object.isFrozen(this)) &&
-			(!Number.isInteger(glyphId) || --this.readsBeforeIndex === 0)
+			--this.readsBeforeIndex === 0
 		) {
 			const values = this.buildIndex();
 			const slot = glyphId - this.startGlyphId;
-			return slot >= 0 && slot < values.length ? values[slot]! : 0;
+			return values[slot] ?? 0;
 		}
 		const ranges = this.ranges!;
 		const offset = findRange(ranges, glyphId);

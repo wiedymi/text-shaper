@@ -313,3 +313,15 @@ test("format 1 keeps coverage indices and gaps across the byte index limit", () 
 		}
 	}
 });
+
+test("range coverage rejects non-integral glyph IDs", () => {
+	const coverage = parseCoverage(
+		new Reader(createBuffer(0, 2, 0, 1, 0, 10, 0, 15, 0, 0)),
+	);
+	for (const glyph of [12.5, NaN, Infinity, -Infinity]) {
+		expect(coverage.covers(glyph)).toBe(false);
+		expect(coverage.get(glyph)).toBeNull();
+	}
+	expect(coverage.get(10)).toBe(0);
+	expect(coverage.get(15)).toBe(5);
+});

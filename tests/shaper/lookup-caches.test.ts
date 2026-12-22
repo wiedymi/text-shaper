@@ -188,4 +188,7 @@ test("noninteger range bounds use the original range lookup", () => {
 		{ startGlyphId: 3.5, endGlyphId: 4.5, startCoverageIndex: 2 },
 	]);
 	expect(coverage.get(3.5)).toBe(2);
+	expect(coverage.covers(4.5)).toBe(true);
+	expect(coverage.get(1.5)).toBeNull();
+	expect(coverage.covers(NaN)).toBe(false);
 });

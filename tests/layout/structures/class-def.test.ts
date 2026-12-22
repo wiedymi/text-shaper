@@ -362,3 +362,40 @@ test("frozen classes support repeated glyph reads and long runs", () => {
 		}
 	}
 });
+
+for (const mode of ["indexed", "frozen", "sparse"] as const) {
+	test(`${mode} class definitions return class zero for non-integral glyph IDs`, () => {
+		const sparse = mode === "sparse";
+		const table = parseClassDef(
+			new Reader(
+				createBuffer(
+					0,
+					2,
+					0,
+					sparse ? 2 : 1,
+					0,
+					10,
+					0,
+					15,
+					0,
+					5,
+					...(sparse ? [0xff, 0xff, 0xff, 0xff, 0, 9] : []),
+				),
+			),
+		);
+		if (mode === "frozen") Object.freeze(table);
+		if (mode === "indexed") expect(classIndex(table, 64)).not.toBeNull();
+		for (const glyph of [12.5, NaN, Infinity, -Infinity])
+			expect(table.get(glyph)).toBe(0);
+		expect(table.get(10)).toBe(5);
+		expect(table.get(15)).toBe(5);
+	});
+}
+
+test("a fractional glyph cannot select a class as the dense index is built", () => {
+	const table = parseClassDef(
+		new Reader(createBuffer(0, 2, 0, 1, 0, 10, 0, 15, 0, 5)),
+	);
+	for (let i = 0; i < 32; i++) expect(table.get(10.5)).toBe(0);
+	expect(table.get(10)).toBe(5);
+});
