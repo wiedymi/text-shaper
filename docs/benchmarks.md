@@ -14,20 +14,20 @@
 
 | Paragraph | Code points | Glyphs | text-shaper (µs) | harfbuzzjs (µs) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 1056 | 1054 | 60.04 / 106.2 / 158.9 | 179.7 / 191.6 / 200.9 |
-| Arabic | 1121 | 1090 | 104.1 / 174.3 / 203.9 | 267.6 / 286.8 / 300.8 |
-| Hebrew | 1220 | 1220 | 69.78 / 131.2 / 158.8 | 121.8 / 139.6 / 145.8 |
-| Hindi | 1275 | 1158 | 299.5 / 388.5 / 416.7 | 665.1 / 710.5 / 747.1 |
-| Thai | 1301 | 1310 | 134.5 / 229 / 265.3 | 284.8 / 318.9 / 342.8 |
-| Khmer | 1128 | 966 | 286 / 371.2 / 405.9 | 451.4 / 478.6 / 502.4 |
-| Russian | 1001 | 1001 | 23.23 / 42.72 / 50.34 | 49.88 / 52.06 / 54.51 |
-| Ukrainian | 788 | 788 | 15.93 / 21.63 / 26.01 | 40.23 / 41.9 / 43.4 |
-| Belarusian | 712 | 712 | 13.37 / 15.43 / 16.87 | 36.43 / 38.08 / 39.86 |
-| Chinese Simplified | 329 | 329 | 7.308 / 8.783 / 10.4 | 19.5 / 20.63 / 21.33 |
-| Chinese Traditional | 313 | 313 | 6.75 / 8.275 / 10.14 | 18.52 / 19.48 / 20.34 |
-| Japanese | 418 | 418 | 8.583 / 11.81 / 12.95 | 27.12 / 28.38 / 29.32 |
-| Korean | 449 | 449 | 11.82 / 15.26 / 18.37 | 36.55 / 38.51 / 41.23 |
-| Greek | 997 | 997 | 19.02 / 23.39 / 27.12 | 52.48 / 55.97 / 59.01 |
+| English | 1056 | 1054 | 59.32 / 106.2 / 137.6 | 176.2 / 185.2 / 194.6 |
+| Arabic | 1121 | 1090 | 101.4 / 165.4 / 198.8 | 265.3 / 287 / 293.3 |
+| Hebrew | 1220 | 1220 | 65.79 / 121 / 151.3 | 118.4 / 126.7 / 135.5 |
+| Hindi | 1275 | 1158 | 305.7 / 392.1 / 421.1 | 672.7 / 711.6 / 742.1 |
+| Thai | 1301 | 1310 | 135.6 / 219.1 / 260.4 | 289.4 / 316.1 / 332 |
+| Khmer | 1128 | 966 | 276.6 / 351.8 / 389 | 443 / 465.3 / 473.7 |
+| Russian | 1001 | 1001 | 23.89 / 45.46 / 54.96 | 50.55 / 52.48 / 53.44 |
+| Ukrainian | 788 | 788 | 16.31 / 21.73 / 24.18 | 40.97 / 42.8 / 44.79 |
+| Belarusian | 712 | 712 | 13.21 / 15.22 / 20.31 | 37.96 / 38.89 / 39.58 |
+| Chinese Simplified | 329 | 329 | 7.192 / 9.05 / 12.76 | 20.08 / 20.9 / 22.23 |
+| Chinese Traditional | 313 | 313 | 6.75 / 8.217 / 9.1 | 18.87 / 20.08 / 21.93 |
+| Japanese | 418 | 418 | 8.225 / 10.65 / 12.82 | 28 / 28.7 / 29.52 |
+| Korean | 449 | 449 | 11.61 / 15.24 / 17.38 | 37.73 / 39.45 / 41.89 |
+| Greek | 997 | 997 | 17.74 / 20.68 / 22.84 | 53.13 / 57.81 / 61.56 |
 
 :::
 
@@ -38,7 +38,7 @@ Glyph counts are text-shaper / HarfBuzz. A shared missing glyph counts as an out
 
 | Paragraph | Code points | Glyphs | Reason | text-shaper (µs) |
 | --- | ---: | ---: | --- | ---: |
-| Myanmar | 1916 | 1889 / 1889 | Both engines returned 6 missing glyphs in NotoSansMyanmar-Regular.ttf (U+0028, U+0035, U+0036, U+00B0, U+0046, U+0029) | 944 / 1085 / 1122 |
+| Myanmar | 1916 | 1889 / 1889 | Both engines returned 6 missing glyphs in NotoSansMyanmar-Regular.ttf (U+0028, U+0035, U+0036, U+00B0, U+0046, U+0029) | 920 / 1059 / 1108 |
 
 ## First use
 
@@ -54,21 +54,21 @@ Glyph counts are text-shaper / HarfBuzz. A shared missing glyph counts as an out
 
 | Language | Font | Code points | Glyphs | text-shaper (µs) | harfbuzzjs (µs) |
 | --- | --- | ---: | ---: | ---: | ---: |
-| English | NotoSans-Regular.ttf | 7 | 7 / 7 | 57.79 / 101.6 / 141.5 | 47.21 / 67.17 / 78.63 |
-| Arabic | NotoSansArabic-Regular.ttf | 3 | 3 / 3 | 23.83 / 37.38 / 49.25 | 26 / 31.92 / 37.21 |
-| Hebrew | NotoSansHebrew-Regular.ttf | 8 | 8 / 8 | 17.71 / 25.54 / 31.42 | 9.042 / 10.17 / 12.04 |
-| Hindi | NotoSansDevanagari-Regular.ttf | 4 | 4 / 4 | 38.5 / 49.54 / 71.75 | 47.63 / 50.71 / 53.29 |
-| Thai | NotoSansThai-Regular.ttf | 11 | 11 / 11 | 23.08 / 31.75 / 38.04 | 9.708 / 11.08 / 17.17 |
-| Khmer | NotoSansKhmer-Regular.ttf | 7 | 6 / 6 | 50.58 / 63.92 / 70.63 | 26.38 / 28.54 / 29.42 |
-| Myanmar | NotoSansMyanmar-Regular.ttf | 3 | 3 / 3 | 33.71 / 42.42 / 66.79 | 30.71 / 33.83 / 39.71 |
-| Russian | Arial Unicode.ttf | 6 | 6 / 6 | 27.33 / 34.17 / 51.33 | 517 / 552.5 / 600.8 |
-| Ukrainian | Arial Unicode.ttf | 6 | 6 / 6 | 25.54 / 37.17 / 51.04 | 519.4 / 630.6 / 676.4 |
-| Belarusian | Arial Unicode.ttf | 10 | 10 / 10 | 20.17 / 34.5 / 47.88 | 520.3 / 589.3 / 636.7 |
-| Chinese Simplified | Arial Unicode.ttf | 2 | 2 / 2 | 26.04 / 34.71 / 47.04 | 525.6 / 607.9 / 666.4 |
-| Chinese Traditional | Arial Unicode.ttf | 2 | 2 / 2 | 22.58 / 33.58 / 42.04 | 520.3 / 587.5 / 609.3 |
-| Japanese | Arial Unicode.ttf | 5 | 5 / 5 | 23.33 / 34.25 / 55.46 | 518.9 / 538.8 / 573.8 |
-| Korean | Arial Unicode.ttf | 5 | 5 / 5 | 23.67 / 32.5 / 37.67 | 523.6 / 556.5 / 595.3 |
-| Greek | Arial Unicode.ttf | 4 | 4 / 4 | 25.04 / 31.46 / 35.25 | 518 / 541.2 / 596.1 |
+| English | NotoSans-Regular.ttf | 7 | 7 / 7 | 55.33 / 90.83 / 120.5 | 48.38 / 65.04 / 80.67 |
+| Arabic | NotoSansArabic-Regular.ttf | 3 | 3 / 3 | 22.79 / 35.17 / 51.25 | 25.79 / 29.17 / 32.08 |
+| Hebrew | NotoSansHebrew-Regular.ttf | 8 | 8 / 8 | 18.25 / 27.46 / 39.42 | 9.25 / 10.5 / 15.75 |
+| Hindi | NotoSansDevanagari-Regular.ttf | 4 | 4 / 4 | 34.67 / 46.96 / 65.63 | 47.38 / 51.29 / 56.63 |
+| Thai | NotoSansThai-Regular.ttf | 11 | 11 / 11 | 23.42 / 33.92 / 40.25 | 9.875 / 11.54 / 14.67 |
+| Khmer | NotoSansKhmer-Regular.ttf | 7 | 6 / 6 | 52.08 / 72.17 / 91.96 | 27.5 / 39.88 / 52.79 |
+| Myanmar | NotoSansMyanmar-Regular.ttf | 3 | 3 / 3 | 35.21 / 47.17 / 53.88 | 31.83 / 37.96 / 44.21 |
+| Russian | Arial Unicode.ttf | 6 | 6 / 6 | 27.46 / 35.54 / 62.96 | 514.8 / 577.4 / 642.3 |
+| Ukrainian | Arial Unicode.ttf | 6 | 6 / 6 | 24.92 / 32.71 / 38.58 | 519.5 / 573.7 / 620.4 |
+| Belarusian | Arial Unicode.ttf | 10 | 10 / 10 | 22.58 / 37.29 / 46.96 | 540 / 642.9 / 726.8 |
+| Chinese Simplified | Arial Unicode.ttf | 2 | 2 / 2 | 25.67 / 42.04 / 56.67 | 525.2 / 667.3 / 710.1 |
+| Chinese Traditional | Arial Unicode.ttf | 2 | 2 / 2 | 24.58 / 35.29 / 46.58 | 529 / 623.4 / 659.1 |
+| Japanese | Arial Unicode.ttf | 5 | 5 / 5 | 22.46 / 32.17 / 50 | 518.4 / 559 / 588.1 |
+| Korean | Arial Unicode.ttf | 5 | 5 / 5 | 22.13 / 31.25 / 34.71 | 522.5 / 585.9 / 628 |
+| Greek | Arial Unicode.ttf | 4 | 4 / 4 | 19.46 / 32.83 / 42.88 | 518.8 / 564.1 / 628.1 |
 
 :::
 
@@ -84,11 +84,11 @@ Each batch contains 100 operations. Counts are text-shaper / Intl.Segmenter. A d
 
 | Text | Clusters | text-shaper (µs) | Intl.Segmenter (µs) |
 | --- | ---: | ---: | ---: |
-| Hello World | 11 / 11 | 0.1225 / 0.1829 / 0.2342 | 1.131 / 1.375 / 1.499 |
-| café résumé naïve über | 22 / 22 | 0.3025 / 0.3379 / 0.3883 | 1.335 / 2.809 / 3.02 |
-| 👨‍👩‍👧‍👦 👩‍💻 🏳️‍🌈 👨‍🦰 | 7 / 7 | 0.1908 / 0.3117 / 0.3429 | 0.7963 / 1.766 / 1.825 |
-| नमस्ते दुनिया | 7 / 7 | 0.1462 / 0.17 / 0.2108 | 0.9946 / 1.609 / 1.803 |
-| مرحبا بالعالم | 13 / 13 | 0.1588 / 0.1854 / 0.2387 | 0.9733 / 2.624 / 2.805 |
+| Hello World | 11 / 11 | 0.1212 / 0.1883 / 0.2583 | 1.142 / 1.878 / 2.48 |
+| café résumé naïve über | 22 / 22 | 0.3104 / 0.3725 / 0.5079 | 1.595 / 1.897 / 2.493 |
+| 👨‍👩‍👧‍👦 👩‍💻 🏳️‍🌈 👨‍🦰 | 7 / 7 | 0.1792 / 0.3421 / 0.3613 | 0.8279 / 2.558 / 3.005 |
+| नमस्ते दुनिया | 7 / 7 | 0.1383 / 0.1704 / 0.1963 | 0.7008 / 2.366 / 2.626 |
+| مرحبا بالعالم | 13 / 13 | 0.1658 / 0.1958 / 0.2508 | 1.238 / 1.587 / 2.2 |
 
 :::
 
@@ -102,16 +102,16 @@ These are separate operations on Noto Sans Regular. The cold sample shapes “He
 
 | Operation | Batch | Time (µs) |
 | --- | ---: | ---: |
-| First shape on a fresh font | 1 | 34.67 / 43.58 / 52.54 |
-| Repeated shape on the same font | 100 | 1.077 / 1.368 / 1.75 |
-| Shape 8 UI labels | 20 | 5.877 / 6.915 / 8.567 |
-| 57 code points, default features | 30 | 3.851 / 4.35 / 4.622 |
-| 57 code points, kern and liga off | 30 | 3.011 / 3.336 / 3.786 |
-| Look up 10 cached outlines | 300 | 0.06306 / 0.1083 / 0.1096 |
-| Get SVG paths for 10 cached outlines | 100 | 0.1133 / 0.1683 / 0.2325 |
-| opentype.js, create 10 paths at 72 px | 30 | 2.956 / 4.343 / 4.681 |
-| Shape and build SVG, 11 code points | 10 | 7.879 / 9.079 / 10.97 |
-| Shape and build SVG, 85 code points | 10 | 101.9 / 127 / 181.3 |
+| First shape on a fresh font | 1 | 34.17 / 42.42 / 50.33 |
+| Repeated shape on the same font | 100 | 1.083 / 1.358 / 1.594 |
+| Shape 8 UI labels | 20 | 5.79 / 6.467 / 7.894 |
+| 57 code points, default features | 30 | 3.835 / 4.429 / 4.936 |
+| 57 code points, kern and liga off | 30 | 3.006 / 3.224 / 3.679 |
+| Look up 10 cached outlines | 300 | 0.06208 / 0.1029 / 0.1042 |
+| Get SVG paths for 10 cached outlines | 100 | 0.09875 / 0.1388 / 0.2117 |
+| opentype.js, create 10 paths at 72 px | 30 | 2.422 / 3.689 / 4.19 |
+| Shape and build SVG, 11 code points | 10 | 7.912 / 9.308 / 10.45 |
+| Shape and build SVG, 85 code points | 10 | 101.6 / 124.8 / 168.9 |
 
 :::
 
@@ -125,16 +125,16 @@ One operation rasterizes A through E in Noto Sans Regular. Each batch has five o
 
 | Engine | Size | Mode | Time (µs) | Glyphs/s |
 | --- | ---: | --- | ---: | ---: |
-| text-shaper | 12 px | Gray | 12.13 / 17.91 / 22.86 | 412201 |
-| freetype2 | 12 px | Gray | 33.13 / 34.8 / 36.17 | 150921 |
-| text-shaper | 24 px | Gray | 17.43 / 18.66 / 20.9 | 286862 |
-| text-shaper | 24 px | Mono | 18.23 / 19.92 / 21.04 | 274273 |
-| text-shaper | 24 px | LCD | 19.48 / 21.36 / 24.6 | 256674 |
-| freetype2 | 24 px | Gray | 50.56 / 52.9 / 59.57 | 98892 |
-| text-shaper | 48 px | Gray | 31.78 / 34.83 / 38.67 | 157332 |
-| freetype2 | 48 px | Gray | 123.2 / 136.9 / 142.7 | 40584 |
-| text-shaper | 96 px | Gray | 61.17 / 69.38 / 80.33 | 81739 |
-| freetype2 | 96 px | Gray | 374.6 / 387.7 / 397.7 | 13348 |
+| text-shaper | 12 px | Gray | 12.41 / 17.38 / 23.89 | 402901 |
+| freetype2 | 12 px | Gray | 32.98 / 34.6 / 36.78 | 151607 |
+| text-shaper | 24 px | Gray | 17.49 / 18.35 / 19.99 | 285878 |
+| text-shaper | 24 px | Mono | 18.15 / 19.3 / 20.34 | 275482 |
+| text-shaper | 24 px | LCD | 19.83 / 21.52 / 23.58 | 252143 |
+| freetype2 | 24 px | Gray | 51.56 / 53.89 / 56.35 | 96974 |
+| text-shaper | 48 px | Gray | 31.52 / 33.35 / 35.63 | 158629 |
+| freetype2 | 48 px | Gray | 117.7 / 122.3 / 132.4 | 42481 |
+| text-shaper | 96 px | Gray | 60.85 / 64.34 / 69.55 | 82169 |
+| freetype2 | 96 px | Gray | 369.5 / 381.6 / 396.4 | 13532 |
 
 :::
 
@@ -149,7 +149,7 @@ For first use, each sample measures one word with a new font and buffer. The tim
 Times are **median / p95 / p99 in microseconds** per operation. Lower is faster. The median is the middle sample. At p95, 95% of samples took that long or less. Each sample is the average time per operation in a batch. These percentiles describe batch averages, so they can hide individual slow calls.
 
 - 2026-12-22 UTC · Apple M1 Pro · 16 GiB · darwin 27.2.0 arm64 · Bun 1.5.0
-- text-shaper 0.1.30 at `a666553` · production build SHA-256 `4de92384a8de764f669ceae9926ff502497c08b7a1f7d7eb1e21a0c1f3b038b1`
+- text-shaper 0.1.30 at `7f1f7e2` · production build SHA-256 `803ee468256e7dad9e1bc3c3252e18d2a4a0441719574fe80de880c0737440ec`
 - harfbuzzjs 0.4.13 (WebAssembly) · opentype.js 1.3.4 · freetype2 2.1.0 (native Node binding)
 - 3 rounds of 20 warm-up batches and 100 timed batches each. We pool the 300 samples and rotate the order of paired tests.
 
