@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { GlyphBuffer, type Font } from "../../../src/index.ts";
-import { Reader } from "../../../src/font/binary/reader.ts";
+import { Reader, uint32At } from "../../../src/font/binary/reader.ts";
 import {
 	__testing as sub,
 	applyLigatureSubst,
@@ -90,6 +90,37 @@ for (const extension of [false, true]) {
 	});
 }
 
+test("coverage scans accept complete pairs and a single trailing glyph", () => {
+	for (const ids of [[], [0], [31, 32], [0, 32, 65535], [0, 31, 32, 65535]]) {
+		const values = [1, 0, 1, 8, 1, 6, 0, 1, ids.length, ...ids];
+		const reader = words(values);
+		const lookup = sub.parseGsubLookup(reader)!;
+		expect(reader.offset).toBe(8);
+		for (const id of ids) expect(lookup.digest.mayHave(id)).toBe(true);
+		expect(lookup.digest.mayHave(17)).toBe(false);
+		const short = words(values, values.length * 2 - 1);
+		expect(() => sub.parseGsubLookup(short)).toThrow("Unexpected end of data");
+		expect(short.offset).toBe(8);
+	}
+});
+
+test("range scans validate the last index before falling back on a reversed range", () => {
+	const values = [1, 0, 1, 8, 1, 6, 0, 2, 2, 2, 1, 0, 4, 7, 2];
+	const reader = words(values, values.length * 2 - 1);
+	expect(() => sub.parseGsubLookup(reader)).toThrow("need 12 bytes, have 11");
+	expect(sub.parseGsubLookup(words(values))!.digest.mayHave(99)).toBe(true);
+});
+
+test("extension coverage is relative to the full 32-bit subtable offset", () => {
+	const lookup = sub.parseGsubLookup(words([
+		GsubLookupType.Extension, 0, 1, 8, 1, GsubLookupType.Single, 1, 0,
+		...new Array(0x8000 - 4).fill(0),
+		1, 6, 0, 1, 1, 65535,
+	]))!;
+	expect(lookup.digest.mayHave(65535)).toBe(true);
+	expect(lookup.digest.mayHave(1)).toBe(false);
+});
+
 test("context lookups scan each shared final coverage once", () => {
 	// The three rules start at 12, 22 and 32. Their final coverages
 	// start at 48, 54 and 48, relative to the lookup.
@@ -101,10 +132,10 @@ test("context lookups scan each shared final coverage once", () => {
 		1, 1, 7, 1, 1, 8, 1, 1, 9,
 	]);
 	let scans = 0;
-	const seek = reader.seek.bind(reader);
-	reader.seek = (offset) => {
+	const read = reader[uint32At].bind(reader);
+	reader[uint32At] = (offset) => {
 		if (offset === 48) scans++;
-		seek(offset);
+		return read(offset);
 	};
 	const lookup = sub.parseGsubLookup(reader)!;
 	if (lookup.type !== GsubLookupType.Context)
@@ -132,10 +163,10 @@ test("first coverage scans skip adjacent and nonadjacent repeats", () => {
 		...Array.from({ length: 4 }, (_, id) => [1, 1, 7 + id]).flat(),
 	]);
 	const scans: number[] = [];
-	const seek = reader.seek.bind(reader);
-	reader.seek = (offset) => {
+	const read = reader[uint32At].bind(reader);
+	reader[uint32At] = (offset) => {
 		if (offset >= base) scans.push(offset);
-		seek(offset);
+		return read(offset);
 	};
 	const lookup = sub.parseGsubLookup(reader)!;
 	expect(scans).toEqual([base, base + 6, base + 12, base + 18]);

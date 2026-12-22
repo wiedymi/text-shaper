@@ -11,6 +11,14 @@ import type {
 	uint32,
 } from "../../types.ts";
 
+export function truncated(bytes: number, remaining: number): never {
+	throw new Error(
+		`Unexpected end of data: need ${bytes} bytes, have ${remaining}`,
+	);
+}
+
+export const uint16At = Symbol("uint16At");
+export const uint32At = Symbol("uint32At");
 export const tableView = Symbol("tableView");
 
 /**
@@ -62,6 +70,30 @@ export class Reader {
 			this.data.byteOffset + this.start,
 			this.length,
 		);
+	}
+
+	// Lookup filters probe scattered table offsets. Keep probes within this
+	// reader's bounds without disturbing the sequential read position.
+	private absolute(offset: number, width: number): number {
+		// Most offsets fit one unsigned word. Extension offsets can be
+		// larger after adding the start of the wrapper.
+		if (
+			offset !== offset >>> 0 &&
+			(!Number.isSafeInteger(offset) || offset < 0)
+		)
+			throw new RangeError("Invalid reader offset");
+		const start = this.start + offset;
+		if (start + width > this.data.byteLength)
+			truncated(width, this.data.byteLength - start);
+		return start;
+	}
+
+	[uint16At](offset: number) {
+		return this.data.getUint16(this.absolute(offset, 2));
+	}
+
+	[uint32At](offset: number) {
+		return this.data.getUint32(this.absolute(offset, 4));
 	}
 
 	/** Seek to absolute offset (relative to this reader's start) */
@@ -200,7 +232,7 @@ export class Reader {
 		if (!Number.isSafeInteger(count) || count < 0)
 			throw new RangeError("Invalid array count");
 		if (count * width > this.data.byteLength - this.pos)
-			this.truncated(count * width);
+			truncated(count * width, this.remaining);
 	}
 
 	uint8Array(count: number): Uint8Array {
@@ -323,13 +355,7 @@ export class Reader {
 
 	/** Throw if not enough bytes remaining */
 	ensureRemaining(bytes: number): void {
-		if (this.remaining < bytes) this.truncated(bytes);
-	}
-
-	private truncated(bytes: number): never {
-		throw new Error(
-			`Unexpected end of data: need ${bytes} bytes, have ${this.remaining}`,
-		);
+		if (this.remaining < bytes) truncated(bytes, this.remaining);
 	}
 
 	/** Get raw bytes as Uint8Array (zero-copy view) */

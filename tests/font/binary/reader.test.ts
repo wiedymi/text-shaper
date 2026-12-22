@@ -1,11 +1,37 @@
 import { describe, expect, test } from "bun:test";
-import { Reader } from "../../../src/font/binary/reader.ts";
+import { Reader, uint16At, uint32At } from "../../../src/font/binary/reader.ts";
 
 function createBuffer(...bytes: number[]): ArrayBuffer {
 	return new Uint8Array(bytes).buffer;
 }
 
 describe("Reader", () => {
+	test("absolute reads honor nested view bounds and preserve position", () => {
+		const view = new DataView(new ArrayBuffer(12), 1, 10);
+		view.setUint32(2, 0x12345678);
+		const reader = new Reader(view, 2, 4);
+		reader.seek(1);
+		expect(reader[uint32At](0)).toBe(0x12345678);
+		expect(reader[uint16At](2)).toBe(0x5678);
+		for (const offset of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+			expect(() => reader[uint16At](offset)).toThrow(RangeError);
+			expect(() => reader[uint32At](offset)).toThrow(RangeError);
+		}
+		expect(() => reader[uint16At](3)).toThrow("need 2 bytes, have 1");
+		expect(() => reader[uint32At](1)).toThrow("need 4 bytes, have 3");
+		expect(() => reader[uint32At](0x100000000)).toThrow();
+		expect(reader.offset).toBe(1);
+	});
+
+	test("absolute reads retain offsets beyond 16 bits", () => {
+		const view = new DataView(new ArrayBuffer(0x10005));
+		view.setUint32(0x10001, 0xfffe8001);
+		const reader = new Reader(view);
+		expect(reader[uint32At](0x10001)).toBe(0xfffe8001);
+		expect(reader[uint16At](0x10003)).toBe(0x8001);
+		expect(() => reader[uint16At](0x10004)).toThrow();
+	});
+
 	describe("constructor", () => {
 		test("creates reader from ArrayBuffer", () => {
 			const buffer = createBuffer(0x00, 0x01, 0x02, 0x03);

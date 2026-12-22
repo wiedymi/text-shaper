@@ -1,4 +1,9 @@
-import type { Reader } from "../../font/binary/reader.ts";
+import {
+	type Reader,
+	truncated,
+	uint16At,
+	uint32At,
+} from "../../font/binary/reader.ts";
 import { type LookupHeader, parseLookupHeader } from "./layout-common.ts";
 import { addCoverageRange, SetDigest } from "./set-digest.ts";
 
@@ -42,53 +47,57 @@ function firstCoverage(
 	offset: number,
 	kind: SubtableFormats,
 ): number | null {
-	reader.seek(offset);
-	reader.ensureRemaining(2);
-	const format = reader.uint16();
+	const format = reader[uint16At](offset);
+	let at = offset + 2;
 	if (
 		format === 3 &&
 		(kind === SubtableFormats.Context || kind === SubtableFormats.Chaining)
 	) {
-		if (kind === SubtableFormats.Chaining) {
-			reader.ensureRemaining(2);
-			reader.skip(2 * reader.uint16());
-		}
-		reader.ensureRemaining(2);
-		if (!reader.uint16()) return null;
-		if (kind === SubtableFormats.Context) reader.skip(2);
+		if (kind === SubtableFormats.Chaining) at += 2 + reader[uint16At](at) * 2;
+		if (!reader[uint16At](at)) return null;
+		// Only context rules insert the lookup count before the offsets.
+		at += kind === SubtableFormats.Context ? 4 : 2;
 	} else if (format !== 1 && (format !== 2 || kind === SubtableFormats.One))
 		return null;
-	reader.ensureRemaining(2);
-	return offset + reader.offset16();
+	return offset + reader[uint16At](at);
 }
 
 function addCoverage(reader: Reader, offset: number, digest: SetDigest): void {
-	reader.seek(offset);
-	reader.ensureRemaining(4);
-	const word = reader.uint32();
+	const word = reader[uint32At](offset);
 	const format = word >>> 16,
 		count = word & 0xffff;
+	if (format !== 1 && format !== 2)
+		throw new Error(`Unknown Coverage format: ${format}`);
+	let at = offset + 4;
+	const bytes = count * (format === 1 ? 2 : 6);
+	const end = at + bytes;
+	// Check every record, including the unused range indices, before
+	// adding anything or taking the overlap fallback.
+	if (end > reader.length) truncated(bytes, reader.length - at);
 	if (format === 1) {
-		reader.ensureRemaining(count * 2);
-		for (let i = 0; i < count; i++) digest.add(reader.uint16());
-	} else if (format === 2) {
-		reader.ensureRemaining(count * 6);
-		// Valid ranges are ordered and disjoint. Bound work on overlapping
-		// records to one glyph space and let the full coverage decide.
-		let previous = -1;
-		for (let i = 0; i < count; i++) {
-			const ends = reader.uint32(),
-				first = ends >>> 16,
-				last = ends & 0xffff;
-			reader.uint16(); // Start coverage index is irrelevant to membership.
-			if (first <= previous || last < first) {
-				digest.addRange(0, 0xffff);
-				return;
-			}
-			previous = last;
-			digest[addCoverageRange](first, last);
+		for (; at + 4 <= end; at += 4) {
+			const pair = reader[uint32At](at);
+			digest.add(pair >>> 16);
+			digest.add(pair & 0xffff);
 		}
-	} else throw new Error(`Unknown Coverage format: ${format}`);
+		if (at < end) digest.add(reader[uint16At](at));
+		return;
+	}
+
+	// Valid ranges are ordered and disjoint. Bound work on overlapping
+	// records to one glyph space and let the full coverage decide.
+	let previous = -1;
+	for (; at < end; at += 6) {
+		const ends = reader[uint32At](at),
+			first = ends >>> 16,
+			last = ends & 0xffff;
+		if (first <= previous || last < first) {
+			digest.addRange(0, 0xffff);
+			return;
+		}
+		previous = last;
+		digest[addCoverageRange](first, last);
+	}
 }
 
 // Before the first match, the run must contain at least one possible
@@ -97,15 +106,11 @@ function addCoverage(reader: Reader, offset: number, digest: SetDigest): void {
 export const lastInput = Symbol("lastInput");
 
 function finalCoverage(reader: Reader, offset: number): number | null {
-	reader.seek(offset);
-	reader.ensureRemaining(4);
-	if (reader.uint16() !== 3) return null;
-	const count = reader.uint16();
-	if (count < 2) return null;
+	const header = reader[uint32At](offset);
+	const count = header & 0xffff;
+	if (header >>> 16 !== 3 || count < 2) return null;
 	// Skip lookupCount and all but the last coverage offset.
-	reader.skip(count * 2);
-	reader.ensureRemaining(2);
-	return offset + reader.offset16();
+	return offset + reader[uint16At](offset + 4 + count * 2);
 }
 
 function inputDigest(
