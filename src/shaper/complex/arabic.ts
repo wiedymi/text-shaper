@@ -389,6 +389,12 @@ function getJoiningTypeNumeric(cp: number): number {
 	// Extended marks (0x08D3-0x08FF)
 	if (cp >= 0x08d3 && cp <= 0x08ff) return JT_TRANSPARENT;
 
+	if (cp === 0x200d) return JT_JOIN_CAUSING;
+
+	// Phags-pa letters join on both sides except superfixed ra.
+	if (cp >= 0xa840 && cp <= 0xa871) return JT_DUAL_JOINING;
+	if (cp === 0xa872) return JT_LEFT_JOINING;
+
 	// Default: NonJoining
 	return JT_NON_JOINING;
 }

@@ -817,6 +817,7 @@ function shapeBuffer(
 			else if (isLao(cp)) script = "lao ";
 			else if (isKhmer(cp)) script = "khmr";
 			else if (isMyanmar(cp)) script = "mymr";
+			else if (cp >= 0xa840 && cp <= 0xa87f) script = "phag";
 			else continue;
 			break;
 		}
@@ -879,6 +880,7 @@ function shapeBuffer(
 	if (
 		mergeMarks &&
 		((direction !== "rtl" && rtlScript) ||
+			script === "phag" ||
 			script === "thai" ||
 			script === "lao " ||
 			script === "khmr" ||
@@ -987,7 +989,8 @@ function preShape(
 		script === "arab" ||
 		script === "syrc" ||
 		script === "mand" ||
-		script === "nko "
+		script === "nko " ||
+		script === "phag"
 	) {
 		setupArabicMasks(buffer.infos);
 		return;

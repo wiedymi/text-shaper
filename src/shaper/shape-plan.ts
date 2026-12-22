@@ -404,6 +404,7 @@ function createShapePlanInternal(
 const devaTag = tag("deva");
 const mymrTag = tag("mymr");
 const arabTag = tag("arab");
+const phagTag = tag("phag");
 const dev2Tag = tag("dev2");
 const mym2Tag = tag("mym2");
 const defaultTag = tag("DFLT");
@@ -456,7 +457,7 @@ function collectLookups(
 			? indicForms
 			: stages && scriptTag === mymrTag
 				? myanmarForms
-				: scriptTag === arabTag
+				: scriptTag === arabTag || scriptTag === phagTag
 					? joiningForms
 					: undefined;
 
