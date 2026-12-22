@@ -1161,7 +1161,8 @@ function applyBySyllable(
 			if (positions) run.positions.push(positions[i]!);
 			run.infos.push(source[i++]!);
 		} while (i < source.length && source[i]!.mask >>> 16 === syllable);
-		applyGsubLookup(font, run, lookup, plan, added, mask);
+		// Both composition and localization use automatic joiner handling.
+		applyGsubLookup(font, run, lookup, plan, added, mask, true);
 		if (run.hasPendingDeletions()) run.compact();
 		for (const info of run.infos) infos.push(info);
 		if (positions) for (const pos of run.positions) buffer.positions.push(pos);

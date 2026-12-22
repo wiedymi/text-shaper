@@ -38,7 +38,7 @@ export interface ShapeFeature {
 	enabled: boolean;
 }
 
-// Ligatures can skip an implicit ZWJ. Standard mark attachment stops at it.
+// Automatic substitutions can skip implicit joiners. Standard mark attachment stops at ZWJ.
 export enum JoinerPolicy {
 	Skip,
 	Block,
@@ -537,7 +537,11 @@ function collectLookups(
 		const policy =
 			feature === markTag || feature === mkmkTag
 				? JoinerPolicy.Block
-				: feature === cligTag || feature === ligaTag || feature === rligTag
+				: feature === ccmpTag ||
+						feature === loclTag ||
+						feature === cligTag ||
+						feature === ligaTag ||
+						feature === rligTag
 					? JoinerPolicy.Skip
 					: undefined;
 		// Required variations run before the script stages, even when

@@ -579,3 +579,18 @@ test.skipIf(!(await Bun.file(khmerPath).exists()))(
 		]);
 	},
 );
+
+const thaiPath = "reference/rustybuzz/benches/fonts/NotoSansThai-Regular.ttf";
+test.skipIf(!(await Bun.file(thaiPath).exists()))(
+	"Thai composition can see the preceding vowel across a non-joiner",
+	async () => {
+		const f = await Font.fromFile(thaiPath);
+		const input = new UnicodeBuffer().addCodepoints([
+			0xe01, 0xe31, 0x200c, 0xe48,
+		]);
+		const out = shape(f, input, { script: "thai" });
+		expect(out.glyphIds()).toEqual([29, 45, 103, 44]);
+		expect(out.clusters()).toEqual([0, 0, 2, 2]);
+		expect(out.positions[3]).toMatchObject({ xOffset: 28, yOffset: -57 });
+	},
+);
