@@ -2147,46 +2147,23 @@ function chainingInputEnd(
 		inputPos++;
 	}
 
-	// Check backtrack (in reverse order, before startIndex)
-	let backtrackPos = startIndex - 1;
-	const backtrackCoverages = subtable.backtrackCoverages;
-	for (let b = 0; b < backtrackCoverages.length; b++) {
-		const coverage = backtrackCoverages[b]!;
-		while (
-			backtrackPos >= 0 &&
-			((lookupFlag &&
-				shouldSkipGlyph(font, infos[backtrackPos]?.glyphId, lookupFlag)) ||
-				(infos[backtrackPos]!.codepoint === 0x200d &&
-					!coverage.covers(infos[backtrackPos]!.glyphId) &&
-					isHiddenControl(font, infos[backtrackPos]!)))
-		) {
-			backtrackPos--;
+	// The same skip rules apply on either side of the matched input.
+	// Check coverage before skipping a joiner so explicit matches win.
+	for (let step = -1; step <= 1; step += 2) {
+		const coverages =
+			step < 0 ? subtable.backtrackCoverages : subtable.lookaheadCoverages;
+		let pos = step < 0 ? startIndex - 1 : inputPos;
+		for (let i = 0; i < coverages.length; ) {
+			if (pos < 0 || pos >= infos.length) return 0;
+			const info = infos[pos]!;
+			pos += step;
+			if (lookupFlag && shouldSkipGlyph(font, info.glyphId, lookupFlag))
+				continue;
+			if (coverages[i]!.covers(info.glyphId)) i++;
+			else if (info.codepoint !== 0x200d || !isHiddenControl(font, info))
+				return 0;
 		}
-		if (backtrackPos < 0) return 0;
-		if (!coverage.covers(infos[backtrackPos]!.glyphId)) return 0;
-		backtrackPos--;
 	}
-
-	// Check lookahead
-	let lookaheadPos = inputPos;
-	const lookaheadCoverages = subtable.lookaheadCoverages;
-	for (let l = 0; l < lookaheadCoverages.length; l++) {
-		const coverage = lookaheadCoverages[l]!;
-		while (
-			lookaheadPos < infos.length &&
-			((lookupFlag &&
-				shouldSkipGlyph(font, infos[lookaheadPos]?.glyphId, lookupFlag)) ||
-				(infos[lookaheadPos]!.codepoint === 0x200d &&
-					!coverage.covers(infos[lookaheadPos]!.glyphId) &&
-					isHiddenControl(font, infos[lookaheadPos]!)))
-		) {
-			lookaheadPos++;
-		}
-		if (lookaheadPos >= infos.length) return 0;
-		if (!coverage.covers(infos[lookaheadPos]!.glyphId)) return 0;
-		lookaheadPos++;
-	}
-
 	return inputPos;
 }
 
