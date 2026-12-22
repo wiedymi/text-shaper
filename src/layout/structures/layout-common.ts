@@ -87,19 +87,14 @@ const pendingScripts = Symbol("pendingScripts");
 type LayoutScripts = ScriptList & { [pendingScripts]?: ScriptIndex };
 
 class ScriptIndex {
-	readonly records: ScriptRecord[];
-
 	constructor(
-		private readonly reader: Reader,
-		count: number,
-	) {
-		this.records = new Array(count);
-	}
+		readonly records: ScriptRecord[],
+		public reader: Reader | null,
+	) {}
 
-	read(index: number): ScriptRecord {
+	read(reader: Reader, index: number): ScriptRecord {
 		const cached = this.records[index];
 		if (cached) return cached;
-		const reader = this.reader;
 		reader.seek(2 + index * 6);
 		const scriptTag = reader.tag();
 		const script = parseScript(reader, reader.offset16());
@@ -108,37 +103,38 @@ class ScriptIndex {
 		return record;
 	}
 
-	find(tag: Tag): Script | null {
-		// Search file order, including duplicate tags and unsorted lists.
-		for (let i = 0; i < this.records.length; i++) {
-			this.reader.seek(2 + i * 6);
-			if (this.reader.tag() === tag) return this.read(i).script;
+	all(): ScriptRecord[] {
+		const reader = this.reader;
+		if (reader) {
+			for (let i = 0; i < this.records.length; i++) this.read(reader, i);
+			this.reader = null;
 		}
-		return null;
+		return this.records;
 	}
 }
+
+// Complete the index without writing to the list, which may be frozen.
+// After exposure, search the editable array instead of the font bytes.
+const scriptsDescriptor = {
+	configurable: true,
+	enumerable: true,
+	get(this: LayoutScripts) {
+		return this[pendingScripts]!.all();
+	},
+	set(this: LayoutScripts, records: ScriptRecord[]) {
+		this[pendingScripts] = new ScriptIndex(records, null);
+	},
+};
 
 function layoutScripts(reader: Reader): LayoutScripts {
 	const count = reader.uint16();
 	reader.ensureRemaining(count * 6);
-	const index = new ScriptIndex(reader, count);
-	return {
-		[pendingScripts]: index,
-		get scripts() {
-			for (let i = 0; i < count; i++) index.read(i);
-			this.scripts = index.records;
-			return index.records;
-		},
-		set scripts(value: ScriptRecord[]) {
-			this[pendingScripts] = undefined;
-			Object.defineProperty(this, "scripts", {
-				value,
-				configurable: true,
-				enumerable: true,
-				writable: true,
-			});
-		},
-	};
+	const index = new ScriptIndex(new Array(count), reader);
+	return Object.defineProperty(
+		{ [pendingScripts]: index },
+		"scripts",
+		scriptsDescriptor,
+	) as LayoutScripts;
 }
 
 /** Parse ScriptList */
@@ -265,9 +261,18 @@ export function findScript(
 	scriptTag: Tag,
 ): Script | null {
 	const index = (scriptList as LayoutScripts)[pendingScripts];
-	if (index) return index.find(scriptTag);
-	for (let i = 0; i < scriptList.scripts.length; i++) {
-		const record = scriptList.scripts[i]!;
+	if (index?.reader) {
+		const reader = index.reader;
+		// Search file order, including duplicate tags and unsorted lists.
+		for (let i = 0; i < index.records.length; i++) {
+			reader.seek(2 + i * 6);
+			if (reader.tag() === scriptTag) return index.read(reader, i).script;
+		}
+		return null;
+	}
+	const records = scriptList.scripts;
+	for (let i = 0; i < records.length; i++) {
+		const record = records[i]!;
 		if (record.scriptTag === scriptTag) {
 			return record.script;
 		}

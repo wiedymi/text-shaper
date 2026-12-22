@@ -45,3 +45,17 @@ for (const parse of [parseGsub, parseGpos]) {
 		expect(Object.keys(scriptList)).toEqual(["scripts"]);
 	});
 }
+
+test("a frozen script list still decodes and exposes its editable records", () => {
+	const { scriptList } = parseGsub(layout());
+	Object.freeze(scriptList);
+	const selected = findScript(scriptList, 10)!;
+	const records = scriptList.scripts;
+	expect(records[1]!.script).toBe(selected);
+	records[1]!.scriptTag = 42;
+	expect(findScript(scriptList, 42)).toBe(selected);
+	expect(() => {
+		scriptList.scripts = [];
+	}).toThrow();
+	expect(scriptList.scripts).toBe(records);
+});
