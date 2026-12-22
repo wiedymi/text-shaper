@@ -12,7 +12,7 @@ import {
 	layoutLookups,
 } from "../layout/structures/layout-common.ts";
 import type { Tag, uint16 } from "../types.ts";
-import { tag, tagToString } from "../types.ts";
+import { tag } from "../types.ts";
 import { ArabicFeatureMask, getArabicFeatures } from "./complex/arabic.ts";
 import { getEthiopicFeatures, usesEthiopic } from "./complex/ethiopic.ts";
 import { getGeorgianFeatures, usesGeorgian } from "./complex/georgian.ts";
@@ -191,6 +191,12 @@ function withOverrides(base: ReadonlySet<Tag>, overrides: ShapeFeature[]) {
 	return enabled;
 }
 
+// Custom layout tables can supply conditional feature substitutions.
+function variations(table: GsubTable | GposTable | null) {
+	return (table as { featureVariations?: FeatureVariations } | null)
+		?.featureVariations;
+}
+
 /** Generate cache key for shape plan */
 function getCacheKey(
 	script: string,
@@ -199,22 +205,20 @@ function getCacheKey(
 	userFeatures: ShapeFeature[],
 	axisCoords: number[] | null,
 ): string {
-	// A bare four-character tag is unique to a default LTR plan. RTL adds
-	// one character. Composite keys need at least four separators and a
-	// three-character direction, even when the script string is empty.
-	if (userFeatures.length === 0 && !axisCoords?.length) {
-		if (!language && script.length === 4)
-			return direction === "ltr" ? script : `${script}|`;
-		return `${script}|${language ?? ""}|${direction}||`;
-	}
+	// Only default plans have four- or five-character keys.
+	if (!language && script.length === 4 && !userFeatures.length && !axisCoords)
+		return direction === "ltr" ? script : `${script}|`;
 
-	// The last setting wins for repeated tags. Sorting would erase that order.
-	const featuresKey = userFeatures
-		.map((f) => `${tagToString(f.tag)}:${f.enabled ? "1" : "0"}`)
-		.join(",");
-	// Even a small rounding error can move an axis across a condition boundary.
-	const coordsKey = axisCoords?.join(",") ?? "";
-	return `${script}|${language || ""}|${direction}|${featuresKey}|${coordsKey}`;
+	// Tags can contain separators. Frame the two strings by length, then
+	// keep feature tags numeric and in order because the last setting wins.
+	const lang = language ?? "";
+	let key = `${script.length}:${lang.length}:${script}${lang}${direction}|`;
+	for (const feature of userFeatures)
+		key += `${feature.tag}:${feature.enabled ? 1 : 0},`;
+
+	// An empty list evaluates variation conditions at zero. A missing list
+	// bypasses them. Preserve exact values near condition boundaries.
+	return axisCoords ? `${key}|${axisCoords.join(",")}` : key;
 }
 
 /** Get or create a cached shape plan */
@@ -226,6 +230,14 @@ export function getOrCreateShapePlan(
 	userFeatures: ShapeFeature[] = [],
 	axisCoords: number[] | null = null,
 ): ShapePlan {
+	// Without variation rules an empty coordinate list is equivalent
+	// to omitting it and should reuse the same plan.
+	if (
+		axisCoords?.length === 0 &&
+		!variations(font.gsub) &&
+		!variations(font.gpos)
+	)
+		axisCoords = null;
 	const cacheKey = getCacheKey(
 		script,
 		language,
@@ -431,8 +443,7 @@ function collectLookups<T extends { lookups: unknown[] }>(
 	if (!langSys) return [];
 
 	// Get feature variations substitutions if applicable
-	const featureVariations = (gsub as { featureVariations?: FeatureVariations })
-		.featureVariations;
+	const featureVariations = variations(gsub);
 	const matchingVariation =
 		featureVariations && axisCoords
 			? findMatchingFeatureVariation(featureVariations, axisCoords)

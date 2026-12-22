@@ -5,12 +5,12 @@ import { createShapePlan } from "../../src/shaper/shape-plan.ts";
 import { tag } from "../../src/types.ts";
 
 // A single ligature lookup, disabled at and above the variation threshold.
-function fixture(): Font {
+function fixture(minimum = 0.125): Font {
 	const defaultLangSys = { requiredFeatureIndex: 0xffff, featureIndices: [0] };
 	const script = { defaultLangSys, langSysRecords: [] };
 	const condition = {
 		axisIndex: 0,
-		filterRangeMinValue: 0.125,
+		filterRangeMinValue: minimum,
 		filterRangeMaxValue: 1,
 	};
 	const variation = {
@@ -66,4 +66,38 @@ test("feature overrides do not leak into the next font or script", () => {
 		expect(changed.gsubLookups).toHaveLength(Number(!defaultLiga));
 		expect(fresh.gsubLookups).toHaveLength(Number(defaultLiga));
 	}
+});
+
+test("script and language tags can contain the cache separator", () => {
+	const pairs = [["a|b", "c"], ["a", "b|c"]] as const;
+	for (const order of [pairs, [...pairs].reverse()]) {
+		for (const features of [[], [feature("liga", false)]]) {
+			const font = fixture();
+			for (const [script, language] of order) {
+				const plan = createShapePlan(font, script, language, "ltr", features);
+				expect(plan.script).toBe(tag(script.padEnd(4)));
+				expect(plan.language).toBe(tag(language.padEnd(4)));
+				expect(createShapePlan(font, script, language, "ltr", features)).toBe(plan);
+			}
+		}
+	}
+});
+
+test("an empty coordinate list evaluates default axes even after an unvaried plan", () => {
+	for (const order of [[null, []], [[], null]]) {
+		for (const features of [[], [feature("liga", true)]]) {
+			const font = fixture(0);
+			for (const coords of order) {
+				const plan = createShapePlan(font, "latn", null, "ltr", features, coords);
+				expect(plan.gsubLookups).toHaveLength(coords === null ? 1 : 0);
+			}
+		}
+	}
+});
+
+test("numeric feature tags are compared without truncating their high bits", () => {
+	const font = fixture();
+	const other = { tag: tag("liga") + 2 ** 32, enabled: false };
+	expect(createShapePlan(font, "latn", null, "ltr", [other]).gsubLookups).toHaveLength(1);
+	expect(createShapePlan(font, "latn", null, "ltr", [feature("liga", false)]).gsubLookups).toHaveLength(0);
 });
