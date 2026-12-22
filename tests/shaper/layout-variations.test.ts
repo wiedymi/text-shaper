@@ -1,5 +1,12 @@
 import { expect, test } from "bun:test";
-import { Face, Font, shape, UnicodeBuffer } from "../../src/index.ts";
+import {
+	Face,
+	Font,
+	MarkRounding,
+	shape,
+	shapeInto,
+	UnicodeBuffer,
+} from "../../src/index.ts";
 import { Reader } from "../../src/font/binary/reader.ts";
 import { parseGpos } from "../../src/font/tables/gpos.ts";
 import { parseGsub } from "../../src/font/tables/gsub.ts";
@@ -207,4 +214,75 @@ test("variation parsing is lazy and safe on frozen tables with oversized counts"
 	const invalid = parseGsub(new Reader(data));
 	expect(invalid.featureVariations).toBeUndefined();
 	expect(invalid.featureVariations).toBeUndefined();
+});
+
+test("mark rounding stays local to each call, including stacked offsets and reused buffers", async () => {
+	const font = Font.load(
+		await Bun.file(
+			new URL(
+				"../../docs/public/fonts/NotoSansArabic-Variable.ttf",
+				import.meta.url,
+			),
+		).arrayBuffer(),
+	);
+	const face = new Face(font, { wght: 300 });
+	const text = new UnicodeBuffer().addStr("\u0628\u0650");
+	const options = { script: "arab", direction: "rtl" } as const;
+	const output = shape(face, text, options);
+	const offsets = () => output.positions.map((p) => [p.xOffset, p.yOffset]);
+	const original = [
+		[339, -199],
+		[417, -24],
+		[0, 0],
+	];
+	const metrics = output.positions.map((p) => [p.xAdvance, p.yAdvance]);
+	expect(offsets()).toEqual(original);
+	const glyphs = output.infos.map((g) => [g.glyphId, g.cluster]);
+	shapeInto(face, text, output, {
+		...options,
+		markRounding: MarkRounding.PerAttachment,
+	});
+	expect(offsets()).toEqual([
+		[339, -198],
+		[417, -23],
+		[0, 0],
+	]);
+	expect(output.positions.map((p) => [p.xAdvance, p.yAdvance])).toEqual(
+		metrics,
+	);
+	expect(output.infos.map((g) => [g.glyphId, g.cluster])).toEqual(glyphs);
+	shapeInto(face, text, output, {
+		...options,
+		markRounding: MarkRounding.PerAnchor,
+	});
+	expect(offsets()).toEqual(original);
+	shapeInto(face, text, output, options);
+	expect(offsets()).toEqual(original);
+});
+
+test("attachment rounding uses fractional anchors after changing weight", async () => {
+	const font = Font.load(
+		await Bun.file(
+			new URL("../fixtures/NotoNaskhArabic[wght].ttf", import.meta.url),
+		).arrayBuffer(),
+	);
+	const face = new Face(font, { wght: 510 });
+	const text = new UnicodeBuffer().addStr("\u064a\u0651");
+	const options = {
+		script: "arab",
+		direction: "rtl",
+		markRounding: MarkRounding.PerAttachment,
+	} as const;
+	const marks = () =>
+		shape(face, text, options).positions.map((p) => p.xOffset);
+	expect(marks()).toEqual([106, 141, 0]);
+	face.setVariations({ wght: 700 });
+	expect(marks()).not.toEqual([106, 141, 0]);
+	face.setVariations({ wght: 510 });
+	expect(marks()).toEqual([106, 141, 0]);
+	expect(
+		shape(face, text, { script: "arab", direction: "rtl" }).positions.map(
+			(p) => p.xOffset,
+		),
+	).toEqual([106, 140, 0]);
 });

@@ -158,6 +158,14 @@ import {
 	hideVariationSelectors,
 } from "./variation-selectors.ts";
 
+/** When to round variation adjustments for mark positioning. */
+export enum MarkRounding {
+	/** Round each anchor before subtracting (default). */
+	PerAnchor = "per-anchor",
+	/** Subtract the unrounded anchors, then round each attachment. */
+	PerAttachment = "per-attachment",
+}
+
 /**
  * Options for controlling text shaping behavior.
  */
@@ -170,6 +178,8 @@ export interface ShapeOptions {
 	direction?: "ltr" | "rtl";
 	/** Array of OpenType features to apply (e.g., [feature("liga"), feature("kern", false)]) */
 	features?: ShapeFeature[];
+	/** Rounding for variable mark anchors. Defaults to MarkRounding.PerAnchor. */
+	markRounding?: MarkRounding;
 }
 
 /**
@@ -870,7 +880,12 @@ function shapeBuffer(
 
 	// Apply GPOS or fallback positioning
 	if (hasGpos) {
-		applyGpos(font, glyphBuffer, plan, hasIgnorables, digest);
+		// Rounding is a per-call choice, independent of the cached lookup list.
+		const markDelta =
+			options.markRounding === MarkRounding.PerAttachment
+				? plan[nestedLookups]?.rawDelta
+				: plan[nestedLookups]?.delta;
+		applyGpos(font, glyphBuffer, plan, hasIgnorables, digest, markDelta);
 	} else {
 		if (fallbackKerningEnabled(features)) {
 			applyFallbackKerning(font, glyphBuffer.infos, glyphBuffer.positions);
@@ -2265,6 +2280,7 @@ function applyGpos(
 	plan: ShapePlan,
 	hasIgnorables = false,
 	substitutions?: SetDigest,
+	markDelta?: VariationDelta,
 ): void {
 	// Index bases while building the lookup digest. Allocate only when
 	// the first mark appears. A non-mark always has a negative base index.
@@ -2373,6 +2389,7 @@ function applyGpos(
 			0,
 			attachments,
 			hasIgnorables,
+			markDelta,
 		);
 	}
 	const parents = attachments?.parents;
@@ -2413,6 +2430,7 @@ function applyGposLookup(
 	depth = 0,
 	attachments?: MarkAttachments,
 	hasIgnorables = true,
+	markDelta?: VariationDelta,
 ): void {
 	// Nested contextual rules may reference themselves.
 	if (depth > 8) return;
@@ -2459,7 +2477,7 @@ function applyGposLookup(
 				plan.direction,
 				target,
 				attachments,
-				plan[nestedLookups]?.delta,
+				markDelta,
 			);
 			break;
 		case GposLookupType.MarkToLigature:
@@ -2474,7 +2492,7 @@ function applyGposLookup(
 				target,
 				plan.direction,
 				attachments,
-				plan[nestedLookups]?.delta,
+				markDelta,
 			);
 			break;
 		case GposLookupType.MarkToMark:
@@ -2487,7 +2505,7 @@ function applyGposLookup(
 				glyphClasses,
 				target,
 				attachments,
-				plan[nestedLookups]?.delta,
+				markDelta,
 			);
 			break;
 		case GposLookupType.Context:
@@ -2502,6 +2520,7 @@ function applyGposLookup(
 				target,
 				depth,
 				attachments,
+				markDelta,
 			);
 			break;
 		case GposLookupType.ChainingContext:
@@ -2516,6 +2535,7 @@ function applyGposLookup(
 				target,
 				depth,
 				attachments,
+				markDelta,
 			);
 			break;
 		// Extension (type 9) is unwrapped during parsing - no runtime case needed
@@ -3200,6 +3220,7 @@ function applyContextPosLookup(
 	target = -1,
 	depth = 0,
 	attachments?: MarkAttachments,
+	markDelta?: VariationDelta,
 ): void {
 	const props = lookupProps(lookup);
 	const infos = buffer.infos;
@@ -3255,6 +3276,7 @@ function applyContextPosLookup(
 					props,
 					depth,
 					attachments,
+					markDelta,
 				);
 				break;
 			}
@@ -3273,6 +3295,7 @@ function applyChainingContextPosLookup(
 	target = -1,
 	depth = 0,
 	attachments?: MarkAttachments,
+	markDelta?: VariationDelta,
 ): void {
 	const props = lookupProps(lookup);
 	const gdef = filteringGdef(font, props);
@@ -3319,6 +3342,7 @@ function applyChainingContextPosLookup(
 					props,
 					depth,
 					attachments,
+					markDelta,
 				);
 				break;
 			}
@@ -3405,6 +3429,7 @@ function applyNestedPosLookups(
 	parentFlag = 0,
 	depth = 0,
 	attachments?: MarkAttachments,
+	markDelta?: VariationDelta,
 ): void {
 	// A sequence index counts matched input glyphs, excluding skipped marks.
 	const table = plan[nestedLookups]?.gpos;
@@ -3437,6 +3462,8 @@ function applyNestedPosLookups(
 			pos,
 			depth + 1,
 			attachments,
+			true,
+			markDelta,
 		);
 	}
 }

@@ -893,6 +893,7 @@ export {
 // Shaper
 export {
 	type FontLike,
+	MarkRounding,
 	type ShapeOptions,
 	shape,
 	shapeInto,

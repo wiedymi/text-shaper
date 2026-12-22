@@ -150,9 +150,13 @@ export function adjustMarkAnchor(
 	mark: Anchor,
 	delta: VariationDelta,
 ) {
-	if (base[xVariation]) pos.xOffset += delta(base[xVariation]);
-	if (mark[xVariation]) pos.xOffset -= delta(mark[xVariation]);
-	pos.yOffset += anchorYDelta(base, mark, delta);
+	// Design coordinates are integers. A per-anchor resolver already
+	// returns integers, while a per-attachment resolver retains fractions.
+	const x =
+		(base[xVariation] ? delta(base[xVariation]) : 0) -
+		(mark[xVariation] ? delta(mark[xVariation]) : 0);
+	pos.xOffset += Math.round(x);
+	pos.yOffset += Math.round(anchorYDelta(base, mark, delta));
 }
 
 export function anchorYDelta(

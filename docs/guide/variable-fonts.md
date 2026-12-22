@@ -96,6 +96,32 @@ const heavy = shape(face, prices);
 
 `setVariations` keeps the values of axes you omit. To restore an axis, pass its `defaultValue` from `face.axes`. To restore all defaults, use `new Face(font)`.
 
+### Variable mark positioning
+
+A variable font can move the two points that connect a mark to a base glyph
+or another mark. Rounding those points separately can shift the mark by one
+font unit compared with rounding their difference.
+
+- `MarkRounding.PerAnchor` is the default. It matches the anchor rounding in [HarfBuzz 12](https://github.com/harfbuzz/harfbuzz/blob/12.0.0/src/OT/Layout/GPOS/AnchorFormat3.hh).
+- `MarkRounding.PerAttachment` keeps both adjustments fractional until subtraction. Use it to match [HarfBuzz 15](https://github.com/harfbuzz/harfbuzz/blob/15.0.0/src/OT/Layout/GPOS/AnchorFormat3.hh) on these marks.
+
+```typescript
+import { Face, Font, MarkRounding, UnicodeBuffer, shape } from "text-shaper";
+
+const font = await Font.fromFile("NotoSansArabic-Variable.ttf");
+const face = new Face(font, { wght: 300 });
+const result = shape(face, new UnicodeBuffer().addStr("بِ"), {
+  script: "arab",
+  direction: "rtl",
+  markRounding: MarkRounding.PerAttachment,
+});
+console.log(result.positions.map(p => p.yOffset)); // [-198, -23, 0]
+```
+
+With the same font file and the default setting, the offsets are
+`[-199, -24, 0]`. This option only affects variable mark attachments.
+It leaves glyph selection, advance widths and kerning unchanged.
+
 ## Reading Face Properties
 
 ```typescript

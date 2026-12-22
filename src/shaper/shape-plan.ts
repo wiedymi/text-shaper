@@ -5,7 +5,7 @@ import type {
 	VariationDelta,
 } from "../font/tables/gpos.ts";
 import type { AnyGsubLookup, GsubTable } from "../font/tables/gsub.ts";
-import { variationDelta } from "../font/tables/hvar.ts";
+import { rawVariationDelta } from "../font/tables/hvar.ts";
 import { isVariationIndexTable } from "../layout/structures/device.ts";
 import { findMatchingFeatureVariation } from "../layout/structures/feature-variations.ts";
 import {
@@ -63,6 +63,7 @@ export interface ShapePlan {
 		gsub: GsubTable | null;
 		gpos: GposTable | null;
 		delta?: VariationDelta;
+		rawDelta?: VariationDelta;
 	};
 	script: Tag;
 	language: Tag | null;
@@ -362,11 +363,11 @@ function createShapePlanInternal(
 		// A face can be retuned after its plan is cached. Keep this plan's
 		// coordinates and resolve only the variation indices actually used.
 		const coords = axisCoords.slice();
-		nested.delta = (index) => {
+		const rawDelta: VariationDelta = (index) => {
 			if (!isVariationIndexTable(index)) return 0;
 			const store = font.gdef?.itemVariationStore;
 			return store
-				? variationDelta(
+				? rawVariationDelta(
 						store,
 						index.deltaSetOuterIndex,
 						index.deltaSetInnerIndex,
@@ -374,6 +375,8 @@ function createShapePlanInternal(
 					)
 				: 0;
 		};
+		nested.rawDelta = rawDelta;
+		nested.delta = (index) => Math.round(rawDelta(index));
 	}
 	let gsubLookupMap: ShapePlan["gsubLookupMap"] | undefined;
 	let gposLookupMap: ShapePlan["gposLookupMap"] | undefined;

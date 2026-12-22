@@ -33,8 +33,15 @@ interface ShapeOptions {
 
   /** OpenType features to enable/disable */
   features?: ShapeFeature[];
+
+  /** How to round variable mark positions */
+  markRounding?: MarkRounding;
 }
 ```
+
+By default, `MarkRounding.PerAnchor` rounds each anchor first. Use
+`MarkRounding.PerAttachment` to round their difference once. This setting applies
+to each call to `shape` or `shapeInto`. See [variable mark positioning](../guide/variable-fonts.md#variable-mark-positioning).
 
 ### ShapeFeature
 

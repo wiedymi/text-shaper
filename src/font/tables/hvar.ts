@@ -288,6 +288,16 @@ export function variationDelta(
 	inner: number,
 	coords: number[],
 ): number {
+	return Math.round(rawVariationDelta(store, outer, inner, coords));
+}
+
+// Mark attachment can require the difference of two fractional adjustments.
+export function rawVariationDelta(
+	store: ItemVariationStore,
+	outer: number,
+	inner: number,
+	coords: number[],
+): number {
 	// Get variation data
 	const varData = store.itemVariationData[outer];
 	if (!varData || inner >= varData.itemCount) {
@@ -311,7 +321,7 @@ export function variationDelta(
 		delta += scalar * regionDelta;
 	}
 
-	return Math.round(delta);
+	return delta;
 }
 
 /**
