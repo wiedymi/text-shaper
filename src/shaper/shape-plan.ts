@@ -10,8 +10,8 @@ import { isVariationIndexTable } from "../layout/structures/device.ts";
 import { findMatchingFeatureVariation } from "../layout/structures/feature-variations.ts";
 import {
 	findLangSys,
-	findScript,
 	layoutLookups,
+	preferredScript,
 	selectedFeature,
 } from "../layout/structures/layout-common.ts";
 import type { Tag, uint16 } from "../types.ts";
@@ -463,17 +463,13 @@ function collectLookups(
 	// Find script
 	const modernTag =
 		scriptTag === devaTag ? dev2Tag : scriptTag === mymrTag ? mym2Tag : null;
-	let script =
-		(modernTag && findScript(gsub.scriptList, modernTag)) ||
-		findScript(gsub.scriptList, scriptTag);
-	if (!script) {
-		// Try DFLT script
-		script = findScript(gsub.scriptList, defaultTag);
-	}
-	if (!script) {
-		// Try latn as fallback
-		script = findScript(gsub.scriptList, latnTag);
-	}
+	const script = preferredScript(
+		gsub.scriptList,
+		modernTag ?? scriptTag,
+		modernTag ? scriptTag : undefined,
+		defaultTag,
+		latnTag,
+	);
 	if (!script) return [];
 
 	// Find language system

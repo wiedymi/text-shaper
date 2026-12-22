@@ -14,11 +14,39 @@ import {
 	getFeature,
 	parseLayoutTable,
 	selectedFeature,
+	preferredScript,
 } from "../../../src/layout/structures/layout-common.ts";
 
 function createBuffer(...bytes: number[]): ArrayBuffer {
 	return new Uint8Array(bytes).buffer;
 }
+
+test("script priority preserves the first duplicate in file order", () => {
+	const scripts = [4, 3, 3, 2, 1].map((scriptTag) => ({
+		scriptTag,
+		script: { defaultLangSys: null, langSysRecords: [] },
+	}));
+	const list = { scripts };
+	expect(preferredScript(list, 1, 2, 3, 4)).toBe(scripts[4]!.script);
+	expect(preferredScript(list, 9, 2, 3, 4)).toBe(scripts[3]!.script);
+	expect(preferredScript(list, 9, undefined, 3, 4)).toBe(scripts[1]!.script);
+	expect(preferredScript(list, 9, 8, 7, 4)).toBe(scripts[0]!.script);
+	expect(findScript(list, 9)).toBeNull();
+});
+
+test("a better script wins without decoding an earlier broken fallback", () => {
+	// Empty feature and lookup lists at 10. Script list at 12.
+	const reader = new Reader(createBuffer(
+		0, 1, 0, 0, 0, 12, 0, 10, 0, 10, 0, 0,
+		0, 2, 0, 0, 0, 3, 255, 255, 0, 0, 0, 2, 0, 14,
+		0, 0, 0, 0,
+	));
+	const list = parseLayoutTable(reader, () => null).scriptList;
+	const first = preferredScript(list, 1, 2, 3, 4);
+	expect(first).toEqual({ defaultLangSys: null, langSysRecords: [] });
+	expect(findScript(list, 2)).toBe(first);
+	expect(() => preferredScript(list, 1, undefined, 3, 4)).toThrow();
+});
 
 function oneFeature(count: number) {
 	// Empty script and lookup lists at 10. Feature list at 12.

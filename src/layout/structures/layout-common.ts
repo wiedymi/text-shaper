@@ -270,24 +270,41 @@ export function findScript(
 	scriptList: ScriptList,
 	scriptTag: Tag,
 ): Script | null {
+	return preferredScript(scriptList, scriptTag);
+}
+
+// Search once in file order. The first record wins within a priority,
+// even if the directory contains duplicate or unsorted tags.
+export function preferredScript(
+	scriptList: ScriptList,
+	primary: Tag,
+	alternate?: Tag,
+	fallback?: Tag,
+	last?: Tag,
+): Script | null {
 	const index = (scriptList as LayoutScripts)[pending];
-	if (index?.reader) {
-		const reader = index.reader;
-		// Search file order, including duplicate tags and unsorted lists.
-		for (let i = 0; i < index.records.length; i++) {
-			if (reader[uint32At](2 + i * 6) === scriptTag)
-				return index.read(reader, i).script;
-		}
-		return null;
-	}
-	const records = scriptList.scripts;
+	const reader = index?.reader;
+	const records = reader ? index.records : scriptList.scripts;
+	let alternateIndex = -1,
+		fallbackIndex = -1,
+		lastIndex = -1;
 	for (let i = 0; i < records.length; i++) {
-		const record = records[i]!;
-		if (record.scriptTag === scriptTag) {
-			return record.script;
+		const tag = reader ? reader[uint32At](2 + i * 6) : records[i]!.scriptTag;
+		if (tag === primary) {
+			return (reader ? index.read(reader, i) : records[i]!).script;
 		}
+		if (tag === alternate && alternateIndex < 0) alternateIndex = i;
+		else if (tag === fallback && fallbackIndex < 0) fallbackIndex = i;
+		else if (tag === last && lastIndex < 0) lastIndex = i;
 	}
-	return null;
+	const best =
+		alternateIndex >= 0
+			? alternateIndex
+			: fallbackIndex >= 0
+				? fallbackIndex
+				: lastIndex;
+	if (best < 0) return null;
+	return (reader ? index.read(reader, best) : records[best]!).script;
 }
 
 /**
