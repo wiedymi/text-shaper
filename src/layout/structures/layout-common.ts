@@ -120,41 +120,51 @@ class RecordIndex<T> {
 	}
 }
 
-function indexedList<K extends string, T>(
-	key: K,
+function indexRecords<T>(
+	reader: Reader,
 	parse: (reader: Reader) => T,
-) {
-	// A frozen list can still finish decoding without replacing its accessor.
-	const descriptor = {
-		configurable: true,
-		enumerable: true,
-		get(this: { [pending]: RecordIndex<T> }) {
-			return this[pending].all();
-		},
-		set(this: { [pending]: RecordIndex<T> }, records: T[]) {
-			this[pending] = new RecordIndex(records, null, parse);
-		},
-	};
-	return (reader: Reader) => {
-		const count = reader.uint16();
-		reader.ensureRemaining(count * 6);
-		const index = new RecordIndex<T>(new Array(count), reader, parse);
-		return Object.defineProperty({ [pending]: index }, key, descriptor) as {
-			[pending]: RecordIndex<T>;
-		} & Record<K, T[]>;
-	};
+): RecordIndex<T> {
+	const count = reader.uint16();
+	reader.ensureRemaining(count * 6);
+	return new RecordIndex(new Array<T>(count), reader, parse);
 }
 
-const layoutScripts = indexedList("scripts", (reader) => {
+function scriptRecord(reader: Reader): ScriptRecord {
 	const scriptTag = reader.tag();
 	return { scriptTag, script: parseScript(reader, reader.offset16()) };
-});
+}
 
-const layoutFeatures = indexedList("features", (reader) => {
+function featureRecord(reader: Reader): FeatureRecord {
 	const featureTag = reader.tag();
 	reader.seek(reader.offset16());
 	return { featureTag, feature: parseFeature(reader) };
-});
+}
+
+// Declare both accessors on their objects so a frozen list can finish
+// decoding without replacing a property.
+function layoutScripts(reader: Reader): LayoutScripts {
+	return {
+		[pending]: indexRecords(reader, scriptRecord),
+		get scripts() {
+			return this[pending]!.all();
+		},
+		set scripts(records: ScriptRecord[]) {
+			this[pending] = new RecordIndex(records, null, scriptRecord);
+		},
+	};
+}
+
+function layoutFeatures(reader: Reader): LayoutFeatures {
+	return {
+		[pending]: indexRecords(reader, featureRecord),
+		get features() {
+			return this[pending]!.all();
+		},
+		set features(records: FeatureRecord[]) {
+			this[pending] = new RecordIndex(records, null, featureRecord);
+		},
+	};
+}
 
 /** Parse ScriptList */
 export function parseScriptList(reader: Reader): ScriptList {
@@ -241,7 +251,10 @@ export function parseLookupHeader(reader: Reader): LookupHeader {
 	const lookupType = header >>> 16,
 		lookupFlag = header & 0xffff;
 	const subtableCount = reader.uint16();
-	const subtableOffsets = reader.uint16List(subtableCount);
+	const subtableOffsets =
+		subtableCount === 1
+			? [reader.offset16()]
+			: reader.uint16List(subtableCount);
 
 	let markFilteringSet: uint16 | undefined;
 	if (lookupFlag & LookupFlag.UseMarkFilteringSet) {

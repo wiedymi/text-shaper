@@ -93,6 +93,16 @@ export function parseCmap(reader: Reader, tableLength: number): CmapTable {
 	return readCmap(reader.slice(0, Math.min(tableLength, reader.length)));
 }
 
+// In lookup order. Each key packs the platform and encoding IDs as stored in cmap.
+const preferredEncodings = new Map([
+	[0x0003000a, "3-10"],
+	[0x00000004, "0-4"],
+	[0x00030001, "3-1"],
+	[0x00000003, "0-3"],
+	[0x00000006, "0-6"],
+	[0x00010000, "1-0"],
+]);
+
 // Font supplies a fresh reader already bounded to the cmap directory entry.
 export function readCmap(reader: Reader): CmapTable {
 	reader.ensureRemaining(4);
@@ -100,37 +110,41 @@ export function readCmap(reader: Reader): CmapTable {
 	const numTables = reader.uint16();
 
 	reader.ensureRemaining(numTables * 8);
-	const encodingRecords: EncodingRecord[] = [];
-	for (let i = 0; i < numTables; i++) {
-		encodingRecords.push({
-			platformId: reader.uint16(),
-			encodingId: reader.uint16(),
-			offset: reader.uint32(),
-		});
-	}
-
-	// Parse subtables
+	const encodingRecords = new Array<EncodingRecord>(numTables);
 	const subtables = new Map<string, CmapSubtable>();
-	// Different platforms can share one physical subtable. Keep each alias
-	// for preference selection without decoding its data twice.
-	const byOffset = new Map<number, CmapSubtable | null>();
-	for (const record of encodingRecords) {
-		let subtable = byOffset.get(record.offset);
+
+	// Platforms often share the first subtable in a font. Only allocate
+	// an offset index if another physical subtable appears.
+	let first: CmapSubtable | null = null;
+	let byOffset: Map<number, CmapSubtable | null> | undefined;
+	for (let i = 0; i < numTables; i++) {
+		const ids = reader.uint32();
+		const platformId = ids >>> 16;
+		const encodingId = ids & 0xffff;
+		const offset = reader.uint32();
+		encodingRecords[i] = { platformId, encodingId, offset };
+
+		let subtable: CmapSubtable | null | undefined =
+			i > 0 && offset === encodingRecords[0]!.offset
+				? first
+				: byOffset?.get(offset);
 		if (subtable === undefined) {
-			subtable = parseCmapSubtable(reader.sliceFrom(record.offset));
-			byOffset.set(record.offset, subtable);
+			subtable = parseCmapSubtable(reader.sliceFrom(offset));
+			if (i === 0) first = subtable;
+			else {
+				byOffset ??= new Map();
+				byOffset.set(offset, subtable);
+			}
 		}
-		if (subtable)
-			subtables.set(`${record.platformId}-${record.encodingId}`, subtable);
+		if (subtable) {
+			const key = preferredEncodings.get(ids) ?? `${platformId}-${encodingId}`;
+			subtables.set(key, subtable);
+		}
 	}
 
-	// Find best subtable for Unicode lookup
-	// Prefer: Windows Unicode full (3-10), Unicode full (0-4), Windows BMP (3-1), Unicode BMP (0-3)
-	const preferredKeys = ["3-10", "0-4", "3-1", "0-3", "0-6", "1-0"];
 	let bestSubtable: CmapSubtable | null = null;
 
-	for (let i = 0; i < preferredKeys.length; i++) {
-		const key = preferredKeys[i]!;
+	for (const key of preferredEncodings.values()) {
 		const subtable = subtables.get(key);
 		if (subtable && subtable.format !== 14) {
 			bestSubtable = subtable;
@@ -140,9 +154,7 @@ export function readCmap(reader: Reader): CmapTable {
 
 	// Fallback to first non-format-14 subtable
 	if (!bestSubtable) {
-		const subtablesValues = [...subtables.values()];
-		for (let i = 0; i < subtablesValues.length; i++) {
-			const subtable = subtablesValues[i]!;
+		for (const subtable of subtables.values()) {
 			if (subtable.format !== 14) {
 				bestSubtable = subtable;
 				break;

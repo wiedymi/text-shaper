@@ -2457,3 +2457,28 @@ test("standalone cmap parsing respects the supplied length and preserves the cur
 	expect(parseCmap(reader, 14).bestSubtable).toBeNull();
 	expect(reader.offset).toBe(3);
 });
+
+test("nonadjacent cmap aliases preserve unsigned IDs and Unicode preference", () => {
+	const words = [
+		0, 4,
+		0xffff, 0xffff, 0, 36,
+		3, 1, 0, 52,
+		3, 10, 0, 36,
+		0, 3, 0, 52,
+		12, 0, 0, 16, 0, 0, 0, 0,
+		12, 0, 0, 16, 0, 0, 0, 0,
+	];
+	const view = new DataView(new ArrayBuffer(words.length * 2));
+	words.forEach((word, i) => view.setUint16(2 * i, word));
+	const cmap = parseCmap(new Reader(view), view.byteLength);
+	expect(cmap.encodingRecords[0]).toEqual({
+		platformId: 65535,
+		encodingId: 65535,
+		offset: 36,
+	});
+	expect(cmap.subtables.size).toBe(4);
+	expect(cmap.subtables.get("65535-65535")).toBe(cmap.subtables.get("3-10"));
+	expect(cmap.subtables.get("0-3")).toBe(cmap.subtables.get("3-1"));
+	expect(cmap.bestSubtable).toBe(cmap.subtables.get("3-10")!);
+	expect(cmap.bestSubtable).not.toBe(cmap.subtables.get("3-1")!);
+});

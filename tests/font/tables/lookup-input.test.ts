@@ -363,3 +363,22 @@ test("a failed lookup can retry its subtable read or accept a replacement", () =
 	lookup.subtables = [];
 	expect(lookup.subtables).toEqual([]);
 });
+
+test("one context rule has the same input filters as two copies of it", () => {
+	// Both variants share one physical rule and use distinct first and last glyphs.
+	for (const offsets of [[8], [10, 10]]) {
+		const data = [
+			GsubLookupType.Context, 0, offsets.length, ...offsets,
+			3, 2, 0, 10, 16,
+			1, 1, 7, 1, 1, 8,
+		];
+		const lookup = sub.parseGsubLookup(words(data))!;
+		if (lookup.type !== GsubLookupType.Context)
+			throw new Error("Expected a context lookup");
+		expect(lookup.digest.mayHave(7)).toBe(true);
+		expect(lookup.digest.mayHave(8)).toBe(false);
+		expect(lookup[lastInput]?.mayHave(7)).toBe(false);
+		expect(lookup[lastInput]?.mayHave(8)).toBe(true);
+		expect(() => sub.parseGsubLookup(words(data, data.length * 2 - 1))).toThrow();
+	}
+});

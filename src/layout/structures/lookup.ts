@@ -114,14 +114,20 @@ function inputDigest(
 	kind: SubtableFormats,
 	last = false,
 ) {
+	const findCoverage = last ? finalCoverage : firstCoverage;
+	// A single subtable needs no tracking of shared coverage addresses.
+	if (offsets.length === 1) {
+		const coverage = findCoverage(reader, offsets[0]!, kind);
+		if (coverage === null) return;
+		const digest = new SetDigest();
+		addCoverage(reader, coverage, digest);
+		return digest;
+	}
 	let digest: SetDigest | undefined;
 	let seen: Set<number> | undefined;
 	let previous = -1;
 	for (let i = 0; i < offsets.length; i++) {
-		const start = offsets[i]!;
-		const coverage = last
-			? finalCoverage(reader, start)
-			: firstCoverage(reader, start, kind);
+		const coverage = findCoverage(reader, offsets[i]!, kind);
 		if (coverage === null) {
 			if (last) return;
 			continue;
