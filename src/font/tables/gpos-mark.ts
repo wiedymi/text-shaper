@@ -1,4 +1,11 @@
 import {
+	lazyRows as attachmentRows,
+	LazyRows,
+	rowTable,
+} from "../../layout/structures/lazy-rows.ts";
+export { attachmentRows };
+
+import {
 	type Coverage,
 	parseCoverageAt,
 } from "../../layout/structures/coverage.ts";
@@ -237,32 +244,6 @@ function readAnchorRow(reader: Reader, classes: number) {
 	return anchors;
 }
 
-export const attachmentRows = Symbol("attachmentRows");
-
-// Shaping needs only matching glyphs. Public array access fills the remaining
-// rows, preserving the identity of records already used by the shaper.
-class LazyRows<T> {
-	constructor(
-		readonly rows: T[],
-		private decode?: (index: number) => T,
-	) {}
-
-	read(index: number): T | undefined {
-		if (!this.decode) return this.rows[index];
-		if (index < 0 || index >= this.rows.length) return;
-		this.rows[index] ??= this.decode(index);
-		return this.rows[index];
-	}
-
-	all(): T[] {
-		if (this.decode) {
-			for (let i = 0; i < this.rows.length; i++) this.read(i);
-			this.decode = undefined;
-		}
-		return this.rows;
-	}
-}
-
 function markRows(reader: Reader): MarkArray {
 	reader.ensureRemaining(2);
 	const count = reader.uint16();
@@ -297,39 +278,6 @@ function anchorMatrix<T>(
 	);
 }
 
-// Keep the private row cache out of spread copies. A sealed table
-// can finish decoding without redefining its public accessor.
-function rowTable<K extends string>(key: K) {
-	const descriptor = {
-		enumerable: true,
-		configurable: true,
-		get<T>(this: { [attachmentRows]: LazyRows<T> }) {
-			const records = this[attachmentRows].all();
-			if (!Object.isSealed(this)) expose(this, records);
-			return records;
-		},
-		set<T>(this: { [attachmentRows]: LazyRows<T> }, records: T[]) {
-			if (Object.isSealed(this)) this[attachmentRows] = new LazyRows(records);
-			else expose(this, records);
-		},
-	};
-	function expose<T>(target: { [attachmentRows]?: LazyRows<T> }, records: T[]) {
-		target[attachmentRows] = undefined;
-		Object.defineProperty(target, key, {
-			value: records,
-			writable: true,
-			configurable: true,
-			enumerable: true,
-		});
-	}
-	return <S extends object, T>(table: S, rows: LazyRows<T>) => {
-		Object.defineProperty(table, attachmentRows, {
-			value: rows,
-			writable: true,
-		});
-		return Object.defineProperty(table, key, descriptor) as S & Record<K, T[]>;
-	};
-}
 const markRecords = rowTable("markRecords");
 const baseTable = rowTable("baseArray");
 const ligatureTable = rowTable("ligatureArray");

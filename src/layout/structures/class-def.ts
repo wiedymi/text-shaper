@@ -112,7 +112,8 @@ export class ClassDef {
 		if (
 			!this.classValueArray &&
 			this.readsBeforeIndex &&
-			length >= this.readsBeforeIndex
+			length >= this.readsBeforeIndex &&
+			!Object.isFrozen(this)
 		)
 			return this.buildIndex();
 		return this.classValueArray;
@@ -130,8 +131,11 @@ export class ClassDef {
 	}
 
 	private lookupRange(glyphId: GlyphId): number {
+		// A frozen table must stay on the range path. Most tables are
+		// extensible, so skip the property checks in isFrozen for them.
 		if (
 			this.readsBeforeIndex &&
+			(Object.isExtensible(this) || !Object.isFrozen(this)) &&
 			(!Number.isInteger(glyphId) || --this.readsBeforeIndex === 0)
 		) {
 			const values = this.buildIndex();

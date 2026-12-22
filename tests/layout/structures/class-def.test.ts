@@ -346,3 +346,19 @@ test("long runs build bounded class indices and honor custom lookups", () => {
 	expect(classIndex(dense, 100)).toBeNull();
 	expect(dense.get(6)).toBe(42);
 });
+
+test("frozen classes support repeated glyph reads and long runs", () => {
+	for (const length of [1, 100]) {
+		const table = parseClassDef(new Reader(createBuffer(
+			0, 2, 0, 2, 0, 4, 0, 5, 0, 7, 0, 7, 0, 8, 0, 9,
+		)));
+		Object.freeze(table);
+		const values = classIndex(table, length);
+		if (values) expect([...values]).toEqual([7, 7, 0, 9, 9]);
+		for (let i = 0; i < 20; i++) {
+			expect(table.get(4)).toBe(7);
+			expect(table.get(6)).toBe(0);
+			expect(table.get(8)).toBe(9);
+		}
+	}
+});

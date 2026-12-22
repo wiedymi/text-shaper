@@ -66,3 +66,43 @@ for (const [name, parse] of [
 		expect(table.chainClassRuleSets[0]).toBe(row);
 	});
 }
+
+for (const freeze of [false, true]) {
+	const state = freeze ? "frozen" : "sealed";
+	test(`${state} glyph sets keep edits after partial decoding and copying`, () => {
+		const table = parseChainingContextSubst(
+			words([1, 10, 2, 18, 0, 1, 2, 5, 6, 1, 4, 0, 1, 0, 0]),
+			[0],
+		)[0];
+		if (table?.format !== 1) throw new Error("expected glyph rules");
+		const first = table[chainingRows]!.read(0)!;
+		if (freeze) Object.freeze(table);
+		else Object.seal(table);
+		expect(table.chainRuleSets).toEqual([first, null]);
+		expect(table.chainRuleSets[0]).toBe(first);
+		const copy = { ...table, chainRuleSets: [] };
+		expect(copy[chainingRows]).toBeUndefined();
+		table.chainRuleSets[0] = null;
+		expect(table.chainRuleSets[0]).toBeNull();
+		expect(table[chainingRows]!.read(0)).toBeNull();
+	});
+
+	test(`${state} class sets handle replacement before decoding`, () => {
+		const table = parseChainingContextPos(
+			words([2, 14, 0, 0, 0, 1, 20, 1, 1, 5, 1, 4, 0, 1, 0, 0]),
+			[0],
+		)[0];
+		if (table?.format !== 2) throw new Error("expected class rules");
+		if (freeze) {
+			Object.freeze(table);
+			expect(() => { table.chainClassRuleSets = []; }).toThrow();
+			expect(table.chainClassRuleSets[0]).toHaveLength(1);
+		} else {
+			Object.seal(table);
+			const replacement = [null];
+			table.chainClassRuleSets = replacement;
+			expect(table.chainClassRuleSets).toBe(replacement);
+			expect(table[chainingRows]!.read(0)).toBeNull();
+		}
+	});
+}

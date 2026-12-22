@@ -4,7 +4,8 @@ import { type ClassDef, parseClassDefAt } from "./class-def.ts";
 import { type Coverage, parseCoverageAt } from "./coverage.ts";
 import { parseChainingFormat3, parseLookupRecords } from "./layout-common.ts";
 
-export const chainingRows = Symbol("chainingRows");
+import { lazyRows as chainingRows, LazyRows, rowTable } from "./lazy-rows.ts";
+export { chainingRows };
 
 /** Sequence lookup record - applies a lookup at a position */
 export interface SequenceLookupRecord {
@@ -21,7 +22,7 @@ export type ChainingContextSubtable =
 export interface ChainingContextFormat1 {
 	format: 1;
 	coverage: Coverage;
-	[chainingRows]?: RuleSets<ChainRule>;
+	[chainingRows]?: LazyRows<ChainRule[] | null>;
 	chainRuleSets: (ChainRule[] | null)[];
 }
 
@@ -39,7 +40,7 @@ export interface ChainingContextFormat2 {
 	backtrackClassDef: ClassDef;
 	inputClassDef: ClassDef;
 	lookaheadClassDef: ClassDef;
-	[chainingRows]?: RuleSets<ChainClassRule>;
+	[chainingRows]?: LazyRows<ChainClassRule[] | null>;
 	chainClassRuleSets: (ChainClassRule[] | null)[];
 }
 
@@ -61,70 +62,49 @@ export interface ChainingContextFormat3 {
 
 // GSUB and GPOS use the same chaining rules. Each offset is relative to its
 // own rule set. Only decode the sets selected by the first glyph or class.
-class RuleSets<T> {
-	readonly rows: (T[] | null)[];
-	private readonly offsets: Uint16Array;
-	constructor(
-		private readonly reader: Reader,
-		private readonly makeRule: (
-			backtrack: number[],
-			input: number[],
-			lookahead: number[],
-			records: SequenceLookupRecord[],
-		) => T,
-	) {
-		this.offsets = reader.uint16Array(reader.uint16());
-		this.rows = new Array(this.offsets.length);
-		for (let i = 0; i < this.offsets.length; i++) {
-			const offset = this.offsets[i]!;
-			if (!offset) continue;
-			reader.seek(offset);
-			reader.ensureRemaining(reader.uint16() * 2);
-		}
-	}
-
-	read(index: number) {
-		const start = this.offsets[index];
-		if (!start) return null;
-		const reader = this.reader;
-		reader.seek(start);
-		const offsets = reader.uint16Array(reader.uint16());
-		const rules = new Array<T>(offsets.length);
-		for (let i = 0; i < offsets.length; i++) {
-			reader.seek(start + offsets[i]!);
-			const backtrack = reader.uint16List(reader.uint16());
-			const input = reader.uint16List(reader.uint16() - 1);
-			const lookahead = reader.uint16List(reader.uint16());
-			const records = parseLookupRecords(reader, reader.uint16());
-			rules[i] = this.makeRule(backtrack, input, lookahead, records);
-		}
-		this.rows[index] = rules;
-		return rules;
-	}
-
-	all() {
-		for (let i = 0; i < this.rows.length; i++) this.rows[i] ??= this.read(i);
-		return this.rows;
-	}
-}
-
-function expose(
-	target: { [chainingRows]?: unknown },
-	key: string,
-	value: unknown[],
+function ruleSets<T>(
+	reader: Reader,
+	makeRule: (
+		backtrack: number[],
+		input: number[],
+		lookahead: number[],
+		records: SequenceLookupRecord[],
+	) => T,
 ) {
-	target[chainingRows] = undefined;
-	Object.defineProperty(target, key, {
-		value,
-		writable: true,
-		enumerable: true,
-		configurable: true,
-	});
+	const offsets = reader.uint16Array(reader.uint16());
+	for (let i = 0; i < offsets.length; i++) {
+		const offset = offsets[i]!;
+		if (!offset) continue;
+		reader.seek(offset);
+		reader.ensureRemaining(reader.uint16() * 2);
+	}
+	return new LazyRows<T[] | null>(
+		new Array(offsets.length),
+		(index) => {
+			const start = offsets[index];
+			if (!start) return null;
+			reader.seek(start);
+			const ruleOffsets = reader.uint16Array(reader.uint16());
+			const rules = new Array<T>(ruleOffsets.length);
+			for (let i = 0; i < ruleOffsets.length; i++) {
+				reader.seek(start + ruleOffsets[i]!);
+				const backtrack = reader.uint16List(reader.uint16());
+				const input = reader.uint16List(reader.uint16() - 1);
+				const lookahead = reader.uint16List(reader.uint16());
+				const records = parseLookupRecords(reader, reader.uint16());
+				rules[i] = makeRule(backtrack, input, lookahead, records);
+			}
+			return rules;
+		},
+		null,
+	);
 }
+const glyphTable = rowTable("chainRuleSets");
+const classTable = rowTable("chainClassRuleSets");
 
 function parseGlyphRules(reader: Reader): ChainingContextFormat1 {
 	const coverage = parseCoverageAt(reader, reader.offset16());
-	const sets = new RuleSets(
+	const sets = ruleSets(
 		reader,
 		(backtrackSequence, inputSequence, lookaheadSequence, lookupRecords) => ({
 			backtrackSequence,
@@ -133,19 +113,13 @@ function parseGlyphRules(reader: Reader): ChainingContextFormat1 {
 			lookupRecords,
 		}),
 	);
-	return {
-		format: 1,
-		coverage,
-		[chainingRows]: sets,
-		get chainRuleSets() {
-			const rows = sets.all();
-			this.chainRuleSets = rows;
-			return rows;
+	return glyphTable(
+		{
+			format: 1 as const,
+			coverage,
 		},
-		set chainRuleSets(value) {
-			expose(this, "chainRuleSets", value);
-		},
-	};
+		sets,
+	);
 }
 
 function parseClassRules(reader: Reader): ChainingContextFormat2 {
@@ -153,7 +127,7 @@ function parseClassRules(reader: Reader): ChainingContextFormat2 {
 	const backtrackClassDef = parseClassDefAt(reader, reader.offset16());
 	const inputClassDef = parseClassDefAt(reader, reader.offset16());
 	const lookaheadClassDef = parseClassDefAt(reader, reader.offset16());
-	const sets = new RuleSets(
+	const sets = ruleSets(
 		reader,
 		(backtrackClasses, inputClasses, lookaheadClasses, lookupRecords) => ({
 			backtrackClasses,
@@ -162,22 +136,16 @@ function parseClassRules(reader: Reader): ChainingContextFormat2 {
 			lookupRecords,
 		}),
 	);
-	return {
-		format: 2,
-		coverage,
-		backtrackClassDef,
-		inputClassDef,
-		lookaheadClassDef,
-		[chainingRows]: sets,
-		get chainClassRuleSets() {
-			const rows = sets.all();
-			this.chainClassRuleSets = rows;
-			return rows;
+	return classTable(
+		{
+			format: 2 as const,
+			coverage,
+			backtrackClassDef,
+			inputClassDef,
+			lookaheadClassDef,
 		},
-		set chainClassRuleSets(value) {
-			expose(this, "chainClassRuleSets", value);
-		},
-	};
+		sets,
+	);
 }
 
 export function parseChainingContext(
