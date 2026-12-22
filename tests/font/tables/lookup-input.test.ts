@@ -120,6 +120,46 @@ test("context lookups scan each shared final coverage once", () => {
 	expect(lookup.subtables).toHaveLength(0);
 });
 
+test("first coverage scans skip adjacent and nonadjacent repeats", () => {
+	// Each subtable offset is relative to the lookup. Each coverage offset
+	// is relative to its own subtable, including when two rules share a list.
+	const ids = [0, 0, 1, 2, 1, 0, 3];
+	const starts = ids.map((_, i) => 6 + ids.length * 2 + i * 6);
+	const base = 6 + ids.length * 8;
+	const reader = words([
+		GsubLookupType.Single, 0, ids.length, ...starts,
+		...ids.flatMap((id, i) => [1, base + 6 * id - starts[i]!, i]),
+		...Array.from({ length: 4 }, (_, id) => [1, 1, 7 + id]).flat(),
+	]);
+	const scans: number[] = [];
+	const seek = reader.seek.bind(reader);
+	reader.seek = (offset) => {
+		if (offset >= base) scans.push(offset);
+		seek(offset);
+	};
+	const lookup = sub.parseGsubLookup(reader)!;
+	expect(scans).toEqual([base, base + 6, base + 12, base + 18]);
+	for (const id of ids) expect(lookup.digest.mayHave(7 + id)).toBe(true);
+	expect(lookup.subtables).toHaveLength(ids.length);
+});
+
+test("a single-input rule disables the final filter after a longer rule", () => {
+	const lookup = pos.parseGposLookup(
+		words([
+			GposLookupType.Context, 0, 2, 10, 20,
+			3, 2, 0, 18, 24,
+			3, 1, 0, 14,
+			1, 1, 7, 1, 1, 8,
+		]),
+	)!;
+	if (lookup.type !== GposLookupType.Context)
+		throw new Error("Expected a context lookup");
+	expect(lookup.digest.mayHave(7)).toBe(true);
+	expect(lookup.digest.mayHave(8)).toBe(true);
+	expect(lookup[lastInput]).toBeUndefined();
+	expect(lookup.subtables).toHaveLength(2);
+});
+
 test("extension offsets are relative to each wrapper", () => {
 	const lookup = sub.parseGsubLookup(
 		words([

@@ -95,24 +95,45 @@ function addCoverage(reader: Reader, offset: number, digest: SetDigest): void {
 // final input. A rule with a single input or a different format makes
 // this test inapplicable to the whole lookup.
 export const lastInput = Symbol("lastInput");
-function finalCoverage(reader: Reader, offsets: number[]) {
+
+function finalCoverage(reader: Reader, offset: number): number | null {
+	reader.seek(offset);
+	reader.ensureRemaining(4);
+	if (reader.uint16() !== 3) return null;
+	const count = reader.uint16();
+	if (count < 2) return null;
+	// Skip lookupCount and all but the last coverage offset.
+	reader.skip(count * 2);
+	reader.ensureRemaining(2);
+	return offset + reader.offset16();
+}
+
+function inputDigest(
+	reader: Reader,
+	offsets: number[],
+	kind: SubtableFormats,
+	last = false,
+) {
 	let digest: SetDigest | undefined;
-	// Different rules can point to the same final coverage. Deduplicate
-	// lookup-relative addresses, just as for the first input.
-	const seen = offsets.length > 1 ? new Set<number>() : undefined;
+	let seen: Set<number> | undefined;
+	let previous = -1;
 	for (let i = 0; i < offsets.length; i++) {
-		const offset = offsets[i]!;
-		reader.seek(offset);
-		reader.ensureRemaining(4);
-		if (reader.uint16() !== 3) return;
-		const count = reader.uint16();
-		if (count < 2) return;
-		// Skip lookupCount and all but the last coverage offset.
-		reader.skip(count * 2);
-		reader.ensureRemaining(2);
-		const coverage = offset + reader.offset16();
-		if (seen?.has(coverage)) continue;
-		seen?.add(coverage);
+		const start = offsets[i]!;
+		const coverage = last
+			? finalCoverage(reader, start)
+			: firstCoverage(reader, start, kind);
+		if (coverage === null) {
+			if (last) return;
+			continue;
+		}
+		// Keep one lookup-relative address inline. Only store older addresses
+		// when a later rule could refer to them again.
+		if (previous === coverage || seen?.has(coverage)) continue;
+		if (previous >= 0 && i + 1 < offsets.length) {
+			seen ??= new Set();
+			seen.add(previous);
+		}
+		previous = coverage;
 		digest ??= new SetDigest();
 		addCoverage(reader, coverage, digest);
 	}
@@ -149,15 +170,7 @@ export function createLookup<T extends number, S>(
 	kind = SubtableFormats.One,
 ) {
 	const offsets = header.subtableOffsets;
-	const digest = new SetDigest();
-	const seen = offsets.length > 1 ? new Set<number>() : undefined;
-	for (let i = 0; i < offsets.length; i++) {
-		const start = offsets[i]!;
-		const offset = firstCoverage(reader, start, kind);
-		if (offset === null || seen?.has(offset)) continue;
-		seen?.add(offset);
-		addCoverage(reader, offset, digest);
-	}
+	const digest = inputDigest(reader, offsets, kind) ?? new SetDigest();
 	// Initialize the fixed fields before the symbol keys. This keeps
 	// record creation fast while sharing the subtable accessor.
 	const lookup = {
@@ -169,7 +182,7 @@ export function createLookup<T extends number, S>(
 	const slots = lookup as typeof lookup & Slots<S>;
 	slots[lastInput] =
 		kind === SubtableFormats.Context
-			? finalCoverage(reader, offsets)
+			? inputDigest(reader, offsets, kind, true)
 			: undefined;
 	slots[lazy] = parse.bind(undefined, reader, offsets);
 	return Object.defineProperty(
