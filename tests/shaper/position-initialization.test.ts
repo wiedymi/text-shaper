@@ -37,3 +37,35 @@ test("fresh and reused buffers handle selectors, zero-width characters and missi
 		}
 	}
 });
+
+test("fallback accents and hidden controls are independent across reused runs", async () => {
+	const font = await Font.fromFile("tests/fixtures/Inter-Regular.woff2");
+	Object.defineProperties(font, {
+		gpos: { value: null },
+		gsub: { value: null },
+	});
+	const out = new GlyphBuffer();
+	for (const text of [
+		"\u200bА\u0301",
+		"А\u0301\u200b",
+		"А\u0301",
+		"А\u200b",
+		"АБ",
+	]) {
+		const input = new UnicodeBuffer()
+			.addStr(text)
+			.setFlags(BufferFlags.RemoveDefaultIgnorables);
+		shapeInto(font, input, out, { script: "cyrl" });
+		expect(out.infos.map((g) => g.codepoint)).toEqual(
+			Array.from(text.replace("\u200b", ""), (c) => c.codePointAt(0)!),
+		);
+		if (text.includes("\u0301")) {
+			expect(out.positions[1]!.xAdvance).toBe(0);
+			expect(out.positions[1]!.yOffset).toBe(font.unitsPerEm * 0.7);
+		} else {
+			expect(
+				out.positions.every((p) => p.yOffset === 0 && p.xAdvance > 0),
+			).toBe(true);
+		}
+	}
+});

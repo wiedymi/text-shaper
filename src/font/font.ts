@@ -176,9 +176,13 @@ interface PackedMetrics {
 	count: number;
 }
 
-export function packedWidth(metrics: PackedMetrics, glyph: GlyphId): number {
+export function packedWidth(
+	data: DataView,
+	last: number,
+	glyph: GlyphId,
+): number {
 	// The final long metric supplies the width for all remaining glyphs.
-	return metrics.data.getUint16(Math.min(glyph, metrics.count - 1) * 4);
+	return data.getUint16(Math.min(glyph, last) * 4);
 }
 
 /**
@@ -856,7 +860,7 @@ export class Font {
 	advanceWidth(glyphId: GlyphId): number {
 		if (glyphId >= 0 && Number.isInteger(glyphId)) {
 			const packed = this[packedMetrics];
-			if (packed) return packedWidth(packed, glyphId);
+			if (packed) return packedWidth(packed.data, packed.count - 1, glyphId);
 		}
 		return getAdvanceWidth(this.hmtx, glyphId);
 	}

@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { GlyphClass } from "../../src/types.ts";
 import { Font, GlyphBuffer, UnicodeBuffer, shape } from "../../src/index.ts";
 import { applyFallbackMarkPositioning } from "../../src/shaper/fallback.ts";
 
@@ -67,5 +68,28 @@ test("fallback retains Kana voicing and both ends of the combining half marks", 
 		applyFallbackMarkPositioning(font, buffer.infos, buffer.positions);
 		const mark = cp <= 0x309a || (cp >= 0xfe20 && cp <= 0xfe2f);
 		expect(buffer.positions[1]!.xAdvance).toBe(mark ? 0 : 500);
+	}
+});
+
+test("fallback detection respects range boundaries and does not wrap high code points", () => {
+	const font = {
+		gdef: {
+			glyphClassDef: {
+				get: (id: number) => (id === 2 ? GlyphClass.Mark : GlyphClass.Base),
+			},
+		},
+		unitsPerEm: 1000,
+		advanceWidth: () => 500,
+	} as unknown as Font;
+	for (const cp of [
+		0x2ff, 0x300, 0x31f, 0x320, 0x36f, 0x370, 0x10301, 0x100000301,
+	]) {
+		const buffer = new GlyphBuffer();
+		buffer.initFromCodepoints([97, cp], [0, 1], (c) => (c === 97 ? 1 : 2));
+		buffer.positions[1]!.xAdvance = 500;
+		applyFallbackMarkPositioning(font, buffer.infos, buffer.positions);
+		expect(buffer.positions[1]!.xAdvance).toBe(
+			cp >= 0x300 && cp < 0x370 ? 0 : 500,
+		);
 	}
 });

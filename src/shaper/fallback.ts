@@ -5,50 +5,47 @@ import type { GlyphInfo, GlyphPosition } from "../types.ts";
 import { GlyphClass } from "../types.ts";
 import { getCombiningClass } from "../unicode/normalize.ts";
 
-/**
- * Quick check if text has any potential marks based on codepoints.
- * Uses fast O(1) checks for common non-mark ranges.
- */
-function hasAnyMarks(infos: GlyphInfo[]): boolean {
-	for (let i = 0; i < infos.length; i++) {
-		const info = infos[i];
-		if (!info) continue;
-		const cp = info.codepoint;
-		// Skip the longer list for common Latin, Greek, Cyrillic and CJK text.
-		if (cp < 0x0591) {
-			if (cp >= 0x0300 && cp < 0x0370) return true; // Latin combining
-			continue;
-		}
-		// Above Kana, this fallback checks only the Combining Half Marks block.
-		if (cp >= 0x309b) {
-			if (cp >= 0xfe20 && cp < 0xfe30) return true;
-			continue;
-		}
-		if (cp >= 0x1e00) {
-			if (cp >= 0x302a && cp < 0x3030) return true; // Hangul combining
-			if (cp >= 0x3099) return true; // Kana voicing
-			continue;
-		}
-		if (cp >= 0x0591 && cp < 0x05c8) return true; // Hebrew
-		if (cp >= 0x0610 && cp < 0x0900) return true; // Arabic and extended
-		if (cp >= 0x093c && cp < 0x0970) return true; // Devanagari marks
-		if (cp >= 0x09bc && cp < 0x09ff) return true; // Bengali marks
-		if (cp >= 0x0a3c && cp < 0x0a75) return true; // Gurmukhi marks
-		if (cp >= 0x0abc && cp < 0x0aff) return true; // Gujarati marks
-		if (cp >= 0x0b3c && cp < 0x0b70) return true; // Oriya marks
-		if (cp >= 0x0bcd && cp < 0x0bd8) return true; // Tamil marks
-		if (cp >= 0x0c4d && cp < 0x0c70) return true; // Telugu marks
-		if (cp >= 0x0cbc && cp < 0x0cff) return true; // Kannada marks
-		if (cp >= 0x0d4d && cp < 0x0d70) return true; // Malayalam marks
-		if (cp >= 0x0dca && cp < 0x0df5) return true; // Sinhala marks
-		if (cp >= 0x0e31 && cp < 0x0e50) return true; // Thai marks
-		if (cp >= 0x0eb1 && cp < 0x0ed0) return true; // Lao marks
-		if (cp >= 0x0f18 && cp < 0x0f88) return true; // Tibetan marks
-		if (cp >= 0x1037 && cp < 0x103b) return true; // Myanmar marks
-		if (cp >= 0x1ab0 && cp < 0x1b00) return true; // Combining Extended
-		if (cp >= 0x1dc0 && cp < 0x1e00) return true; // Combining Supplement
-	}
-	return false;
+// The fallback mark ranges fit in the BMP. One bit per code point
+// lets width initialization check them without another scan of the run.
+const markBits = new Uint32Array(0x10000 >>> 5);
+
+function addMarkRange(start: number, end: number): void {
+	for (let cp = start; cp < end; cp++) markBits[cp >>> 5]! |= 1 << (cp & 31);
+}
+
+addMarkRange(0x0300, 0x0370); // Latin combining
+addMarkRange(0x0591, 0x05c8); // Hebrew
+addMarkRange(0x0610, 0x0900); // Arabic and extended
+addMarkRange(0x093c, 0x0970); // Devanagari marks
+addMarkRange(0x09bc, 0x09ff); // Bengali marks
+addMarkRange(0x0a3c, 0x0a75); // Gurmukhi marks
+addMarkRange(0x0abc, 0x0aff); // Gujarati marks
+addMarkRange(0x0b3c, 0x0b70); // Oriya marks
+addMarkRange(0x0bcd, 0x0bd8); // Tamil marks
+addMarkRange(0x0c4d, 0x0c70); // Telugu marks
+addMarkRange(0x0cbc, 0x0cff); // Kannada marks
+addMarkRange(0x0d4d, 0x0d70); // Malayalam marks
+addMarkRange(0x0dca, 0x0df5); // Sinhala marks
+addMarkRange(0x0e31, 0x0e50); // Thai marks
+addMarkRange(0x0eb1, 0x0ed0); // Lao marks
+addMarkRange(0x0f18, 0x0f88); // Tibetan marks
+addMarkRange(0x1037, 0x103b); // Myanmar marks
+addMarkRange(0x1ab0, 0x1b00); // Combining Extended
+addMarkRange(0x1dc0, 0x1e00); // Combining Supplement
+addMarkRange(0x302a, 0x3030); // Hangul combining
+addMarkRange(0x3099, 0x309b); // Kana voicing
+addMarkRange(0xfe20, 0xfe30); // Combining half marks
+
+export enum PositionFlags {
+	None = 0,
+	HasFallbackMarks = 1,
+	HasIgnorables = 2,
+}
+
+export function fallbackMarkBit(cp: number): PositionFlags {
+	return cp >= 0 && cp < 0x10000
+		? (markBits[cp >>> 5]! >>> (cp & 31)) & PositionFlags.HasFallbackMarks
+		: PositionFlags.None;
 }
 
 /**
@@ -60,9 +57,21 @@ export function applyFallbackMarkPositioning(
 	infos: GlyphInfo[],
 	positions: GlyphPosition[],
 ): void {
-	// Fast path: skip entirely if no marks detected
-	if (!hasAnyMarks(infos)) return;
+	for (let i = 0; i < infos.length; i++) {
+		const info = infos[i];
+		if (info && fallbackMarkBit(info.codepoint)) {
+			positionFallbackMarks(font, infos, positions);
+			break;
+		}
+	}
+}
 
+// Shaping has already checked the code points while assigning advances.
+export function positionFallbackMarks(
+	font: Font,
+	infos: GlyphInfo[],
+	positions: GlyphPosition[],
+): void {
 	// Keep the nearest base as we advance. Searching backwards per mark
 	// makes a single long run of combining characters quadratic.
 	let baseIndex = -1;

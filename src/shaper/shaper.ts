@@ -134,7 +134,9 @@ import {
 import { reorderUSE, setupUseMasks, usesUSE } from "./complex/use.ts";
 import {
 	applyFallbackKerning,
-	applyFallbackMarkPositioning,
+	fallbackMarkBit,
+	PositionFlags,
+	positionFallbackMarks,
 } from "./fallback.ts";
 import {
 	getOrCreateShapePlan,
@@ -848,21 +850,20 @@ function shapeBuffer(
 	}
 
 	// Initialize positions (using Face for variable font metrics)
-	const hasIgnorables = initializePositions(face, glyphBuffer, digest, reuse);
+	const hasGpos = plan.gposLookups.length > 0;
+	const flags = initializePositions(face, glyphBuffer, digest, reuse, !hasGpos);
+	const hasIgnorables = !!(flags & PositionFlags.HasIgnorables);
 
 	// Apply GPOS or fallback positioning
-	if (plan.gposLookups.length) {
+	if (hasGpos) {
 		applyGpos(font, glyphBuffer, plan, hasIgnorables, digest);
 	} else {
 		if (fallbackKerningEnabled(features)) {
 			applyFallbackKerning(font, glyphBuffer.infos, glyphBuffer.positions);
 		}
 		// Fallback mark positioning using combining classes
-		applyFallbackMarkPositioning(
-			font,
-			glyphBuffer.infos,
-			glyphBuffer.positions,
-		);
+		if (flags & PositionFlags.HasFallbackMarks)
+			positionFallbackMarks(font, glyphBuffer.infos, glyphBuffer.positions);
 	}
 
 	if (
@@ -2174,7 +2175,8 @@ function initializePositions(
 	buffer: GlyphBuffer,
 	digest: SetDigest | undefined,
 	reuse: boolean,
-): boolean {
+	checkMarks: boolean,
+): PositionFlags {
 	const infos = buffer.infos;
 	const len = infos.length;
 	// Fresh buffers only need positions for glyphs that survived substitution.
@@ -2184,7 +2186,7 @@ function initializePositions(
 	if (!len) {
 		// Preserve required-table validation even if substitutions removed every glyph.
 		void font.hmtx;
-		return false;
+		return PositionFlags.None;
 	}
 	const variable = face.normalizedCoords.length > 0;
 	// Variable faces, custom widths and an exposed hmtx must use live metrics.
@@ -2192,19 +2194,22 @@ function initializePositions(
 		!variable && font.advanceWidth === defaultAdvanceWidth
 			? font[packedMetrics]
 			: null;
-	let hasIgnorables = false;
+	const data = packed?.data;
+	const last = packed ? packed.count - 1 : 0;
+	let flags = PositionFlags.None;
 	for (let i = 0; i < len; i++) {
 		const info = infos[i]!;
 		const cp = info.codepoint;
 		const id = info.glyphId;
 		let width =
-			packed && id >= 0 && Number.isInteger(id)
-				? packedWidth(packed, id)
+			data && id >= 0 && Number.isInteger(id)
+				? packedWidth(data, last, id)
 				: variable
 					? face.advanceWidth(id)
 					: (font.advanceWidth(id) ?? 0);
+		if (checkMarks) flags |= fallbackMarkBit(cp);
 		if (cp >= 0x200b) {
-			if (cp <= 0x200d) hasIgnorables = true;
+			if (cp <= 0x200d) flags |= PositionFlags.HasIgnorables;
 			else if (cp === 0x3000 && !info.glyphId) {
 				const space = font.glyphId(0x20);
 				if (space) {
@@ -2218,7 +2223,7 @@ function initializePositions(
 		else
 			positions[i] = { xAdvance: width, yAdvance: 0, xOffset: 0, yOffset: 0 };
 	}
-	return hasIgnorables;
+	return flags;
 }
 
 // Use the current GDEF index directly. Caching a second copy on the font
