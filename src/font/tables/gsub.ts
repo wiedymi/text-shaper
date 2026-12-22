@@ -1,5 +1,6 @@
 import {
 	type Coverage,
+	parseCoverage,
 	parseCoverageAt,
 } from "../../layout/structures/coverage.ts";
 import type { FeatureVariations } from "../../layout/structures/feature-variations.ts";
@@ -9,6 +10,10 @@ import {
 	type ScriptList,
 } from "../../layout/structures/layout-common.ts";
 import {
+	LazyRows,
+	lazyRows as setRows,
+} from "../../layout/structures/lazy-rows.ts";
+import {
 	createLookup,
 	lastInput,
 	readLookup,
@@ -16,7 +21,7 @@ import {
 } from "../../layout/structures/lookup.ts";
 import type { SetDigest } from "../../layout/structures/set-digest.ts";
 import type { GlyphId, uint16 } from "../../types.ts";
-import type { Reader } from "../binary/reader.ts";
+import { type Reader, uint16At } from "../binary/reader.ts";
 import {
 	type ChainingContextSubstSubtable,
 	type ContextSubstSubtable,
@@ -86,12 +91,8 @@ export interface LigatureSubstLookup extends GsubLookup {
 	subtables: LigatureSubstSubtable[];
 }
 
-const setRows = Symbol("ligatureSets");
 export interface LigatureSubstSubtable {
-	[setRows]?: {
-		rows: LigatureSet[];
-		read: (index: number) => LigatureSet | undefined;
-	};
+	[setRows]?: LazyRows<LigatureSet>;
 	coverage: Coverage;
 	ligatureSets: LigatureSet[];
 }
@@ -218,13 +219,15 @@ function parseSingleSubst(
 		if (format === 1) {
 			const coverageOffset = r.offset16();
 			const deltaGlyphId = r.int16();
-			const coverage = parseCoverageAt(r, coverageOffset);
+			r.seek(coverageOffset);
+			const coverage = parseCoverage(r);
 			subtables.push({ format: 1, coverage, deltaGlyphId });
 		} else if (format === 2) {
 			const coverageOffset = r.offset16();
 			const glyphCount = r.uint16();
 			const substituteGlyphIds = r.uint16List(glyphCount);
-			const coverage = parseCoverageAt(r, coverageOffset);
+			r.seek(coverageOffset);
+			const coverage = parseCoverage(r);
 			subtables.push({ format: 2, coverage, substituteGlyphIds });
 		}
 	}
@@ -232,72 +235,50 @@ function parseSingleSubst(
 	return subtables;
 }
 
+// Multiple and alternate substitution use the same offset list.
+function parseGlyphLists<T>(
+	reader: Reader,
+	offsets: number[],
+	make: (coverage: Coverage, lists: GlyphId[][]) => T,
+): T[] {
+	const subtables: T[] = [];
+	for (const offset of offsets) {
+		const r = reader.sliceFrom(offset);
+		if (r.uint16() !== 1) continue;
+		const coverageOffset = r.offset16();
+		const count = r.uint16();
+		const directory = r.offset;
+		r.ensureRemaining(count * 2);
+		r.seek(coverageOffset);
+		const coverage = parseCoverage(r);
+		const lists = new Array<GlyphId[]>(count);
+		for (let j = 0; j < count; j++) {
+			r.seek(r[uint16At](directory + 2 * j));
+			lists[j] = r.uint16List(r.uint16());
+		}
+		subtables.push(make(coverage, lists));
+	}
+	return subtables;
+}
+
 function parseMultipleSubst(
 	reader: Reader,
-	subtableOffsets: number[],
+	offsets: number[],
 ): MultipleSubstSubtable[] {
-	const subtables: MultipleSubstSubtable[] = [];
-
-	for (let i = 0; i < subtableOffsets.length; i++) {
-		const offset = subtableOffsets[i]!;
-		const r = reader.sliceFrom(offset);
-		const format = r.uint16();
-
-		if (format === 1) {
-			const coverageOffset = r.offset16();
-			const sequenceCount = r.uint16();
-			const sequenceOffsets = r.uint16Array(sequenceCount);
-
-			const coverage = parseCoverageAt(r, coverageOffset);
-			const sequences: GlyphId[][] = [];
-
-			for (let j = 0; j < sequenceOffsets.length; j++) {
-				const seqOffset = sequenceOffsets[j]!;
-				const seqReader = r.sliceFrom(seqOffset);
-				const glyphCount = seqReader.uint16();
-				const seq = seqReader.uint16List(glyphCount);
-				sequences.push(seq);
-			}
-
-			subtables.push({ coverage, sequences });
-		}
-	}
-
-	return subtables;
+	return parseGlyphLists(reader, offsets, (coverage, sequences) => ({
+		coverage,
+		sequences,
+	}));
 }
 
 function parseAlternateSubst(
 	reader: Reader,
-	subtableOffsets: number[],
+	offsets: number[],
 ): AlternateSubstSubtable[] {
-	const subtables: AlternateSubstSubtable[] = [];
-
-	for (let i = 0; i < subtableOffsets.length; i++) {
-		const offset = subtableOffsets[i]!;
-		const r = reader.sliceFrom(offset);
-		const format = r.uint16();
-
-		if (format === 1) {
-			const coverageOffset = r.offset16();
-			const alternateSetCount = r.uint16();
-			const alternateSetOffsets = r.uint16Array(alternateSetCount);
-
-			const coverage = parseCoverageAt(r, coverageOffset);
-			const alternateSets: GlyphId[][] = [];
-
-			for (let j = 0; j < alternateSetOffsets.length; j++) {
-				const altOffset = alternateSetOffsets[j]!;
-				const altReader = r.sliceFrom(altOffset);
-				const glyphCount = altReader.uint16();
-				const alts = altReader.uint16List(glyphCount);
-				alternateSets.push(alts);
-			}
-
-			subtables.push({ coverage, alternateSets });
-		}
-	}
-
-	return subtables;
+	return parseGlyphLists(reader, offsets, (coverage, alternateSets) => ({
+		coverage,
+		alternateSets,
+	}));
 }
 
 export function ligatureSetAt(table: LigatureSubstSubtable, index: number) {
@@ -328,45 +309,41 @@ function parseLigatureSubst(
 		if (format === 1) {
 			const coverageOffset = r.offset16();
 			const ligatureSetCount = r.uint16();
-			const ligatureSetOffsets = r.uint16Array(ligatureSetCount);
+			const directory = r.offset;
+			r.ensureRemaining(2 * ligatureSetCount);
 
-			const coverage = parseCoverageAt(r, coverageOffset);
+			r.seek(coverageOffset);
+			const coverage = parseCoverage(r);
 			// Only the first glyph selects the set. Decode its alternatives in
 			// file order and keep the public array writable when requested.
-			const rows: LigatureSet[] = new Array(ligatureSetCount);
-			function read(index: number) {
-				const start = ligatureSetOffsets[index];
-				if (start === undefined) return;
-				r.seek(start);
-				const count = r.uint16();
-				r.ensureRemaining(2 * count);
-				const ligatures: Ligature[] = new Array(count);
-				for (let k = 0; k < count; k++) {
-					const offset = r.offset16();
-					ligatures[k] = r.readAt(start + offset, readLigature);
-				}
-				const set = { ligatures };
-				rows[index] = set;
-				return set;
-			}
-			subtables.push({
+			const rows = new LazyRows(
+				new Array<LigatureSet>(ligatureSetCount),
+				(index) => {
+					const start = r[uint16At](directory + 2 * index);
+					r.seek(start);
+					const count = r.uint16();
+					r.ensureRemaining(2 * count);
+					const ligatures: Ligature[] = new Array(count);
+					for (let k = 0; k < count; k++) {
+						const offset = r[uint16At](start + 2 + k * 2);
+						r.seek(start + offset);
+						ligatures[k] = readLigature(r);
+					}
+					return { ligatures };
+				},
+			);
+			const subtable: LigatureSubstSubtable = {
 				coverage,
-				[setRows]: { rows, read },
 				get ligatureSets() {
-					for (let j = 0; j < ligatureSetCount; j++) if (!rows[j]) read(j);
-					this.ligatureSets = rows;
-					return rows;
+					return this[setRows]!.all();
 				},
 				set ligatureSets(value: LigatureSet[]) {
-					this[setRows] = undefined;
-					Object.defineProperty(this, "ligatureSets", {
-						value,
-						enumerable: true,
-						writable: true,
-						configurable: true,
-					});
+					this[setRows] = new LazyRows(value);
 				},
-			});
+			};
+			// Keep the decoder private when a caller copies the public array.
+			Object.defineProperty(subtable, setRows, { value: rows, writable: true });
+			subtables.push(subtable);
 		}
 	}
 

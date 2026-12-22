@@ -413,3 +413,54 @@ test("one context rule has the same input filters as two copies of it", () => {
 		expect(() => sub.parseGsubLookup(words(data, data.length * 2 - 1))).toThrow();
 	}
 });
+
+for (const frozen of [true, false]) {
+	const state = frozen ? "frozen" : "sealed";
+	test(`${state} ligature tables keep edits and copies use their own sets`, () => {
+		const lookup = sub.parseGsubLookup(words([
+			4, 0, 1, 8, 1, 10, 2, 18, 28, 1, 2, 7, 9,
+			1, 4, 31, 2, 8, 1, 4, 32, 2, 10,
+		]));
+		if (lookup?.type !== GsubLookupType.Ligature)
+			throw new Error("expected ligatures");
+		const table = lookup.subtables[0]!;
+		const match = () => applyLigatureSubst(lookup, [7, 8], 0)?.ligatureGlyph;
+		expect(match()).toBe(31);
+		if (frozen) Object.freeze(table);
+		else Object.seal(table);
+		const rows = table.ligatureSets;
+		expect(rows[1]!.ligatures[0]!.ligatureGlyph).toBe(32);
+		rows[0]!.ligatures[0]!.ligatureGlyph = 44;
+		expect(match()).toBe(44);
+		const copy = { ...lookup, subtables: [{ ...table, ligatureSets: [] }] };
+		expect(applyLigatureSubst(copy, [7, 8], 0)).toBeNull();
+		if (frozen) {
+			expect(() => { table.ligatureSets = []; }).toThrow();
+			rows.shift();
+		} else {
+			table.ligatureSets = [];
+		}
+		expect(match()).toBeUndefined();
+	});
+}
+
+for (const type of [GsubLookupType.Multiple, GsubLookupType.Alternate]) {
+	test(`GSUB type ${type} reads shared, out-of-order glyph lists independently`, () => {
+		const data = [
+			type, 0, 1, 8, 1, 12, 3, 26, 22, 26,
+			1, 3, 7, 8, 9, 1, 31, 2, 32, 33,
+		];
+		const lookup = sub.parseGsubLookup(words(data));
+		if (lookup?.type !== GsubLookupType.Multiple &&
+			lookup?.type !== GsubLookupType.Alternate) throw new Error("expected lists");
+		const lists = lookup.type === GsubLookupType.Multiple
+			? lookup.subtables[0]!.sequences
+			: lookup.subtables[0]!.alternateSets;
+		expect(lists).toEqual([[32, 33], [31], [32, 33]]);
+		lists[0]![0] = 44;
+		expect(lists[2]).toEqual([32, 33]);
+
+		const short = sub.parseGsubLookup(words(data, data.length * 2 - 1))!;
+		expect(() => short.subtables).toThrow();
+	});
+}

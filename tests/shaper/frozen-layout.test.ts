@@ -24,3 +24,18 @@ test("frozen Syriac classes and chaining rules give the same glyphs before and a
 	expect(after.infos).toEqual(expected.infos);
 	expect(after.positions).toEqual(expected.positions);
 });
+
+test("Syriac ligature sets remain readable when frozen before first use", async () => {
+	const font = await Font.fromFile("tests/fixtures/NotoSansSyriac-Regular.ttf");
+	let count = 0;
+	for (const lookup of font.gsub!.lookups) {
+		for (const table of lookup.subtables) {
+			if (!("ligatureSets" in table)) continue;
+			Object.freeze(table);
+			const sets = table.ligatureSets;
+			expect(table.ligatureSets).toBe(sets);
+			count += sets.length;
+		}
+	}
+	expect(count).toBeGreaterThan(0);
+});
