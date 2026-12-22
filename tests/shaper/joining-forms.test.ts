@@ -1,5 +1,11 @@
 import { expect, test } from "bun:test";
-import { Font, shape, tag, UnicodeBuffer } from "../../src/index.ts";
+import {
+	BufferFlags,
+	Font,
+	shape,
+	tag,
+	UnicodeBuffer,
+} from "../../src/index.ts";
 import {
 	ArabicFeatureMask as Form,
 	ArabicJoiningType,
@@ -89,4 +95,53 @@ test("Phags-pa join controls preserve clusters and break only at ZWNJ", () => {
 		[3, 0],
 		[4, Form.Isol],
 	]);
+});
+
+function arabic(...cps: number[]) {
+	return shape(font, new UnicodeBuffer().addCodepoints(cps), {
+		script: "arab",
+		direction: "rtl",
+	});
+}
+
+test("visible tatweel can take an initial form before an invisible joiner", () => {
+	const result = arabic(0x621, 0x640, 0x200d);
+	expect(result.infos.map((g) => g.glyphId)).toEqual([3, 108, 4]);
+	expect(result.positions[1]!.xAdvance).toBe(250);
+	expect(getJoiningType(0x640)).toBe(ArabicJoiningType.JoinCausing);
+});
+
+test("a ZWJ blocks Arabic mark stacking while a ZWNJ permits it", () => {
+	const offset = (cp: number) => {
+		const { xOffset, yOffset } = arabic(0x622, cp, 0x64b).positions[0]!;
+		return [xOffset, yOffset];
+	};
+	expect(offset(0x200d)).toEqual([0, 0]);
+	expect(offset(0x200c)).toEqual([2, 96]);
+});
+
+test("a ZWNJ breaks Arabic joining but allows contextual backtracking", () => {
+	expect(arabic(0x62e, 0x200c, 0x647).infos[0]!.glyphId).toBe(88);
+});
+
+test("a Phags-pa ZWNJ without a base gets its own dotted circle", () => {
+	const input = new UnicodeBuffer().addCodepoints([
+		0x200d, 0x200c, 0xa840, 0x200c, 0x200c,
+	]);
+	const run = () =>
+		shape(font, input, { script: "phag" }).infos.map((g) => [
+			g.codepoint,
+			g.cluster,
+		]);
+	expect(run()).toEqual([
+		[0x200d, 0],
+		[0x25cc, 1],
+		[0x200c, 1],
+		[0xa840, 2],
+		[0x200c, 3],
+		[0x25cc, 4],
+		[0x200c, 4],
+	]);
+	input.setFlags(BufferFlags.DoNotInsertDottedCircle);
+	expect(run()).toEqual(input.codepoints.map((cp, i) => [cp, i]));
 });

@@ -504,7 +504,8 @@ function insertDottedCircles(
 
 	const beginning =
 		buffer.flags & BufferFlags.BeginningOfText && !buffer.preContext.length;
-	if (!myanmar && !indic) {
+	const phagsPa = script === "phag";
+	if (!myanmar && !indic && !phagsPa) {
 		const first = codepoints[0];
 		if (
 			!beginning ||
@@ -525,6 +526,7 @@ function insertDottedCircles(
 	// Include the position after a final kinzi prefix.
 	const end = codepoints.length + Number(myanmar);
 	let syllableStart = 0;
+	let hasBase = false;
 	for (let i = 0; i < end; i++) {
 		const cp = codepoints[i]!;
 		const previous = codepoints[i - 1] ?? 0;
@@ -544,7 +546,11 @@ function insertDottedCircles(
 			((i === 0 && beginning) ||
 				(myanmar && isMyanmar(cp)) ||
 				(indic && isIndic(cp) && getScriptTag(getScript(cp)) === script));
-		if (baseIndex >= 0 || orphan) {
+		// A ZWNJ terminates the preceding Phags-pa syllable. A standalone
+		// one is broken, even when preceded by an invisible joiner.
+		const broken = phagsPa && cp === 0x200c && !hasBase;
+		if (phagsPa && cp !== 0x200d) hasBase = cp !== 0x200c;
+		if (baseIndex >= 0 || orphan || broken) {
 			syllableStart = i;
 			const at = script === "deva" ? brokenRephStart(codepoints, i) : i;
 			if (!result) {
@@ -731,7 +737,12 @@ function prepareInput(
 			script === "DFLT")
 	)
 		input = normalizeLatin(font, buffer);
-	if (indic || script === "mymr" || buffer.flags & BufferFlags.BeginningOfText)
+	if (
+		indic ||
+		script === "mymr" ||
+		script === "phag" ||
+		buffer.flags & BufferFlags.BeginningOfText
+	)
 		input = insertDottedCircles(font, buffer, script, indic, input);
 	return input;
 }
@@ -992,7 +1003,8 @@ function preShape(
 		script === "nko " ||
 		script === "phag"
 	) {
-		setupArabicMasks(buffer.infos);
+		if (script === "phag") setupUseMasks(buffer.infos);
+		setupArabicMasks(buffer.infos, true);
 		return;
 	}
 
@@ -1096,6 +1108,17 @@ function applyGsub(
 			if (required && !bufferDigest.mayIntersect(required)) continue;
 		}
 
+		if (entry.perSyllable && infos.length > 1) {
+			applyBySyllable(
+				font,
+				buffer,
+				entry.lookup,
+				plan,
+				bufferDigest,
+				entry.featureMask,
+			);
+			continue;
+		}
 		applyGsubLookup(
 			font,
 			buffer,
@@ -1109,6 +1132,43 @@ function applyGsub(
 		if (buffer.hasPendingDeletions()) buffer.compact();
 	}
 	return bufferDigest;
+}
+
+// Keep the entire lookup, including nested substitutions, inside each
+// syllable. Reuse one scratch buffer and retain the original glyph objects.
+function applyBySyllable(
+	font: Font,
+	buffer: GlyphBuffer,
+	lookup: AnyGsubLookup,
+	plan: ShapePlan,
+	added: SetDigest,
+	mask = 0,
+): void {
+	const run = new GlyphBuffer();
+	run.clusterLevel = buffer.clusterLevel;
+	run.ligatureComponents = buffer.ligatureComponents;
+	const infos = buffer.infos;
+	const source = infos.slice();
+	// Pooled runs already own positions. Fresh runs allocate them after GSUB.
+	const positions = buffer.positions.length
+		? buffer.positions.slice()
+		: undefined;
+	buffer.positions.length = 0;
+	infos.length = 0;
+	for (let i = 0; i < source.length; ) {
+		const syllable = source[i]!.mask >>> 16;
+		do {
+			if (positions) run.positions.push(positions[i]!);
+			run.infos.push(source[i++]!);
+		} while (i < source.length && source[i]!.mask >>> 16 === syllable);
+		applyGsubLookup(font, run, lookup, plan, added, mask);
+		if (run.hasPendingDeletions()) run.compact();
+		for (const info of run.infos) infos.push(info);
+		if (positions) for (const pos of run.positions) buffer.positions.push(pos);
+		run.infos.length = 0;
+		run.positions.length = 0;
+	}
+	buffer.ligatureComponents = run.ligatureComponents;
 }
 
 function maySubstitute(
@@ -2049,7 +2109,7 @@ function matchChainingFormat2(
 	if (existing === null || (!existing && !sets)) return null;
 
 	// Every rule starts at the same preceding glyph after lookup filtering.
-	// A ZWJ may match explicitly or be skipped depending on the requested
+	// A joiner may match explicitly or be skipped depending on the requested
 	// class, so leave that decision to the individual rule.
 	const infos = buffer.infos;
 	let back = startIndex - 1;
@@ -2057,10 +2117,10 @@ function matchChainingFormat2(
 		back--;
 	const previous = back >= 0 ? infos[back] : undefined;
 	const backClass =
-		previous && previous.codepoint !== 0x200d
+		previous && !isJoiner(previous.codepoint)
 			? subtable.backtrackClassDef.get(previous.glyphId)
 			: undefined;
-	// A null class means no preceding glyph. An undefined class (ZWJ)
+	// A null class means no preceding glyph. An undefined class (joiner)
 	// requires the normal per-rule check.
 	const chainClassRuleSet =
 		existing ?? sets?.read(firstClass, previous ? backClass : null);
@@ -2169,7 +2229,7 @@ function chainingInputEnd(
 			if (lookupFlag && shouldSkipGlyph(font, info.glyphId, lookupFlag))
 				continue;
 			if (coverages[i]!.covers(info.glyphId)) i++;
-			else if (info.codepoint !== 0x200d || !isHiddenControl(font, info))
+			else if (!isJoiner(info.codepoint) || !isHiddenControl(font, info))
 				return 0;
 		}
 	}
@@ -2232,6 +2292,10 @@ function applyNestedLookups(
 			);
 		}
 	}
+}
+
+function isJoiner(cp: number): boolean {
+	return cp === 0x200c || cp === 0x200d;
 }
 
 // GPOS application
@@ -2317,6 +2381,7 @@ interface MarkAttachments {
 	indices: number[];
 	parents?: Int32Array;
 	spacing?: boolean;
+	manualBases?: Int32Array;
 }
 
 function applyGpos(
@@ -2371,7 +2436,7 @@ function applyGpos(
 			if (lastJoiner > lastBase) manualBases ??= baseIndexArray.slice();
 			if (manualBases) manualBases[i] = lastJoiner > lastBase ? -1 : lastBase;
 
-			// Hidden controls between two marks do not interrupt attachment.
+			// Keep candidates across controls until the lookup policy is known.
 			if (
 				lastMark === i - 1 ||
 				(hasIgnorables &&
@@ -2387,6 +2452,7 @@ function applyGpos(
 			lastBase = i;
 		} else if (cls === 0 || cls === GlyphClass.Base) lastBase = i;
 	}
+	if (attachments && manualBases) attachments.manualBases = manualBases;
 	if (attachments && spacingMarks && plan.direction === "ltr")
 		attachments.spacing = true;
 	const hasMarks = lastMark >= 0;
@@ -2551,6 +2617,7 @@ function applyGposLookup(
 				target,
 				attachments,
 				markDelta,
+				attachments?.manualBases === baseIndexArray,
 			);
 			break;
 		case GposLookupType.Context:
@@ -3129,6 +3196,7 @@ function applyMarkMarkPosLookup(
 	target = -1,
 	attachments?: MarkAttachments,
 	delta?: VariationDelta,
+	blockJoiner = false,
 ): void {
 	const props = lookupProps(lookup);
 	const gdef = props ? font.gdef : null;
@@ -3175,7 +3243,17 @@ function applyMarkMarkPosLookup(
 		let mark2Index = i - 1;
 		for (; mark2Index >= 0; mark2Index--) {
 			const prev = infos[mark2Index];
-			if (prev && isHiddenControl(font, prev)) continue;
+			if (prev && isHiddenControl(font, prev)) {
+				if (
+					blockJoiner &&
+					prev.codepoint === 0x200d &&
+					classOf(font, prev.glyphId, glyphClasses) !== GlyphClass.Mark
+				) {
+					mark2Index = -1;
+					break;
+				}
+				continue;
+			}
 			if (
 				!prev ||
 				((!indices || mark2Index !== i - 1) &&
@@ -3533,7 +3611,7 @@ function matchGlyphSequence(
 			pos < buffer.infos.length &&
 			(shouldSkipGlyph(font, buffer.infos[pos]?.glyphId, lookupFlag) ||
 				(context &&
-					buffer.infos[pos]!.codepoint === 0x200d &&
+					isJoiner(buffer.infos[pos]!.codepoint) &&
 					glyph !== buffer.infos[pos]!.glyphId &&
 					isHiddenControl(font, buffer.infos[pos]!)))
 		) {
@@ -3563,7 +3641,7 @@ function matchGlyphSequenceBackward(
 		while (
 			pos >= 0 &&
 			(shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag) ||
-				(infos[pos]!.codepoint === 0x200d &&
+				(isJoiner(infos[pos]!.codepoint) &&
 					glyph !== infos[pos]!.glyphId &&
 					isHiddenControl(font, infos[pos]!)))
 		) {
@@ -3616,7 +3694,7 @@ function classSequenceEnd(
 			pos < infos.length &&
 			(shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag) ||
 				(context &&
-					infos[pos]!.codepoint === 0x200d &&
+					isJoiner(infos[pos]!.codepoint) &&
 					classDef.get(infos[pos]!.glyphId) !== cls &&
 					isHiddenControl(font, infos[pos]!)))
 		) {
@@ -3647,7 +3725,7 @@ function matchClassSequenceBackward(
 		while (
 			pos >= 0 &&
 			(shouldSkipGlyph(font, infos[pos]?.glyphId, lookupFlag) ||
-				(infos[pos]!.codepoint === 0x200d &&
+				(isJoiner(infos[pos]!.codepoint) &&
 					classDef.get(infos[pos]!.glyphId) !== cls &&
 					isHiddenControl(font, infos[pos]!)))
 		) {

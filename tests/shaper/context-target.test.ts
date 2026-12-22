@@ -5,6 +5,7 @@ import {
 	GlyphBuffer,
 	shape,
 	UnicodeBuffer,
+	tag,
 } from "../../src/index.ts";
 import { LookupFlag } from "../../src/layout/structures/layout-common.ts";
 import { GsubLookupType } from "../../src/font/tables/gsub.ts";
@@ -196,7 +197,7 @@ test("ligature matching follows the font's component count and preserves long bu
 
 test("chained class rules distinguish explicit and transparent joiners after filtering", () => {
 	const font = {
-		glyphId: (cp: number) => (cp === 0x200d ? 5 : cp),
+		glyphId: (cp: number) => (cp === 0x200d || cp === 0x200c ? 5 : cp),
 		gdef: { glyphClassDef: { get: (id: number) => (id === 9 ? 3 : 1) } },
 	} as unknown as Font;
 	const classes = ClassDef.format1(1, Uint16Array.of(1, 2, 3, 4, 5));
@@ -209,6 +210,8 @@ test("chained class rules distinguish explicit and transparent joiners after fil
 	for (const [prefix, expected] of [
 		[[1, 9], 1],
 		[[1, 0x200d, 9], 2],
+		[[1, 0x200c, 9], 2],
+		[[0x200c, 9], 3],
 		[[0x200d, 9], 3],
 		[[9], undefined],
 	] as const) {
@@ -252,7 +255,9 @@ test("a chaining rule needs an input glyph at the target", () => {
 		lookaheadCoverages: [],
 		lookupRecords: [],
 	};
-	expect(__testing.matchChainingFormat3({} as Font, buffer, 0, rule, 0)).toBe(false);
+	expect(__testing.matchChainingFormat3({} as Font, buffer, 0, rule, 0)).toBe(
+		false,
+	);
 });
 
 test("chaining rules skip marks only when requested in all three sequences", () => {
@@ -403,4 +408,98 @@ test("compaction can precede positioning without creating empty slots", () => {
 	expect(buffer.infos.map((info) => info.glyphId)).toEqual([1, 3]);
 	expect(buffer.positions).toEqual([]);
 	expect(buffer.hasPendingDeletions()).toBe(false);
+});
+
+test("Phags-pa composition respects syllable boundaries and contextual alternates can cross them", () => {
+	const digest = new SetDigest();
+	digest.add(2);
+	const coverage = Coverage.format1(Uint16Array.of(2));
+	const lookup = {
+		type: GsubLookupType.ChainingContext,
+		flag: 0,
+		digest,
+		subtables: [
+			{
+				format: 3,
+				backtrackCoverages: [Coverage.format1(Uint16Array.of(1))],
+				inputCoverages: [coverage],
+				lookaheadCoverages: [],
+				lookupRecords: [{ sequenceIndex: 0, lookupListIndex: 1 }],
+			},
+		],
+	};
+	const nested = {
+		type: GsubLookupType.Single,
+		flag: 0,
+		digest,
+		subtables: [{ format: 1, coverage, deltaGlyphId: 1 }],
+	};
+	function substitute(feature: string, secondMask: number) {
+		const font = {
+			gdef: null,
+			gpos: null,
+			gsub: {
+				scriptList: {
+					scripts: [
+						{
+							scriptTag: tag("phag"),
+							script: {
+								defaultLangSys: {
+									requiredFeatureIndex: 0xffff,
+									featureIndices: [0],
+								},
+								langSysRecords: [],
+							},
+						},
+					],
+				},
+				featureList: {
+					features: [
+						{ featureTag: tag(feature), feature: { lookupListIndices: [0] } },
+					],
+				},
+				lookups: [lookup, nested],
+			},
+		} as unknown as Font;
+		const plan = createShapePlan(font, "phag", null, "ltr");
+		const buffer = new GlyphBuffer();
+		buffer.initFromCodepoints([1, 2], [0, 1], (cp) => cp);
+		buffer.infos[0]!.mask = 0;
+		buffer.infos[1]!.mask = secondMask;
+		__testing.applyGsub(font, buffer, plan);
+		return buffer.infos[1]!.glyphId;
+	}
+	for (const feature of ["ccmp", "locl"]) {
+		expect(substitute(feature, 1 << 16)).toBe(2);
+		expect(substitute(feature, 0)).toBe(3);
+	}
+	expect(substitute("calt", 1 << 16)).toBe(3);
+});
+
+test("syllable substitutions keep pooled positions aligned after a length change", () => {
+	const buffer = new GlyphBuffer();
+	buffer.initFromCodepoints([1, 2, 1], [0, 1, 2], (cp) => cp);
+	const digest = new SetDigest();
+	digest.add(1);
+	digest.add(2);
+	const lookup = {
+		type: GsubLookupType.Multiple,
+		flag: 0,
+		digest,
+		subtables: [
+			{
+				format: 1,
+				coverage: Coverage.format1(Uint16Array.of(1, 2)),
+				sequences: [[3, 4], []],
+			},
+		],
+	};
+	for (let i = 0; i < buffer.length; i++) buffer.infos[i]!.mask = i << 16;
+	const plan = {
+		gsubLookups: [{ index: 0, lookup, perSyllable: true }],
+	} as unknown as ShapePlan;
+	__testing.applyGsub({ gdef: null } as Font, buffer, plan);
+	expect(buffer.infos.map((g) => g.glyphId)).toEqual([3, 4, 3, 4]);
+	expect(buffer.positions.length).toBe(4);
+	expect(buffer.positions.every(Boolean)).toBe(true);
 });

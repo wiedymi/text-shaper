@@ -421,7 +421,11 @@ export enum ArabicFeatureMask {
 
 // Each join resolves the two adjacent letters. Transparent marks leave the
 // previous letter available, while a non-joining character breaks the connection.
-function resolveJoining(infos: GlyphInfo[], actions?: JoiningAction[]): void {
+function resolveJoining(
+	infos: GlyphInfo[],
+	actions?: JoiningAction[],
+	shapeTatweel = false,
+): void {
 	let previous = -1;
 	let canJoinNext = false;
 	let joinedBefore = false;
@@ -437,7 +441,12 @@ function resolveJoining(infos: GlyphInfo[], actions?: JoiningAction[]): void {
 	for (; i < n; i++) {
 		const info = infos[i]!;
 		if (!actions) info.mask &= 0xfffffff0;
-		const type = getJoiningTypeNumeric(info.codepoint);
+		// Tatweel has the same Unicode joining type as ZWJ, but its visible
+		// glyph can have positional variants in OpenType fonts.
+		const type =
+			shapeTatweel && info.codepoint === 0x0640
+				? JT_DUAL_JOINING
+				: getJoiningTypeNumeric(info.codepoint);
 		if (type === JT_NON_JOINING) {
 			canJoinNext = false;
 			continue;
@@ -513,6 +522,9 @@ export function getArabicFeatures(): string[] {
 }
 
 /** Apply joining forms without allocating an intermediate actions array. */
-export function setupArabicMasks(infos: GlyphInfo[]): void {
-	resolveJoining(infos);
+export function setupArabicMasks(
+	infos: GlyphInfo[],
+	shapeTatweel = false,
+): void {
+	resolveJoining(infos, undefined, shapeTatweel);
 }

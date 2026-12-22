@@ -51,6 +51,7 @@ export interface LookupEntry<T> {
 	/** Required script feature bits. Omitted for unconditional lookups. */
 	featureMask?: number;
 	joinerPolicy?: JoinerPolicy;
+	perSyllable?: boolean;
 }
 
 // Context records address the original lookup list. Resolve only the
@@ -405,6 +406,8 @@ const devaTag = tag("deva");
 const mymrTag = tag("mymr");
 const arabTag = tag("arab");
 const phagTag = tag("phag");
+const ccmpTag = tag("ccmp");
+const loclTag = tag("locl");
 const dev2Tag = tag("dev2");
 const mym2Tag = tag("mym2");
 const defaultTag = tag("DFLT");
@@ -528,6 +531,9 @@ function collectLookups(
 			substitutedLookups ?? featureRecord.feature.lookupListIndices;
 		const mask = f < 0 ? 0 : (forms?.get(featureRecord.featureTag) ?? 0);
 		const feature = featureRecord.featureTag;
+		// USE applies composition and localization within a syllable.
+		const perSyllable =
+			scriptTag === phagTag && (feature === ccmpTag || feature === loclTag);
 		const policy =
 			feature === markTag || feature === mkmkTag
 				? JoinerPolicy.Block
@@ -552,6 +558,7 @@ function collectLookups(
 				if (!lookup) continue;
 				entry = { index, lookup };
 				if (mask) entry.featureMask = mask;
+				if (perSyllable) entry.perSyllable = true;
 				entries[index] = entry;
 				result.push(entry);
 			} else if (entry.featureMask) {
@@ -559,6 +566,7 @@ function collectLookups(
 				if (mask) entry.featureMask |= mask;
 				else delete entry.featureMask;
 			}
+			if (!perSyllable && entry.perSyllable) delete entry.perSyllable;
 			if (policy !== undefined) entry.joinerPolicy = policy;
 			if (order && stage && (!order[index] || stage < order[index]!))
 				order[index] = stage;
