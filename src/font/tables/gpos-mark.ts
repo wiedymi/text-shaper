@@ -3,7 +3,7 @@ import {
 	parseCoverageAt,
 } from "../../layout/structures/coverage.ts";
 import type { VariationIndexTable } from "../../layout/structures/device.ts";
-import type { int16, uint16 } from "../../types.ts";
+import type { GlyphPosition, int16, uint16 } from "../../types.ts";
 import { type Reader, tableView } from "../binary/reader.ts";
 import type { GposLookup, VariationDelta } from "./gpos.ts";
 
@@ -143,15 +143,27 @@ function readVariation(
 		});
 }
 
-export function anchorX(anchor: Anchor, delta?: VariationDelta) {
-	return delta && anchor[xVariation]
-		? anchor.xCoordinate + delta(anchor[xVariation])
-		: anchor.xCoordinate;
+/** Apply the variation part of an attachment after its design coordinates. */
+export function adjustMarkAnchor(
+	pos: GlyphPosition,
+	base: Anchor,
+	mark: Anchor,
+	delta: VariationDelta,
+) {
+	if (base[xVariation]) pos.xOffset += delta(base[xVariation]);
+	if (mark[xVariation]) pos.xOffset -= delta(mark[xVariation]);
+	pos.yOffset += anchorYDelta(base, mark, delta);
 }
-export function anchorY(anchor: Anchor, delta?: VariationDelta) {
-	return delta && anchor[yVariation]
-		? anchor.yCoordinate + delta(anchor[yVariation])
-		: anchor.yCoordinate;
+
+export function anchorYDelta(
+	base: Anchor,
+	mark: Anchor,
+	delta: VariationDelta,
+) {
+	return (
+		(base[yVariation] ? delta(base[yVariation]) : 0) -
+		(mark[yVariation] ? delta(mark[yVariation]) : 0)
+	);
 }
 
 export function parseAnchor(reader: Reader): Anchor {

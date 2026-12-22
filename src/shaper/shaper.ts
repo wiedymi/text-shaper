@@ -41,8 +41,8 @@ import type {
 	PosLookupRecord,
 } from "../font/tables/gpos-contextual.ts";
 import {
-	anchorX,
-	anchorY,
+	adjustMarkAnchor,
+	anchorYDelta,
 	attachmentRows,
 	getMarkRecord,
 } from "../font/tables/gpos-mark.ts";
@@ -2841,7 +2841,8 @@ function applyCursivePosLookup(
 
 			const pos2 = positions[j];
 			if (pos2) {
-				pos2.yOffset = anchorY(exitAnchor, delta) - anchorY(entryAnchor, delta);
+				pos2.yOffset = exitAnchor.yCoordinate - entryAnchor.yCoordinate;
+				if (delta) pos2.yOffset += anchorYDelta(exitAnchor, entryAnchor, delta);
 			}
 
 			break;
@@ -2944,8 +2945,9 @@ function applyMarkBasePosLookup(
 			const basePos = positions[baseIndex];
 			if (!markPos || !basePos) continue;
 
-			markPos.xOffset = anchorX(baseAnchor, delta) - anchorX(markAnchor, delta);
-			markPos.yOffset = anchorY(baseAnchor, delta) - anchorY(markAnchor, delta);
+			markPos.xOffset = baseAnchor.xCoordinate - markAnchor.xCoordinate;
+			markPos.yOffset = baseAnchor.yCoordinate - markAnchor.yCoordinate;
+			if (delta) adjustMarkAnchor(markPos, baseAnchor, markAnchor, delta);
 			if (attachments?.spacing && i > baseIndex + 1) {
 				attachments.parents ??= new Int32Array(infos.length);
 				attachments.parents[i] = baseIndex + 1;
@@ -3034,8 +3036,9 @@ function applyMarkLigaturePosLookup(
 			const ligPos = positions[ligIndex];
 			if (!markPos || !ligPos) continue;
 
-			markPos.xOffset = anchorX(ligAnchor, delta) - anchorX(markAnchor, delta);
-			markPos.yOffset = anchorY(ligAnchor, delta) - anchorY(markAnchor, delta);
+			markPos.xOffset = ligAnchor.xCoordinate - markAnchor.xCoordinate;
+			markPos.yOffset = ligAnchor.yCoordinate - markAnchor.yCoordinate;
+			if (delta) adjustMarkAnchor(markPos, ligAnchor, markAnchor, delta);
 			if (attachments?.spacing && i > ligIndex + 1) {
 				attachments.parents ??= new Int32Array(infos.length);
 				attachments.parents[i] = ligIndex + 1;
@@ -3168,10 +3171,9 @@ function applyMarkMarkPosLookup(
 			const mark2Pos = positions[mark2Index];
 			if (!mark1Pos || !mark2Pos) continue;
 
-			mark1Pos.xOffset =
-				anchorX(mark2Anchor, delta) - anchorX(mark1Anchor, delta);
-			mark1Pos.yOffset =
-				anchorY(mark2Anchor, delta) - anchorY(mark1Anchor, delta);
+			mark1Pos.xOffset = mark2Anchor.xCoordinate - mark1Anchor.xCoordinate;
+			mark1Pos.yOffset = mark2Anchor.yCoordinate - mark1Anchor.yCoordinate;
+			if (delta) adjustMarkAnchor(mark1Pos, mark2Anchor, mark1Anchor, delta);
 			if (attachments) {
 				attachments.parents ??= new Int32Array(infos.length);
 				attachments.parents[i] = mark2Index + 1;
