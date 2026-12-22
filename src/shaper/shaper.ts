@@ -401,9 +401,18 @@ function isIndicScript(script: string): boolean {
 
 // Sort only the marks used by this script. Scanning each inverted run
 // once per class preserves equal-class order and bounds work on long runs.
-function signClass(cp: number, myanmar: boolean): number {
-	if (myanmar)
-		return cp === 0x1037 ? 7 : cp === 0x1039 || cp === 0x103a ? 9 : 0;
+function arabicSignClass(cp: number): number {
+	// Only shaping gives shadda priority over the short vowels.
+	if (cp >= 0x64b && cp <= 0x650) return cp - 0x64b + 28;
+	if (cp === 0x651) return 27;
+	return cp === 0x652 ? 34 : cp === 0x670 ? 35 : 0;
+}
+
+function myanmarSignClass(cp: number): number {
+	return cp === 0x1037 ? 7 : cp === 0x1039 || cp === 0x103a ? 9 : 0;
+}
+
+function devanagariSignClass(cp: number): number {
 	if (cp === 0x93c) return 7;
 	if (cp === 0x94d) return 9;
 	return cp >= 0x951 && cp <= 0x954 ? getCombiningClass(cp) : 0;
@@ -411,31 +420,43 @@ function signClass(cp: number, myanmar: boolean): number {
 
 function orderCombiningSigns(
 	buffer: UnicodeBuffer,
-	myanmar: boolean,
+	signClass: (cp: number) => number,
 ): Pick<UnicodeBuffer, "codepoints" | "clusters"> {
 	const { codepoints, clusters } = buffer;
 	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
 	let start = 0,
 		prev = 0;
 	for (let i = 0; i < codepoints.length; i++) {
-		const rank = signClass(codepoints[i]!, myanmar);
+		const rank = signClass(codepoints[i]!);
 		if (!rank) start = i + 1;
 		else if (rank < prev) {
 			let end = i + 1;
-			while (end < codepoints.length && signClass(codepoints[end]!, myanmar))
-				end++;
+			while (end < codepoints.length && signClass(codepoints[end]!)) end++;
 			result ??= { codepoints: codepoints.slice(), clusters: clusters.slice() };
 			let at = start;
-			for (const value of [7, 9, 220, 230]) {
+			const classes =
+				signClass === arabicSignClass
+					? [27, 28, 29, 30, 31, 32, 33, 34, 35]
+					: [7, 9, 220, 230];
+			for (const value of classes) {
 				for (let j = start; j < end; j++) {
-					if (signClass(codepoints[j]!, myanmar) !== value) continue;
+					if (signClass(codepoints[j]!) !== value) continue;
 					result.codepoints[at] = codepoints[j]!;
-					result.clusters[at++] =
-						clusters[
-							buffer.clusterLevel === ClusterLevel.Characters ? j : start
-						]!;
+					result.clusters[at++] = j;
 				}
 				if (at === end) break;
+			}
+			// Source indices identify the smallest spans that crossed. Only
+			// monotone levels merge them. Keep unrelated marks independent.
+			let last = start;
+			for (let j = start; j < end; j++) {
+				const source = result.clusters[j]!;
+				last = Math.max(last, source);
+				result.clusters[j] =
+					clusters[
+						buffer.clusterLevel === ClusterLevel.Characters ? source : start
+					]!;
+				if (j === last) start = j + 1;
 			}
 			i = end - 1;
 			start = end;
@@ -669,8 +690,12 @@ function prepareInput(
 	let input: Pick<UnicodeBuffer, "codepoints" | "clusters"> = buffer;
 	if (script === "thai" || script === "lao ") input = preprocessThaiLao(buffer);
 	else if (script === "sinh") input = preprocessSinhala(buffer);
-	else if (script === "mymr" || script === "deva")
-		input = orderCombiningSigns(buffer, script === "mymr");
+	else if (script === "arab")
+		input = orderCombiningSigns(buffer, arabicSignClass);
+	else if (script === "mymr")
+		input = orderCombiningSigns(buffer, myanmarSignClass);
+	else if (script === "deva")
+		input = orderCombiningSigns(buffer, devanagariSignClass);
 	else if (script === "khmr")
 		input = preprocessKhmer(
 			buffer,
@@ -1676,6 +1701,7 @@ function applyChainingContextSubstLookup(
 			: all;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
+			let inputEnd = i + 1;
 			let lookupRecords: SequenceLookupRecord[] | null = null;
 
 			if (subtable.format === 1) {
@@ -1683,9 +1709,9 @@ function applyChainingContextSubstLookup(
 			} else if (subtable.format === 2) {
 				lookupRecords = matchChainingFormat2(font, buffer, i, subtable, props);
 			} else if (subtable.format === 3) {
-				if (matchChainingFormat3(font, buffer, i, subtable, props)) {
-					lookupRecords = subtable.lookupRecords;
-				}
+				inputEnd = chainingInputEnd(font, buffer, i, subtable, props);
+				if (!inputEnd) continue;
+				lookupRecords = subtable.lookupRecords;
 			}
 
 			if (lookupRecords) {
@@ -1700,9 +1726,9 @@ function applyChainingContextSubstLookup(
 					props,
 					featureMask,
 				);
-				if (infos.length > before) {
-					i += infos.length - before;
-				}
+				// A match consumes its input even if a nested lookup does nothing.
+				// Expansion adds slots. Deleted glyphs stay in place until compaction.
+				i = inputEnd - 1 + (infos.length - before);
 				break;
 			}
 		}
@@ -2057,20 +2083,26 @@ function matchChainingFormat2(
 	return null;
 }
 
-/** Match Chaining Context Format 3 - coverage-based */
 function matchChainingFormat3(
+	...args: Parameters<typeof chainingInputEnd>
+): boolean {
+	return chainingInputEnd(...args) !== 0;
+}
+
+/** Return the exclusive input end on a match, or zero. Lookahead is not consumed. */
+function chainingInputEnd(
 	font: Font,
 	buffer: GlyphBuffer,
 	startIndex: number,
 	subtable: ChainingContextFormat3,
 	lookupFlag: number,
-): boolean {
+): number {
 	const infos = buffer.infos;
 	// Both GSUB and GPOS already filtered the target. Only subsequent
 	// inputs can skip glyphs or belong to a different ligature component.
 	const inputCoverages = subtable.inputCoverages;
 	const first = infos[startIndex];
-	if (!first || !inputCoverages[0]?.covers(first.glyphId)) return false;
+	if (!first || !inputCoverages[0]?.covers(first.glyphId)) return 0;
 	let inputPos = startIndex + 1;
 	for (let i = 1; i < inputCoverages.length; i++) {
 		while (
@@ -2084,7 +2116,7 @@ function matchChainingFormat3(
 			!inputCoverages[i]!.covers(infos[inputPos]!.glyphId) ||
 			!sameInputComponent(buffer, startIndex, inputPos)
 		)
-			return false;
+			return 0;
 		inputPos++;
 	}
 
@@ -2103,8 +2135,8 @@ function matchChainingFormat3(
 		) {
 			backtrackPos--;
 		}
-		if (backtrackPos < 0) return false;
-		if (!coverage.covers(infos[backtrackPos]!.glyphId)) return false;
+		if (backtrackPos < 0) return 0;
+		if (!coverage.covers(infos[backtrackPos]!.glyphId)) return 0;
 		backtrackPos--;
 	}
 
@@ -2123,12 +2155,12 @@ function matchChainingFormat3(
 		) {
 			lookaheadPos++;
 		}
-		if (lookaheadPos >= infos.length) return false;
-		if (!coverage.covers(infos[lookaheadPos]!.glyphId)) return false;
+		if (lookaheadPos >= infos.length) return 0;
+		if (!coverage.covers(infos[lookaheadPos]!.glyphId)) return 0;
 		lookaheadPos++;
 	}
 
-	return true;
+	return inputPos;
 }
 
 function applyNestedLookups(
@@ -3317,6 +3349,7 @@ function applyChainingContextPosLookup(
 			: all;
 		for (let s = 0; s < subtables.length; s++) {
 			const subtable = subtables[s]!;
+			let inputEnd = i + 1;
 			let lookupRecords: PosLookupRecord[] | null = null;
 
 			if (subtable.format === 1) {
@@ -3324,9 +3357,9 @@ function applyChainingContextPosLookup(
 			} else if (subtable.format === 2) {
 				lookupRecords = matchChainingFormat2(font, buffer, i, subtable, props);
 			} else if (subtable.format === 3) {
-				if (matchChainingFormat3(font, buffer, i, subtable, props)) {
-					lookupRecords = subtable.lookupRecords;
-				}
+				inputEnd = chainingInputEnd(font, buffer, i, subtable, props);
+				if (!inputEnd) continue;
+				lookupRecords = subtable.lookupRecords;
 			}
 
 			if (lookupRecords) {
@@ -3344,6 +3377,7 @@ function applyChainingContextPosLookup(
 					attachments,
 					markDelta,
 				);
+				i = inputEnd - 1;
 				break;
 			}
 		}
