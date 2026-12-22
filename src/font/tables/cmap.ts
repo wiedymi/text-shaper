@@ -198,8 +198,8 @@ function parseCmapFormat0(reader: Reader): CmapFormat0 {
 }
 
 // All code points share one on-demand index. The low 11 bits select a
-// slot. A zero key means empty. Store glyph + 1 in 17 bits so a missing
-// glyph, glyph zero and glyph 0xffff remain distinct.
+// slot. A zero key means empty. Bit 16 distinguishes a mapped glyph zero
+// from a missing glyph. The low 16 bits hold the unmodified glyph ID.
 const slotBits = 11;
 const slotCount = 1 << slotBits;
 // Short runs can search the packed data without allocating an 8 KiB index.
@@ -218,7 +218,7 @@ function cacheLookup(search: (cp: number) => GlyphId | undefined) {
 		remaining: 16,
 		search,
 		lookup(cp: number): GlyphId | undefined {
-			return lookupCached(cache, cp);
+			return lookupCached(cache, cp, undefined);
 		},
 		// Public arrays allow edits to cached hits and gaps alike.
 		disable() {
@@ -235,24 +235,26 @@ export function getLookupCache(table: CmapSubtable & Partial<Indexed>) {
 	return cache && cache.lookup === table.lookup ? cache : null;
 }
 
-export function lookupCached(
+// A subtable lookup reports gaps as undefined. Shaping needs glyph zero.
+export function lookupCached<T extends 0 | undefined>(
 	cache: LookupCache,
 	cp: number,
-): GlyphId | undefined {
+	missing: T,
+): GlyphId | T {
 	const slot = cp & (slotCount - 1);
 	const entry = cache.entries[slot]!;
 	// Rebuild the full key so a fractional or oversized input cannot
 	// alias a cached code point. An empty slot decodes to a negative key.
 	const cachedKey = (entry >>> 17) - 1;
 	if (((cachedKey << slotBits) | slot) === cp) {
-		const stored = (entry & 0x1ffff) - 1;
-		return stored < 0 ? undefined : stored;
+		return entry & 0x10000 ? entry & 0xffff : missing;
 	}
-	if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return undefined;
-	return lookupMiss(cache, cp, slot);
+	return lookupMiss(cache, cp) ?? missing;
 }
 
-function lookupMiss(cache: LookupCache, cp: number, slot: number) {
+function lookupMiss(cache: LookupCache, cp: number) {
+	if (!Number.isInteger(cp) || cp < 0 || cp > 0x10ffff) return undefined;
+	const slot = cp & (slotCount - 1);
 	const key = (cp >>> slotBits) + 1;
 	const glyph = cache.search(cp);
 	// Zero means the index is private. A negative count disables caching
@@ -263,7 +265,8 @@ function lookupMiss(cache: LookupCache, cp: number, slot: number) {
 	}
 	// Format 12 may produce a value outside the 16-bit glyph space.
 	if (glyph === undefined || (glyph >= 0 && glyph <= 0xffff))
-		cache.entries[slot] = (key << 17) | (glyph === undefined ? 0 : glyph + 1);
+		cache.entries[slot] =
+			(key << 17) | (glyph === undefined ? 0 : 0x10000 | glyph);
 	return glyph;
 }
 

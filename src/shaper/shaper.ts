@@ -693,7 +693,7 @@ function mapPooled(
 	let mayHaveSelectors = false;
 	buffer.initFromCodepoints(codepoints, clusters, (cp) => {
 		if (cp >= 0xfe00) mayHaveSelectors = true;
-		return lookupCached(cache, cp) ?? 0;
+		return lookupCached(cache, cp, 0);
 	});
 	return mayHaveSelectors;
 }
@@ -713,12 +713,13 @@ function mapFresh(
 	for (let i = 0; i < length; i++) {
 		const cp = input.codepoints[i]!;
 		if (cp >= 0xfe00) mayHaveSelectors = true;
+		const glyphId = cache
+			? lookupCached(cache, cp, 0)
+			: cmap
+				? (cmap.lookup(cp) ?? 0)
+				: font.glyphId(cp);
 		infos[i] = {
-			glyphId: cache
-				? (lookupCached(cache, cp) ?? 0)
-				: cmap
-					? (cmap.lookup(cp) ?? 0)
-					: font.glyphId(cp),
+			glyphId,
 			cluster: input.clusters[i]!,
 			mask: 0xffffffff,
 			codepoint: cp,
