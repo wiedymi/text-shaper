@@ -2443,3 +2443,17 @@ test("format 4 snapshots unaligned bytes and bounds incomplete glyphs", () => {
 		expect(table.startCodes[0]).toBe(65);
 	}
 });
+
+test("standalone cmap parsing respects the supplied length and preserves the cursor", () => {
+	const data = new DataView(new ArrayBuffer(19), 1);
+	data.setUint16(2, 1);
+	data.setUint32(4, 0x00030001);
+	data.setUint32(8, 12);
+	data.setUint16(12, 99); // Unsupported subtable immediately after the header.
+	const reader = new Reader(data);
+	reader.seek(3);
+	expect(() => parseCmap(reader, 12)).toThrow();
+	expect(reader.offset).toBe(3);
+	expect(parseCmap(reader, 14).bestSubtable).toBeNull();
+	expect(reader.offset).toBe(3);
+});

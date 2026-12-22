@@ -15,7 +15,7 @@ import {
 	executeCffCharString,
 } from "./tables/cff-charstring.ts";
 import { type Cff2Table, parseCff2 } from "./tables/cff2.ts";
-import { type CmapTable, getGlyphId, parseCmap } from "./tables/cmap.ts";
+import { type CmapTable, getGlyphId, readCmap } from "./tables/cmap.ts";
 import { type ColrTable, parseColr } from "./tables/colr.ts";
 import { type CpalTable, parseCpal } from "./tables/cpal.ts";
 import { type FeatTable, parseFeat } from "./tables/feat.ts";
@@ -408,10 +408,9 @@ export class Font {
 
 	get cmap(): CmapTable {
 		if (!this._cmap) {
-			const record = this.getTableRecord(Tags.cmap);
 			const reader = this.getTableReader(Tags.cmap);
-			if (!reader || !record) throw new Error("Missing required 'cmap' table");
-			this._cmap = parseCmap(reader, record.length);
+			if (!reader) throw new Error("Missing required 'cmap' table");
+			this._cmap = readCmap(reader);
 		}
 		return this._cmap;
 	}
@@ -874,7 +873,7 @@ export class Font {
 		const count = this.hhea.numberOfHMetrics;
 		if (!count) return null;
 		const length = checkedHmtxLength(reader, count, this.numGlyphs);
-		const bytes = reader.bytes(length).slice();
+		const bytes = reader.uint8Array(length);
 		this._packedHmtx = { data: new DataView(bytes.buffer), count };
 		return this._packedHmtx;
 	}

@@ -90,7 +90,11 @@ export interface CmapTable {
 }
 
 export function parseCmap(reader: Reader, tableLength: number): CmapTable {
-	reader = reader.slice(0, Math.min(tableLength, reader.length));
+	return readCmap(reader.slice(0, Math.min(tableLength, reader.length)));
+}
+
+// Font supplies a fresh reader already bounded to the cmap directory entry.
+export function readCmap(reader: Reader): CmapTable {
 	reader.ensureRemaining(4);
 	const version = reader.uint16();
 	const numTables = reader.uint16();
@@ -395,7 +399,7 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 & Indexed {
 	// Preserve the original bytes in case the caller reuses the font buffer.
 	// Search the packed groups until the public mutable array is requested.
 	let data: DataView | CmapFormat12["groups"] = new DataView(
-		reader.bytes(count * 12).slice().buffer,
+		reader.uint8Array(count * 12).buffer,
 	);
 	function search(cp: number): GlyphId | undefined {
 		let low = 0;

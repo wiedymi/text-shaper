@@ -23,8 +23,7 @@ export class Reader {
 	private pos: number;
 
 	constructor(buffer: ArrayBuffer | DataView, offset = 0, length?: number) {
-		// The view ends at the table boundary. Slices that end there share it.
-		// Keep positions relative to the supplied DataView, even at odd offsets.
+		// Keep positions relative to the supplied view, including odd offsets.
 		const view = buffer instanceof DataView ? buffer : new DataView(buffer);
 		if (!Number.isInteger(offset) || offset < 0 || offset > view.byteLength)
 			throw new RangeError("Invalid reader offset");
@@ -33,10 +32,9 @@ export class Reader {
 			const end = offset + length;
 			if (!Number.isInteger(length) || length < 0 || end > view.byteLength)
 				throw new RangeError("Invalid font table length");
-			this.data =
-				end === view.byteLength
-					? view
-					: new DataView(view.buffer, view.byteOffset, end);
+			// Even when the table ends at the current end of the buffer, a
+			// length-tracking view could later grow beyond the declared table.
+			this.data = new DataView(view.buffer, view.byteOffset, end);
 		}
 		this.start = offset;
 		this.pos = offset;
@@ -206,7 +204,7 @@ export class Reader {
 	}
 
 	uint8Array(count: number): Uint8Array {
-		return this.bytes(count).slice();
+		return new Uint8Array(this.bytes(count));
 	}
 
 	// OpenType feature and lookup indices use writable number arrays.

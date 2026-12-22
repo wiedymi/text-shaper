@@ -438,3 +438,50 @@ test("word arrays preserve signed bits, tails and slice boundaries", () => {
 		}
 	}
 });
+
+test("explicit table lengths stay fixed when a font buffer grows", () => {
+	const bytes = new ArrayBuffer(4, { maxByteLength: 12 });
+	const view = new DataView(bytes, 1);
+	const root = new Reader(view);
+	const table = root.slice(1, 2);
+	const tail = table.sliceFrom(1);
+	const empty = new Reader(bytes, 4, 0);
+	bytes.resize(12);
+	new Uint8Array(bytes)[4] = 99;
+	expect(root.length).toBe(11);
+	expect(table.length).toBe(2);
+	expect(tail.length).toBe(1);
+	expect(() => empty.uint8()).toThrow();
+	expect(() => table.uint24()).toThrow();
+	expect(() => table.slice(1, 2)).toThrow();
+	expect(() => tail.uint16Array(1)).toThrow();
+	expect(() => tail.bytes(2)).toThrow();
+	expect(tail.offset).toBe(0);
+	expect(root.readAt(3, (r) => r.uint8())).toBe(99);
+});
+
+test("a truncated table can be read again after its buffer regrows", () => {
+	const bytes = new ArrayBuffer(8, { maxByteLength: 12 });
+	const table = new Reader(bytes, 2, 4);
+	const nested = table.sliceFrom(1);
+	bytes.resize(5);
+	expect(() => nested.uint8()).toThrow();
+	expect(nested.offset).toBe(0);
+	bytes.resize(10);
+	expect(nested.length).toBe(3);
+	expect(nested.uint24()).toBe(0);
+	expect(() => nested.uint8()).toThrow();
+});
+
+test("byte snapshots copy only the requested range of a nested view", () => {
+	const bytes = new Uint8Array([9, 8, 7, 6, 5, 4, 3]);
+	const reader = new Reader(new DataView(bytes.buffer, 1, 5)).slice(1, 3);
+	reader.skip(1);
+	const copy = reader.uint8Array(2);
+	expect(copy.buffer.byteLength).toBe(2);
+	expect(reader.remaining).toBe(0);
+	bytes[3] = 10;
+	expect([...copy]).toEqual([6, 5]);
+	copy[1] = 11;
+	expect(bytes[4]).toBe(5);
+});
