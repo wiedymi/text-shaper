@@ -1099,3 +1099,45 @@ describe("shape plan", () => {
 		});
 	});
 });
+
+test("language plans stay distinct when a single cached plan becomes a map", () => {
+	const font = { gsub: null, gpos: null } as Font;
+	const get = (
+		script: string,
+		language: string | null,
+		direction: "ltr" | "rtl" = "ltr",
+	) => getOrCreateShapePlan(font, script, language, direction);
+	const first = get("latn", "ENG ");
+	expect(get("latn", "ENG ")).toBe(first);
+	expect(() => get("latn", "TOO LONG")).toThrow();
+	expect(get("latn", "ENG ")).toBe(first);
+
+	const plans = [
+		first,
+		get("latn", "ENG ", "rtl"),
+		get("latn", "ENG"),
+		get("latn", null),
+		get("latn", null, "rtl"),
+		get("latn", "|"),
+		get("+a:b", "-|,"),
+		get("+a:b", "-|,", "rtl"),
+		get("lat", "nENG"),
+		getOrCreateShapePlan(font, "latn", "ENG ", "ltr", [feature("kern", false)]),
+	];
+	expect(new Set(plans).size).toBe(plans.length);
+	expect(get("latn", "ENG ")).toBe(first);
+	expect(get("latn", "")).toBe(plans[3]!);
+	expect(get("+a:b", "-|,", "rtl")).toBe(plans[7]!);
+});
+
+test("reading the first plan does not change eviction order after promotion", () => {
+	const font = { gsub: null, gpos: null } as Font;
+	const get = (i: number) =>
+		getOrCreateShapePlan(font, "latn", String(i), "ltr");
+	const plans = Array.from({ length: 64 }, (_, i) => get(i));
+	expect(get(0)).toBe(plans[0]!);
+	get(64);
+	expect(get(1)).toBe(plans[1]!);
+	expect(get(0)).not.toBe(plans[0]!);
+	expect(get(1)).not.toBe(plans[1]!);
+});

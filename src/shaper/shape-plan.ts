@@ -25,8 +25,9 @@ import { MyanmarFeatureMask } from "./complex/myanmar.ts";
 import { getSyriacFeatures, usesSyriac } from "./complex/syriac.ts";
 import { getTibetanFeatures, usesTibetan } from "./complex/tibetan.ts";
 
-/** Shape plan cache for reusing computed plans */
-const shapePlanCache = new WeakMap<Font, Map<string, ShapePlan>>();
+// Keep one plan inline until the font needs another combination of settings.
+type PlanCache = { key: string; plan: ShapePlan } | Map<string, ShapePlan>;
+const shapePlanCache = new WeakMap<Font, PlanCache>();
 
 /** Maximum cache size per font */
 const MAX_CACHE_SIZE = 64;
@@ -213,9 +214,15 @@ function getCacheKey(
 	userFeatures: ShapeFeature[],
 	axisCoords: number[] | null,
 ): string {
-	// Only default plans have four- or five-character keys.
-	if (!language && script.length === 4 && !userFeatures.length && !axisCoords)
-		return direction === "ltr" ? script : `${script}|`;
+	// With a fixed-width script, the language needs no length field.
+	// These keys have at least six characters and start with a sign.
+	// Script-only keys have four or five. Framed keys start with a digit.
+	if (script.length === 4 && !userFeatures.length && !axisCoords) {
+		if (!language) return direction === "ltr" ? script : `${script}|`;
+		return direction === "ltr"
+			? `+${script}${language}`
+			: `-${script}${language}`;
+	}
 
 	// Tags can contain separators. Frame the two strings by length, then
 	// keep feature tags numeric and in order because the last setting wins.
@@ -254,20 +261,12 @@ export function getOrCreateShapePlan(
 		axisCoords,
 	);
 
-	// Get or create font's cache map
-	let fontCache = shapePlanCache.get(font);
-	if (!fontCache) {
-		fontCache = new Map();
-		shapePlanCache.set(font, fontCache);
-	}
+	const cache = shapePlanCache.get(font);
+	if (cache instanceof Map) {
+		const hit = cache.get(cacheKey);
+		if (hit) return hit;
+	} else if (cache?.key === cacheKey) return cache.plan;
 
-	// Check cache
-	const cached = fontCache.get(cacheKey);
-	if (cached) {
-		return cached;
-	}
-
-	// Create new plan
 	const plan = createShapePlanInternal(
 		font,
 		script,
@@ -277,15 +276,21 @@ export function getOrCreateShapePlan(
 		axisCoords,
 	);
 
-	// Evict if cache is too large
-	if (fontCache.size >= MAX_CACHE_SIZE) {
-		const firstKey = fontCache.keys().next().value;
-		if (firstKey !== undefined) {
-			fontCache.delete(firstKey);
+	if (!cache) {
+		shapePlanCache.set(font, { key: cacheKey, plan });
+	} else if (cache instanceof Map) {
+		if (cache.size >= MAX_CACHE_SIZE) {
+			const oldest = cache.keys().next().value;
+			if (oldest !== undefined) cache.delete(oldest);
 		}
+		cache.set(cacheKey, plan);
+	} else {
+		// Preserve the original insertion order for eviction.
+		const plans = new Map<string, ShapePlan>();
+		plans.set(cache.key, cache.plan);
+		plans.set(cacheKey, plan);
+		shapePlanCache.set(font, plans);
 	}
-
-	fontCache.set(cacheKey, plan);
 	return plan;
 }
 
