@@ -462,7 +462,9 @@ export function parseLayoutTable<T extends object>(
 	const scriptList = layoutScripts(reader.sliceFrom(scriptOffset));
 	const featureList = layoutFeatures(reader.sliceFrom(featureOffset));
 	const list = reader.sliceFrom(lookupOffset);
-	const offsets = list.uint16List(list.uint16());
+	// Some fonts omit an empty lookup list. At offset zero the version
+	// field would otherwise be interpreted as a lookup count.
+	const offsets = lookupOffset ? list.uint16List(list.uint16()) : [];
 	for (let i = 0; i < offsets.length; i++) {
 		const offset = offsets[i]!;
 		// Every lookup has a type, flags and subtable count.

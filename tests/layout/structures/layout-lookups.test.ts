@@ -53,3 +53,25 @@ test("a copy of a decoded table can override the lookup array independently", ()
 	expect(layoutLookups(copy).length).toBe(0);
 	expect(layoutLookups(table).get(0)).toBe(first);
 });
+
+for (const [name, parse] of [
+	["GSUB", parseGsub],
+	["GPOS", parseGpos],
+] as const) {
+	test(`${name} treats a zero lookup list offset as an empty list`, () => {
+		// A default script, no features and no lookup directory.
+		const words = [
+			1, 0, 10, 28, 0, 1, 0x4446, 0x4c54, 8, 4, 0, 0, 0xffff, 0, 0,
+		];
+		const data = new DataView(new ArrayBuffer(words.length * 2));
+		words.forEach((value, i) => data.setUint16(i * 2, value));
+		const table = parse(new Reader(data));
+		expect(table.scriptList.scripts).toHaveLength(1);
+		expect(table.featureList.features).toEqual([]);
+		expect(table.lookups).toEqual([]);
+		expect(table.lookups).toBe(table.lookups);
+
+		data.setUint16(8, data.byteLength - 1);
+		expect(() => parse(new Reader(data))).toThrow();
+	});
+}
