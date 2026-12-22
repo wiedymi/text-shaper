@@ -152,16 +152,30 @@ const lazy = Symbol("subtables");
 type Slots<S> = {
 	digest: SetDigest;
 	[lastInput]?: SetDigest;
-	[lazy]: (() => S[]) | S[];
+	[lazy]:
+		| S[]
+		| {
+				reader: Reader | null;
+				parse: (reader: Reader, offsets: number[]) => S[];
+				offsets: number[] | null;
+				value: S[] | null;
+		  };
 };
 const descriptor = {
 	configurable: true,
 	enumerable: true,
 	get<S>(this: Slots<S>) {
 		const current = this[lazy];
-		if (typeof current !== "function") return current;
-		const tables = current();
-		this[lazy] = tables;
+		if (Array.isArray(current)) return current;
+		if (current.value) return current.value;
+		const tables = current.parse(current.reader!, current.offsets!);
+		// Publish only after a successful parse so failed reads can retry.
+		// A frozen lookup cannot replace its slot, but can release the reader.
+		if (Object.isFrozen(this)) {
+			current.reader = null;
+			current.offsets = null;
+			current.value = tables;
+		} else this[lazy] = tables;
 		return tables;
 	},
 	set<S>(this: Slots<S>, value: S[]) {
@@ -198,7 +212,7 @@ export function createLookup<T extends number, S>(
 		kind === SubtableFormats.Context
 			? inputDigest(reader, offsets, kind, true)
 			: undefined;
-	slots[lazy] = parse.bind(undefined, reader, offsets);
+	slots[lazy] = { reader, offsets, parse, value: null };
 	return Object.defineProperty(
 		lookup,
 		"subtables",

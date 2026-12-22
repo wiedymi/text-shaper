@@ -342,6 +342,7 @@ export function getFeature(
 const lookupList = Symbol("lookupList");
 
 interface LookupList<T> {
+	visible?: T[];
 	length: number;
 	get(index: number): T | null | undefined;
 }
@@ -350,15 +351,61 @@ export function layoutLookups<T>(table: {
 	lookups: T[];
 	[lookupList]?: LookupList<T>;
 }): LookupList<T> {
-	return (
-		table[lookupList] ?? {
-			length: table.lookups.length,
-			get: (index) => table.lookups[index],
-		}
-	);
+	// A spread copy can replace the public array while carrying the original
+	// symbol. Never dispatch through a different table's cached records.
+	const index = table[lookupList];
+	if (index && (!index.visible || index.visible === table.lookups))
+		return index;
+	return {
+		length: table.lookups.length,
+		get: (index) => table.lookups[index],
+	};
 }
 
-export function parseLayoutTable<T>(
+// A numeric slot is a validated offset. Decoded lookups replace their own
+// offsets, including null for unsupported lookup types.
+class LookupIndex<T extends object> {
+	visible?: T[];
+
+	constructor(
+		private slots: (number | T | null)[],
+		private readonly list: Reader,
+		private readonly parse: (reader: Reader) => T | null,
+	) {}
+
+	get length() {
+		return this.slots.length;
+	}
+
+	get(index: number) {
+		const slot = this.slots[index];
+		if (typeof slot !== "number") return slot;
+		const lookup = this.parse(this.list.sliceFrom(slot));
+		this.slots[index] = lookup;
+		return lookup;
+	}
+
+	all(): T[] {
+		if (this.visible) return this.visible;
+		// Share the decoded array unless a missing lookup would shift file
+		// indices. At the first gap all preceding slots are decoded objects.
+		let filtered: T[] | undefined;
+		for (let i = 0; i < this.slots.length; i++) {
+			const lookup = this.get(i);
+			if (!lookup) filtered ??= this.slots.slice(0, i) as T[];
+			else filtered?.push(lookup);
+		}
+		this.visible = filtered ?? (this.slots as T[]);
+		return this.visible;
+	}
+
+	replace(values: T[]) {
+		this.slots = values;
+		this.visible = values;
+	}
+}
+
+export function parseLayoutTable<T extends object>(
 	reader: Reader,
 	parse: (reader: Reader) => T | null,
 ) {
@@ -379,37 +426,18 @@ export function parseLayoutTable<T>(
 		if (offset + 6 > list.length)
 			throw new RangeError("Truncated lookup header");
 	}
-	const cache = new Array<T | null>(offsets.length);
-	const indexed = {
-		length: offsets.length,
-		get(index: number) {
-			const offset = offsets[index];
-			if (offset === undefined) return;
-			if (cache[index] === undefined)
-				cache[index] = parse(list.sliceFrom(offset));
-			return cache[index];
-		},
-	};
-	let all: T[] | undefined;
+	const indexed = new LookupIndex(offsets, list, parse);
 	const table = {
 		version: { major, minor },
 		scriptList,
 		featureList,
-		[lookupList]: indexed as LookupList<T> | undefined,
+		// Keep lazy writes inside the index, even when the table is frozen.
+		[lookupList]: indexed,
 		get lookups() {
-			if (all) return all;
-			const result: T[] = [];
-			for (let i = 0; i < indexed.length; i++) {
-				const lookup = indexed.get(i);
-				if (lookup) result.push(lookup);
-			}
-			all = result;
-			if (all.length === indexed.length) this[lookupList] = undefined;
-			return all;
+			return indexed.all();
 		},
 		set lookups(values: T[]) {
-			all = values;
-			this[lookupList] = undefined;
+			indexed.replace(values);
 		},
 	};
 	if (variationOffset >= 14 && variationOffset + 8 <= reader.length) {
