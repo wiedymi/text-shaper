@@ -38,7 +38,7 @@ import type {
 	ContextPosLookup,
 	PosLookupRecord,
 } from "../font/tables/gpos-contextual.ts";
-import { attachmentRows } from "../font/tables/gpos-mark.ts";
+import { attachmentRows, getMarkRecord } from "../font/tables/gpos-mark.ts";
 import {
 	type AlternateSubstLookup,
 	type AnyGsubLookup,
@@ -2886,7 +2886,7 @@ function applyMarkBasePosLookup(
 
 			if (baseCoverageIndex === null) continue;
 
-			const markRecord = subtable.markArray.markRecords[markCoverageIndex];
+			const markRecord = getMarkRecord(subtable.markArray, markCoverageIndex);
 			const matrix = subtable[attachmentRows];
 			const baseRecord = matrix
 				? (matrix.rows[baseCoverageIndex] ?? matrix.read(baseCoverageIndex))
@@ -2971,7 +2971,7 @@ function applyMarkLigaturePosLookup(
 
 			if (ligCoverageIndex === null) continue;
 
-			const markRecord = subtable.markArray.markRecords[markCoverageIndex];
+			const markRecord = getMarkRecord(subtable.markArray, markCoverageIndex);
 			const matrix = subtable[attachmentRows];
 			const ligAttach = matrix
 				? (matrix.rows[ligCoverageIndex] ?? matrix.read(ligCoverageIndex))
@@ -3107,7 +3107,10 @@ function applyMarkMarkPosLookup(
 
 			if (mark2CoverageIndex === null) continue;
 
-			const mark1Record = subtable.mark1Array.markRecords[mark1CoverageIndex];
+			const mark1Record = getMarkRecord(
+				subtable.mark1Array,
+				mark1CoverageIndex,
+			);
 			const matrix = subtable[attachmentRows];
 			const mark2Record = matrix
 				? (matrix.rows[mark2CoverageIndex] ?? matrix.read(mark2CoverageIndex))
