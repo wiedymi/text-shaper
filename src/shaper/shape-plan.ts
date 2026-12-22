@@ -12,7 +12,7 @@ import {
 	layoutLookups,
 } from "../layout/structures/layout-common.ts";
 import type { Tag, uint16 } from "../types.ts";
-import { tag } from "../types.ts";
+import { FeatureTags, tag } from "../types.ts";
 import { ArabicFeatureMask, getArabicFeatures } from "./complex/arabic.ts";
 import { getEthiopicFeatures, usesEthiopic } from "./complex/ethiopic.ts";
 import { getGeorgianFeatures, usesGeorgian } from "./complex/georgian.ts";
@@ -104,11 +104,19 @@ const commonFeatures = [
 	"mark",
 	"mkmk",
 ];
+const {
+	clig: cligTag,
+	liga: ligaTag,
+	rlig: rligTag,
+	mark: markTag,
+	mkmk: mkmkTag,
+} = FeatureTags;
+
 function featureSet(extra: string[], ligatures = true): ReadonlySet<Tag> {
 	const features = new Set(
 		[...commonFeatures, ...extra].map((name) => tag(name)),
 	);
-	if (!ligatures) features.delete(tag("liga"));
+	if (!ligatures) features.delete(ligaTag);
 	return features;
 }
 const defaults = featureSet([]);
@@ -366,6 +374,14 @@ function createShapePlanInternal(
 	};
 }
 
+const devaTag = tag("deva");
+const mymrTag = tag("mymr");
+const arabTag = tag("arab");
+const dev2Tag = tag("dev2");
+const mym2Tag = tag("mym2");
+const defaultTag = tag("DFLT");
+const latnTag = tag("latn");
+
 // Low four bits assigned by setupArabicMasks.
 const joiningForms = new Map([
 	[tag("isol"), ArabicFeatureMask.Isol],
@@ -410,37 +426,35 @@ function collectLookups<T extends { lookups: unknown[] }>(
 
 	const gsub = table as unknown as GsubTable | GposTable;
 	const forms =
-		scriptTag === tag("deva")
+		scriptTag === devaTag
 			? indicForms
-			: stages && scriptTag === tag("mymr")
+			: stages && scriptTag === mymrTag
 				? myanmarForms
-				: scriptTag === tag("arab")
+				: scriptTag === arabTag
 					? joiningForms
 					: undefined;
 
 	// Find script
 	const modernTag =
-		scriptTag === tag("deva")
-			? tag("dev2")
-			: scriptTag === tag("mymr")
-				? tag("mym2")
-				: null;
+		scriptTag === devaTag ? dev2Tag : scriptTag === mymrTag ? mym2Tag : null;
 	let script =
 		(modernTag && findScript(gsub.scriptList, modernTag)) ||
 		findScript(gsub.scriptList, scriptTag);
 	if (!script) {
 		// Try DFLT script
-		script = findScript(gsub.scriptList, tag("DFLT"));
+		script = findScript(gsub.scriptList, defaultTag);
 	}
 	if (!script) {
 		// Try latn as fallback
-		script = findScript(gsub.scriptList, tag("latn"));
+		script = findScript(gsub.scriptList, latnTag);
 	}
 	if (!script) return [];
 
 	// Find language system
 	const langSys = findLangSys(script, languageTag);
 	if (!langSys) return [];
+	if (langSys.requiredFeatureIndex === 0xffff && !langSys.featureIndices.length)
+		return [];
 
 	// Get feature variations substitutions if applicable
 	const featureVariations = variations(gsub);
@@ -486,11 +500,9 @@ function collectLookups<T extends { lookups: unknown[] }>(
 			const mask = f < 0 ? 0 : (forms?.get(featureRecord.featureTag) ?? 0);
 			const feature = featureRecord.featureTag;
 			const policy =
-				feature === tag("mark") || feature === tag("mkmk")
+				feature === markTag || feature === mkmkTag
 					? JoinerPolicy.Block
-					: feature === tag("clig") ||
-							feature === tag("liga") ||
-							feature === tag("rlig")
+					: feature === cligTag || feature === ligaTag || feature === rligTag
 						? JoinerPolicy.Skip
 						: undefined;
 			const stage = stages?.indexOf(feature) ?? -1;
@@ -516,6 +528,7 @@ function collectLookups<T extends { lookups: unknown[] }>(
 		}
 	}
 
+	if (result.length < 2) return result;
 	const last = (stages?.length ?? 0) + 1;
 	result.sort(
 		order
