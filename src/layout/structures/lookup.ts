@@ -143,7 +143,11 @@ function inputDigest(
 // Share the accessor across lookups. Assigning the array discards
 // the parser and its reader, including when callers replace it directly.
 const lazy = Symbol("subtables");
-type Slots<S> = { [lastInput]?: SetDigest; [lazy]: (() => S[]) | S[] };
+type Slots<S> = {
+	digest: SetDigest;
+	[lastInput]?: SetDigest;
+	[lazy]: (() => S[]) | S[];
+};
 const descriptor = {
 	configurable: true,
 	enumerable: true,
@@ -155,6 +159,10 @@ const descriptor = {
 		return tables;
 	},
 	set<S>(this: Slots<S>, value: S[]) {
+		// A replacement can cover entirely different glyphs. Let the new
+		// subtables decide matches without reading the discarded rules.
+		this.digest = new SetDigest();
+		this.digest.addRange(0, 0xffff);
 		this[lastInput] = undefined;
 		this[lazy] = value;
 	},

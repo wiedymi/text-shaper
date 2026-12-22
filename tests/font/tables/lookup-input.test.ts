@@ -160,6 +160,34 @@ test("a single-input rule disables the final filter after a longer rule", () => 
 	expect(lookup.subtables).toHaveLength(2);
 });
 
+test("replacing substitution rules admits new input glyphs before decoding", () => {
+	const single = (id: number) =>
+		sub.parseGsubLookup(words([1, 0, 1, 8, 1, 6, 5, 1, 1, id]))!;
+	const lookup = single(7);
+	const replacement = single(8);
+	if (lookup.type !== GsubLookupType.Single || replacement.type !== GsubLookupType.Single)
+		throw new Error("Expected single substitution");
+	const plan = { gsubLookups: [{ index: 0, lookup }] } as ShapePlan;
+	lookup.subtables = replacement.subtables;
+	const buffer = glyphs(8);
+	shaper.applyGsub(font, buffer, plan);
+	expect(buffer.infos.map((info) => info.glyphId)).toEqual([7, 13]);
+});
+
+test("replacing decoded positioning rules updates the input filter", () => {
+	const single = (id: number) =>
+		pos.parseGposLookup(words([1, 0, 1, 8, 1, 8, 4, -25, 1, 1, id]))!;
+	const lookup = single(7);
+	const replacement = single(8);
+	if (lookup.type !== GposLookupType.Single || replacement.type !== GposLookupType.Single)
+		throw new Error("Expected single positioning");
+	expect(lookup.subtables).toHaveLength(1);
+	lookup.subtables = replacement.subtables;
+	const buffer = glyphs(8);
+	shaper.applyGposLookup(font, buffer, lookup, {} as ShapePlan, new Map(), new Int32Array(2), false);
+	expect(buffer.positions.map((position) => position.xAdvance)).toEqual([0, -25]);
+});
+
 test("extension offsets are relative to each wrapper", () => {
 	const lookup = sub.parseGsubLookup(
 		words([
