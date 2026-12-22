@@ -200,7 +200,7 @@ export function parseChainingContext(
 				subtables.push(parseClassRules(r));
 				break;
 			case 3:
-				if (subtableOffsets.length > 1) shared ??= new Map();
+				shared ??= new Map();
 				subtables.push(parseChainingFormat3(r, offset, shared));
 				break;
 		}

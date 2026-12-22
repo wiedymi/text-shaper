@@ -10,7 +10,10 @@ import {
 	type Coverage,
 	parseCoverageAt,
 } from "../../layout/structures/coverage.ts";
-import { parseLookupRecords } from "../../layout/structures/layout-common.ts";
+import {
+	parseContextFormat3,
+	parseLookupRecords,
+} from "../../layout/structures/layout-common.ts";
 import type { lastInput } from "../../layout/structures/lookup.ts";
 import type { SetDigest } from "../../layout/structures/set-digest.ts";
 import type { GlyphId, uint16 } from "../../types.ts";
@@ -86,6 +89,7 @@ export function parseContextPos(
 ): ContextPosSubtable[] {
 	const subtables: ContextPosSubtable[] = [];
 
+	let shared: Map<number, Coverage> | undefined;
 	for (let i = 0; i < subtableOffsets.length; i++) {
 		const offset = subtableOffsets[i]!;
 		const r = reader.sliceFrom(offset);
@@ -99,7 +103,8 @@ export function parseContextPos(
 				subtables.push(parseContextPosFormat2(r));
 				break;
 			case 3:
-				subtables.push(parseContextPosFormat3(r));
+				shared ??= new Map();
+				subtables.push(parseContextFormat3(r, offset, shared));
 				break;
 		}
 	}
@@ -181,20 +186,4 @@ function parseContextPosFormat2(reader: Reader): ContextPosFormat2 {
 	}
 
 	return { format: 2, coverage, classDef, classRuleSets };
-}
-
-function parseContextPosFormat3(reader: Reader): ContextPosFormat3 {
-	const glyphCount = reader.uint16();
-	const lookupCount = reader.uint16();
-	const coverageOffsets = reader.uint16Array(glyphCount);
-
-	const coverages: Coverage[] = [];
-	for (let i = 0; i < coverageOffsets.length; i++) {
-		const offset = coverageOffsets[i]!;
-		coverages.push(parseCoverageAt(reader, offset));
-	}
-
-	const lookupRecords = parseLookupRecords(reader, lookupCount);
-
-	return { format: 3, coverages, lookupRecords };
 }

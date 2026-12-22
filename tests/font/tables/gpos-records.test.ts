@@ -10,8 +10,8 @@ import {
 	parseAnchor,
 	parseCursivePos,
 } from "../../../src/font/tables/gpos-mark.ts";
-import { parseChainingContextSubst } from "../../../src/font/tables/gsub-contextual.ts";
-import { parseChainingContextPos } from "../../../src/font/tables/gpos-contextual.ts";
+import { parseChainingContextSubst, parseContextSubst } from "../../../src/font/tables/gsub-contextual.ts";
+import { parseChainingContextPos, parseContextPos } from "../../../src/font/tables/gpos-contextual.ts";
 import { markSetCoverage, parseGdef } from "../../../src/font/tables/gdef.ts";
 import { expect, test } from "bun:test";
 import { Reader } from "../../../src/font/binary/reader.ts";
@@ -161,6 +161,47 @@ test("attachment rows decode independently and keep edits when exposed", () => {
 	expect(() => partial.ligatureArray).toThrow();
 	partial.ligatureArray = [];
 	expect(partial[attachmentRows]).toBeUndefined();
+});
+
+test("context rules share coverage only at the same lookup address", () => {
+	// Rules start at 0, 10 and 20. Offset 22 reaches different glyphs
+	// from the last two rules. All three reference the glyph at byte 32.
+	const data = [
+		3, 2, 0, 32, 38,
+		3, 2, 0, 22, 22,
+		3, 2, 0, 22, 12,
+		0, 1, 1, 7, 1, 0, 1, 1, 8,
+	];
+	for (const parse of [parseContextSubst, parseContextPos]) {
+		const lists = parse(words(data), [0, 10, 20]).map((rule) => {
+			if (rule.format !== 3) throw new Error("Expected a coverage rule");
+			return rule.coverages;
+		});
+		expect(lists[0]![0]!.get(7)).toBe(0);
+		expect(lists[0]![1]!.size).toBe(0);
+		expect(lists[1]![0]).toBe(lists[0]![0]);
+		expect(lists[1]![1]).toBe(lists[1]![0]);
+		expect(lists[2]![0]!.get(8)).toBe(0);
+		expect(lists[2]![1]).toBe(lists[0]![0]);
+		expect(() => parse(words(data, 47), [0, 10, 20])).toThrow();
+	}
+});
+
+test("a single rule can repeat a coverage without duplicating its index", () => {
+	for (const parse of [parseChainingContextSubst, parseChainingContextPos]) {
+		const rule = parse(words([3, 1, 16, 1, 16, 1, 16, 0, 1, 1, 7]), [0])[0]!;
+		if (rule.format !== 3) throw new Error("Expected a chaining rule");
+		expect(rule.backtrackCoverages[0]).toBe(rule.inputCoverages[0]);
+		expect(rule.lookaheadCoverages[0]).toBe(rule.inputCoverages[0]);
+	}
+	for (const parse of [parseContextSubst, parseContextPos]) {
+		const data = [3, 2, 1, 14, 14, 1, 65535, 1, 1, 9];
+		const rule = parse(words(data), [0])[0]!;
+		if (rule.format !== 3) throw new Error("Expected a coverage rule");
+		expect(rule.coverages[0]).toBe(rule.coverages[1]);
+		expect(rule.lookupRecords).toEqual([{ sequenceIndex: 1, lookupListIndex: 65535 }]);
+		expect(() => parse(words([3, 2, 0, 10]), [0])).toThrow();
+	}
 });
 
 test("chaining rules share coverage by file position, not local offset", () => {

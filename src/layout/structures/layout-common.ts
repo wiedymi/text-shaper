@@ -318,28 +318,44 @@ export function parseLayoutTable<T>(
 function readCoverages(
 	reader: Reader,
 	start: number,
-	shared?: Map<number, Coverage>,
+	shared: Map<number, Coverage>,
+	count = reader.uint16(),
 ): Coverage[] {
-	const count = reader.uint16();
 	reader.ensureRemaining(count * 2);
 	const values = new Array<Coverage>(count);
 	for (let i = 0; i < count; i++) {
 		const offset = reader.offset16();
 		const key = start + offset;
-		let coverage = shared?.get(key);
+		let coverage = shared.get(key);
 		if (!coverage) {
 			coverage = parseCoverageAt(reader, offset);
-			shared?.set(key, coverage);
+			shared.set(key, coverage);
 		}
 		values[i] = coverage;
 	}
 	return values;
 }
 
+// Context format 3 inserts the lookup count between the glyph count
+// and the offsets. Chaining rules prefix each list with its own count.
+export function parseContextFormat3(
+	reader: Reader,
+	start: number,
+	shared: Map<number, Coverage>,
+) {
+	const glyphCount = reader.uint16();
+	const lookupCount = reader.uint16();
+	return {
+		format: 3 as const,
+		coverages: readCoverages(reader, start, shared, glyphCount),
+		lookupRecords: parseLookupRecords(reader, lookupCount),
+	};
+}
+
 export function parseChainingFormat3(
 	reader: Reader,
 	start: number,
-	shared?: Map<number, Coverage>,
+	shared = new Map<number, Coverage>(),
 ) {
 	return {
 		format: 3 as const,
