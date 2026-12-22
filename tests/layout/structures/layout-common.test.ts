@@ -65,6 +65,47 @@ test("a reserved language word cannot affect the required feature index", () => 
 	});
 });
 
+test("script and language records can point backwards in an unaligned list", () => {
+	// The second script starts at 14. The first starts at 24 and names
+	// two languages whose feature lists occur in the opposite order.
+	const data = createBuffer(
+		0xff, 0, 2,
+		0, 0, 0, 1, 0, 24,
+		0, 0, 0, 2, 0, 14,
+		0, 4, 0, 0, 0, 0, 0, 9, 0, 0,
+		0, 0, 0, 2,
+		0, 0, 0, 3, 0, 24,
+		0, 0, 0, 4, 0, 16,
+		0, 0, 0, 8, 0, 1, 0, 5,
+		0, 0, 0, 7, 0, 1, 0, 6,
+	);
+	const reader = new Reader(data, 1);
+	const { scripts } = parseScriptList(reader);
+	expect(reader.offset).toBe(14);
+	expect(scripts[0]?.script.langSysRecords.map(r => r.langSys.featureIndices)).toEqual([[6], [5]]);
+	expect(scripts[1]?.script.defaultLangSys?.requiredFeatureIndex).toBe(9);
+	const short = new Reader(data, 1, data.byteLength - 2);
+	expect(() => parseScriptList(short)).toThrow();
+	expect(short.offset).toBe(8);
+});
+
+test("feature records keep the list cursor independent of nested reads", () => {
+	const data = createBuffer(
+		0xff, 0, 2,
+		0, 0, 0, 1, 0, 20,
+		0, 0, 0, 2, 0, 14,
+		0, 0, 0, 1, 0, 3,
+		0, 0, 0, 1, 0, 4,
+	);
+	const reader = new Reader(data, 1);
+	const { features } = parseFeatureList(reader);
+	expect(features.map(r => r.feature.lookupListIndices)).toEqual([[4], [3]]);
+	expect(reader.offset).toBe(14);
+	const short = new Reader(data, 1, data.byteLength - 2);
+	expect(() => parseFeatureList(short)).toThrow();
+	expect(short.offset).toBe(8);
+});
+
 describe("LookupFlag constants", () => {
 	test("defines all required flags", () => {
 		expect(LookupFlag.RightToLeft).toBe(0x0001);

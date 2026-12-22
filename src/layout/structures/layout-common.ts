@@ -85,35 +85,42 @@ export function getMarkAttachmentType(lookupFlag: uint16): number {
 export function parseScriptList(reader: Reader): ScriptList {
 	const scriptCount = reader.uint16();
 	reader.ensureRemaining(scriptCount * 6);
+	// Keep the list cursor on the next tag. All nested reads use one
+	// bounded cursor with offsets relative to the start of this list.
+	const records = reader.sliceFrom(0);
 	const scripts: ScriptRecord[] = new Array(scriptCount);
 	for (let i = 0; i < scriptCount; i++) {
 		const scriptTag = reader.tag();
-		const script = parseScript(reader.sliceFrom(reader.offset16()));
+		const script = parseScript(records, reader.offset16());
 		scripts[i] = { scriptTag, script };
 	}
 	return { scripts };
 }
 
-function parseScript(reader: Reader): Script {
+function parseScript(reader: Reader, base: number): Script {
+	reader.seek(base);
 	const header = reader.uint32();
 	const defaultLangSysOffset = header >>> 16,
 		count = header & 0xffff;
 	reader.ensureRemaining(count * 6);
 	const defaultLangSys = defaultLangSysOffset
-		? reader.readAt(defaultLangSysOffset, parseLangSys)
+		? parseLangSys(reader, base + defaultLangSysOffset)
 		: null;
 	const langSysRecords: LangSysRecord[] = new Array(count);
 	for (let i = 0; i < count; i++) {
+		// Language offsets are relative to this script, not the list.
+		reader.seek(base + 4 + i * 6);
 		const langSysTag = reader.tag();
-		const langSys = reader.readAt(reader.offset16(), parseLangSys);
+		const langSys = parseLangSys(reader, base + reader.offset16());
 		langSysRecords[i] = { langSysTag, langSys };
 	}
 	return { defaultLangSys, langSysRecords };
 }
 
-function parseLangSys(reader: Reader): LangSys {
+function parseLangSys(reader: Reader, offset: number): LangSys {
 	// The first word is reserved for lookup order.
-	const requiredFeatureIndex = reader.uint32() & 0xffff;
+	reader.seek(offset + 2);
+	const requiredFeatureIndex = reader.uint16();
 	const featureIndexCount = reader.uint16();
 	const featureIndices = reader.uint16List(featureIndexCount);
 
@@ -127,10 +134,12 @@ function parseLangSys(reader: Reader): LangSys {
 export function parseFeatureList(reader: Reader): FeatureList {
 	const featureCount = reader.uint16();
 	reader.ensureRemaining(featureCount * 6);
+	const records = reader.sliceFrom(0);
 	const features: FeatureRecord[] = new Array(featureCount);
 	for (let i = 0; i < featureCount; i++) {
 		const featureTag = reader.tag();
-		const feature = reader.readAt(reader.offset16(), parseFeature);
+		records.seek(reader.offset16());
+		const feature = parseFeature(records);
 		features[i] = { featureTag, feature };
 	}
 	return { features };
