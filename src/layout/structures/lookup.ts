@@ -65,8 +65,9 @@ function firstCoverage(
 function addCoverage(reader: Reader, offset: number, digest: SetDigest): void {
 	reader.seek(offset);
 	reader.ensureRemaining(4);
-	const format = reader.uint16(),
-		count = reader.uint16();
+	const word = reader.uint32();
+	const format = word >>> 16,
+		count = word & 0xffff;
 	if (format === 1) {
 		reader.ensureRemaining(count * 2);
 		for (let i = 0; i < count; i++) digest.add(reader.uint16());
@@ -76,9 +77,10 @@ function addCoverage(reader: Reader, offset: number, digest: SetDigest): void {
 		// records to one glyph space and let the full coverage decide.
 		let previous = -1;
 		for (let i = 0; i < count; i++) {
-			const first = reader.uint16(),
-				last = reader.uint16();
-			reader.skip(2);
+			const ends = reader.uint32(),
+				first = ends >>> 16,
+				last = ends & 0xffff;
+			reader.uint16(); // Start coverage index is irrelevant to membership.
 			if (first <= previous || last < first) {
 				digest.addRange(0, 0xffff);
 				return;

@@ -75,7 +75,8 @@ class RuleSets<T> {
 	) {
 		this.offsets = reader.uint16Array(reader.uint16());
 		this.rows = new Array(this.offsets.length);
-		for (const offset of this.offsets) {
+		for (let i = 0; i < this.offsets.length; i++) {
+			const offset = this.offsets[i]!;
 			if (!offset) continue;
 			reader.seek(offset);
 			reader.ensureRemaining(reader.uint16() * 2);

@@ -5,6 +5,9 @@ import {
 	LookupFlag,
 	parseScriptList,
 	parseFeatureList,
+	parseFeature,
+	parseLookupHeader,
+	parseLookupRecords,
 	parseLookupHeaders,
 	findScript,
 	findLangSys,
@@ -14,6 +17,53 @@ import {
 function createBuffer(...bytes: number[]): ArrayBuffer {
 	return new Uint8Array(bytes).buffer;
 }
+
+test("a partial feature header leaves the reader at its start", () => {
+	const reader = new Reader(createBuffer(0, 0xff, 0xfe, 0, 0), 1, 3);
+	expect(() => parseFeature(reader)).toThrow();
+	expect(reader.offset).toBe(0);
+});
+
+test("unaligned layout records keep high bits in both fields", () => {
+	const data = createBuffer(
+		0,
+		0xff, 0xfe, 0, 1, 0x80, 1, // Feature and lookup index
+		0x80, 0, 0xff, 0x10, 0, 1, 0xff, 0xfe, 0x80, 2, // Lookup and mark filter
+		0xff, 0xff, 0x80, 1, 0x80, 0, 0xff, 0xff, // Sequence lookups
+	);
+	const reader = new Reader(data, 1);
+	expect(parseFeature(reader)).toEqual({
+		featureParamsOffset: 65534,
+		lookupListIndices: [32769],
+	});
+	expect(parseLookupHeader(reader)).toEqual({
+		lookupType: 32768,
+		lookupFlag: 0xff10,
+		subtableOffsets: [65534],
+		markFilteringSet: 32770,
+	});
+	expect(parseLookupRecords(reader, 2)).toEqual([
+		{ sequenceIndex: 65535, lookupListIndex: 32769 },
+		{ sequenceIndex: 32768, lookupListIndex: 65535 },
+	]);
+	expect(reader.remaining).toBe(0);
+	const short = new Reader(data, 17, 7);
+	expect(() => parseLookupRecords(short, 2)).toThrow();
+	expect(short.offset).toBe(0);
+});
+
+test("a reserved language word cannot affect the required feature index", () => {
+	const data = createBuffer(
+		0, 1, 0x44, 0x46, 0x4c, 0x54, 0, 8,
+		0, 4, 0, 0,
+		0xff, 0xff, 0x80, 1, 0, 1, 0xff, 0xfe,
+	);
+	const table = parseScriptList(new Reader(data));
+	expect(table.scripts[0]?.script.defaultLangSys).toEqual({
+		requiredFeatureIndex: 32769,
+		featureIndices: [65534],
+	});
+});
 
 describe("LookupFlag constants", () => {
 	test("defines all required flags", () => {

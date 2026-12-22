@@ -1,6 +1,7 @@
 import type { Reader } from "../../font/binary/reader.ts";
 import type { Tag, uint16 } from "../../types.ts";
 
+import type { SequenceLookupRecord } from "./chaining.ts";
 import { type Coverage, parseCoverageAt } from "./coverage.ts";
 
 /** Language system record */
@@ -94,8 +95,9 @@ export function parseScriptList(reader: Reader): ScriptList {
 }
 
 function parseScript(reader: Reader): Script {
-	const defaultLangSysOffset = reader.offset16();
-	const count = reader.uint16();
+	const header = reader.uint32();
+	const defaultLangSysOffset = header >>> 16,
+		count = header & 0xffff;
 	reader.ensureRemaining(count * 6);
 	const defaultLangSys = defaultLangSysOffset
 		? reader.readAt(defaultLangSysOffset, parseLangSys)
@@ -110,8 +112,8 @@ function parseScript(reader: Reader): Script {
 }
 
 function parseLangSys(reader: Reader): LangSys {
-	const _lookupOrderOffset = reader.offset16(); // Reserved, always 0
-	const requiredFeatureIndex = reader.uint16();
+	// The first word is reserved for lookup order.
+	const requiredFeatureIndex = reader.uint32() & 0xffff;
 	const featureIndexCount = reader.uint16();
 	const featureIndices = reader.uint16List(featureIndexCount);
 
@@ -135,8 +137,9 @@ export function parseFeatureList(reader: Reader): FeatureList {
 }
 
 export function parseFeature(reader: Reader): Feature {
-	const featureParamsOffset = reader.offset16();
-	const lookupIndexCount = reader.uint16();
+	const header = reader.uint32();
+	const featureParamsOffset = header >>> 16,
+		lookupIndexCount = header & 0xffff;
 	const lookupListIndices = reader.uint16List(lookupIndexCount);
 
 	return {
@@ -162,8 +165,9 @@ export function parseLookupHeaders(reader: Reader): LookupHeader[] {
 
 export function parseLookupHeader(reader: Reader): LookupHeader {
 	reader.ensureRemaining(6);
-	const lookupType = reader.uint16();
-	const lookupFlag = reader.uint16();
+	const header = reader.uint32();
+	const lookupType = header >>> 16,
+		lookupFlag = header & 0xffff;
 	const subtableCount = reader.uint16();
 	const subtableOffsets = reader.uint16List(subtableCount);
 
@@ -369,11 +373,13 @@ export function parseChainingFormat3(
 
 export function parseLookupRecords(reader: Reader, count: number) {
 	reader.ensureRemaining(count * 4);
-	const records = [];
-	for (let i = 0; i < count; i++)
-		records.push({
-			sequenceIndex: reader.uint16(),
-			lookupListIndex: reader.uint16(),
-		});
+	const records: SequenceLookupRecord[] = new Array(count);
+	for (let i = 0; i < count; i++) {
+		const entry = reader.uint32();
+		records[i] = {
+			sequenceIndex: entry >>> 16,
+			lookupListIndex: entry & 0xffff,
+		};
+	}
 	return records;
 }
