@@ -1108,6 +1108,12 @@ function applyGsub(
 			if (required && !bufferDigest.mayIntersect(required)) continue;
 		}
 
+		// A contextual rule may inspect neighbors across a joiner without
+		// allowing a ligature to consume input on both sides of it.
+		const autoJoiner =
+			entry.joinerPolicy === JoinerPolicy.Skip ||
+			(entry.joinerPolicy === JoinerPolicy.ContextOnly &&
+				entry.lookup.type === GsubLookupType.ChainingContext);
 		if (entry.perSyllable && infos.length > 1) {
 			applyBySyllable(
 				font,
@@ -1116,6 +1122,7 @@ function applyGsub(
 				plan,
 				bufferDigest,
 				entry.featureMask,
+				autoJoiner,
 			);
 			continue;
 		}
@@ -1126,7 +1133,7 @@ function applyGsub(
 			plan,
 			bufferDigest,
 			entry.featureMask,
-			entry.joinerPolicy === JoinerPolicy.Skip,
+			autoJoiner,
 		);
 		// Subsequent contextual rules must see the actual neighbors.
 		if (buffer.hasPendingDeletions()) buffer.compact();
@@ -1142,7 +1149,8 @@ function applyBySyllable(
 	lookup: AnyGsubLookup,
 	plan: ShapePlan,
 	added: SetDigest,
-	mask = 0,
+	mask: number | undefined,
+	autoJoiner: boolean,
 ): void {
 	const run = new GlyphBuffer();
 	run.clusterLevel = buffer.clusterLevel;
@@ -1161,8 +1169,7 @@ function applyBySyllable(
 			if (positions) run.positions.push(positions[i]!);
 			run.infos.push(source[i++]!);
 		} while (i < source.length && source[i]!.mask >>> 16 === syllable);
-		// Both composition and localization use automatic joiner handling.
-		applyGsubLookup(font, run, lookup, plan, added, mask, true);
+		applyGsubLookup(font, run, lookup, plan, added, mask, autoJoiner);
 		if (run.hasPendingDeletions()) run.compact();
 		for (const info of run.infos) infos.push(info);
 		if (positions) for (const pos of run.positions) buffer.positions.push(pos);

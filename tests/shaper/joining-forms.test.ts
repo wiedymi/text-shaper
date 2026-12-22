@@ -145,3 +145,10 @@ test("a Phags-pa ZWNJ without a base gets its own dotted circle", () => {
 	input.setFlags(BufferFlags.DoNotInsertDottedCircle);
 	expect(run()).toEqual(input.codepoints.map((cp, i) => [cp, i]));
 });
+
+test("a joiner between Arabic marks prevents a composition ligature", async () => {
+	const sans = await Font.fromFile("docs/public/fonts/NotoSansArabic-Variable.ttf");
+	const input = new UnicodeBuffer().addCodepoints([0x651, 0x200d, 0x64d]);
+	const out = shape(sans, input, { script: "arab", direction: "rtl" });
+	expect(out.glyphIds()).toEqual([427, 3, 367]);
+});

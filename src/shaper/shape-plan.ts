@@ -42,6 +42,7 @@ export interface ShapeFeature {
 export enum JoinerPolicy {
 	Skip,
 	Block,
+	ContextOnly,
 }
 
 /** Lookup entry with index */
@@ -537,13 +538,11 @@ function collectLookups(
 		const policy =
 			feature === markTag || feature === mkmkTag
 				? JoinerPolicy.Block
-				: feature === ccmpTag ||
-						feature === loclTag ||
-						feature === cligTag ||
-						feature === ligaTag ||
-						feature === rligTag
+				: feature === cligTag || feature === ligaTag || feature === rligTag
 					? JoinerPolicy.Skip
-					: undefined;
+					: feature === ccmpTag || feature === loclTag
+						? JoinerPolicy.ContextOnly
+						: undefined;
 		// Required variations run before the script stages, even when
 		// their lookup indices follow the standard lookups in the font.
 		let stage = 0;
