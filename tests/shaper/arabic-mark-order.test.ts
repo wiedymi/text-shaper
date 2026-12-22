@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+	BufferFlags,
 	ClusterLevel,
 	Face,
 	Font,
@@ -57,4 +58,24 @@ test("monotone clusters merge only the marks that cross", () => {
 		.setClusterLevel(ClusterLevel.MonotoneCharacters);
 	const output = shape(face, input, options);
 	expect(output.infos.map((g) => g.cluster)).toEqual([3, 1, 1, 0, 0]);
+});
+
+test("Arabic mark sorting stops at the 32-mark limit", () => {
+	for (const count of [32, 33]) {
+		const input = new UnicodeBuffer().addStr(
+			"\u0628" + "\u0652".repeat(count - 1) + "\u064b",
+		);
+		expect(shape(face, input, options).infos[0]?.glyphId).toBe(
+			count === 32 ? 378 : 374,
+		);
+	}
+});
+
+test("leading Arabic marks still get a dotted circle after reordering", () => {
+	const input = new UnicodeBuffer()
+		.addStr("\u0650\u0651")
+		.setFlags(BufferFlags.BeginningOfText);
+	expect(shape(face, input, options).infos.map((g) => g.glyphId)).toEqual([
+		368, 232,
+	]);
 });

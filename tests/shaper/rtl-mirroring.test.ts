@@ -20,6 +20,8 @@ test("numeric and string mirroring agree with every encoded pair in both directi
 		expect(getMirror(key.charCodeAt(0))).toBe(value.charCodeAt(0));
 		expect(getMirroredCharacter(key)).toBe(value);
 	}
+	// The RTL shaping loop bypasses mirror lookup throughout this range.
+	for (let cp = 0x590; cp <= 0x8ff; cp++) expect(getMirror(cp)).toBe(cp);
 	for (const cp of [
 		0, 0x128, 0x228, 0x1028, 0xd800, 0xffff, 0x10028, 0x10ffff,
 	]) {

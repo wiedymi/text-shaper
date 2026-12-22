@@ -408,6 +408,20 @@ function arabicSignClass(cp: number): number {
 	return cp === 0x652 ? 34 : cp === 0x670 ? 35 : 0;
 }
 
+// Most runs contain no adjacent Arabic marks. Keep the general sorter
+// off that path and check the preceding rank only for a possible mark.
+function orderArabicSigns(buffer: UnicodeBuffer) {
+	const { codepoints } = buffer;
+	for (let i = 1; i < codepoints.length; i++) {
+		const cp = codepoints[i]!;
+		if (cp < 0x64b || cp > 0x670) continue;
+		const rank = arabicSignClass(cp);
+		if (rank && rank < arabicSignClass(codepoints[i - 1]!))
+			return orderCombiningSigns(buffer, arabicSignClass);
+	}
+	return buffer;
+}
+
 function myanmarSignClass(cp: number): number {
 	return cp === 0x1037 ? 7 : cp === 0x1039 || cp === 0x103a ? 9 : 0;
 }
@@ -432,6 +446,13 @@ function orderCombiningSigns(
 		else if (rank < prev) {
 			let end = i + 1;
 			while (end < codepoints.length && signClass(codepoints[end]!)) end++;
+			// The Arabic shaper leaves overlong mark sequences in input order.
+			if (signClass === arabicSignClass && end - start > maxCombiningMarks) {
+				i = end - 1;
+				start = end;
+				prev = 0;
+				continue;
+			}
 			result ??= { codepoints: codepoints.slice(), clusters: clusters.slice() };
 			let at = start;
 			const classes =
@@ -488,7 +509,7 @@ function insertDottedCircles(
 		if (
 			!beginning ||
 			first === undefined ||
-			first !== buffer.codepoints[0] ||
+			(script !== "arab" && first !== buffer.codepoints[0]) ||
 			first < 0x300 ||
 			first > 0x10ffff ||
 			!markCached(first) ||
@@ -690,8 +711,7 @@ function prepareInput(
 	let input: Pick<UnicodeBuffer, "codepoints" | "clusters"> = buffer;
 	if (script === "thai" || script === "lao ") input = preprocessThaiLao(buffer);
 	else if (script === "sinh") input = preprocessSinhala(buffer);
-	else if (script === "arab")
-		input = orderCombiningSigns(buffer, arabicSignClass);
+	else if (script === "arab") input = orderArabicSigns(buffer);
 	else if (script === "mymr")
 		input = orderCombiningSigns(buffer, myanmarSignClass);
 	else if (script === "deva")
@@ -836,22 +856,29 @@ function shapeBuffer(
 		? mapPooled(font, glyphBuffer, input)
 		: mapFresh(font, glyphBuffer, input);
 
+	const mergeMarks = buffer.clusterLevel === ClusterLevel.MonotoneGraphemes;
+	const rtlScript = script === "arab" || script === "hebr";
 	if (direction === "rtl" && glyphBuffer.infos.length) {
 		const infos = glyphBuffer.infos;
 		const lookup = mirrorLookup();
+		const mergeRtl = mergeMarks && rtlScript;
 		for (let i = 0; i < infos.length; i++) {
 			const info = infos[i]!,
 				cp = info.codepoint;
 			if (cp < 0 || cp > 0x10ffff) continue;
-			const mirror = lookup(cp);
-			if (mirror !== cp) info.glyphId = font.glyphId(mirror) || info.glyphId;
+			// The Hebrew and Arabic blocks have no mirrored characters.
+			if (cp < 0x590 || cp > 0x8ff || !Number.isInteger(cp)) {
+				const mirror = lookup(cp);
+				if (mirror !== cp) info.glyphId = font.glyphId(mirror) || info.glyphId;
+			}
+			if (mergeRtl && i && (cp === 0x200d || isCombiningMark(cp)))
+				info.cluster = infos[i - 1]!.cluster;
 		}
 	}
 	// A mark shares its base cluster before any reordering or substitutions.
 	if (
-		buffer.clusterLevel === ClusterLevel.MonotoneGraphemes &&
-		(script === "arab" ||
-			script === "hebr" ||
+		mergeMarks &&
+		((direction !== "rtl" && rtlScript) ||
 			script === "thai" ||
 			script === "lao " ||
 			script === "khmr" ||
