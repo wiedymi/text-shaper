@@ -180,6 +180,8 @@ test("sparse glyph lists retain block ranks and the last duplicate index", () =>
 		[0, 15, 15, 127],
 		[0, 129, 16, 127],
 		[0, 99, 5, 127],
+		[0, 127],
+		[0, 128],
 		[0, 255],
 		[0, 256],
 	]) {

@@ -8,7 +8,8 @@ const singleGlyph = Symbol("singleGlyph");
 const singleIndex = new Uint8Array([1]);
 
 function blockIndex(blocks: Uint32Array, offset: number): number | null {
-	if (offset !== offset >>> 0) return null;
+	if (offset < 0 || offset >= blocks.length * 16 || !Number.isInteger(offset))
+		return null;
 	const word = blocks[offset >>> 4]!;
 	const bit = 1 << (offset & 15);
 	if (!(word & bit)) return null;
@@ -94,9 +95,9 @@ export class Coverage {
 					return new Coverage(null, null, glyphArray, size, first, indices);
 			}
 			// Sorted lists can share the range bitmap layout. Cap the bitmap
-			// at 2 KiB and 32 bytes per glyph. A block stores the rank of its
+			// at 2 KiB and 16 bytes per glyph. A block stores the rank of its
 			// first glyph, so duplicates and unordered lists need the map.
-			if (span > 0 && span <= Math.min(8192, size * 128)) {
+			if (span > 0 && span <= Math.min(8192, size * 64)) {
 				const blocks = new Uint32Array(Math.ceil(span / 16));
 				let previous = first - 1,
 					i = 0;
@@ -239,7 +240,9 @@ export class Coverage {
 		if (this.blocks) {
 			const offset = glyphId - this.first;
 			return (
-				offset === offset >>> 0 &&
+				offset >= 0 &&
+				offset < 16 * this.blocks.length &&
+				Number.isInteger(offset) &&
 				!!(this.blocks[offset >>> 4]! & (1 << (offset & 15)))
 			);
 		}
