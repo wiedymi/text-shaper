@@ -81,6 +81,21 @@ const regularResult = shape(regularFace, buffer);
 const boldResult = shape(boldFace, buffer);
 ```
 
+### Changing an axis on an existing face
+
+Shape the text again after changing an axis. A font can switch glyphs at a weight threshold, adjust kerning, or move a mark relative to its base. Pass the updated `Face` to `shape` so the layout rules and the glyph widths use the same coordinates.
+
+```typescript
+const face = new Face(font, { wght: 400 });
+const prices = new UnicodeBuffer().addStr("$12.50");
+const regular = shape(face, prices);
+
+face.setVariations({ wght: 900 });
+const heavy = shape(face, prices);
+```
+
+`setVariations` keeps the values of axes you omit. To restore an axis, pass its `defaultValue` from `face.axes`. To restore all defaults, use `new Face(font)`.
+
 ## Reading Face Properties
 
 ```typescript
@@ -103,7 +118,12 @@ const advance = face.advanceWidth(glyphId);
 
 ## Advanced Variations
 
-Variable fonts use HVAR (Horizontal Metrics Variations) and GVAR (Glyph Variations) tables to interpolate metrics and outlines:
+The font determines which changes apply at each setting.
+
+- `Face` normalizes axis values, applies the font’s optional `avar` mapping, and rounds the result to [OpenType’s 2.14 fixed-point format](https://learn.microsoft.com/en-us/typography/opentype/spec/otvaroverview#coordinate-scales-and-normalization). Each step in that format is 1/16,384.
+- GSUB and GPOS can replace feature lookups using [`FeatureVariations`](https://learn.microsoft.com/en-us/typography/opentype/spec/chapter2#feature-variations). The first supported matching record wins. Axis range endpoints are inclusive.
+- HVAR adjusts advance widths. GPOS can use variation data from GDEF to change glyph placement, pair spacing and mark attachment points.
+- The `gvar` table stores outline changes for variable TrueType fonts.
 
 ```typescript
 const font = await Font.fromFile("variable.ttf");
@@ -119,11 +139,6 @@ const face = new Face(font, {
   opsz: 18,
   slnt: -5
 });
-
-// The face automatically applies:
-// 1. HVAR deltas to advance widths
-// 2. GVAR deltas to glyph outlines
-// 3. Axis normalization to [-1, 1] range
 
 const glyphId = font.glyphIdForChar("g");
 const advance = face.advanceWidth(glyphId);  // adjusted by HVAR
