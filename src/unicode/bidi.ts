@@ -7,9 +7,9 @@ import { Direction } from "../types.ts";
 import {
 	getBidiCharType,
 	getEmbeddingLevels,
-	getMirroredCharacter,
 	getReorderedIndices,
 } from "./bidi/index.ts";
+import { mirrorLookup } from "./bidi/mirroring.ts";
 
 /**
  * Result of BiDi processing
@@ -96,9 +96,7 @@ export function reorderGlyphs(
  * Get mirrored character for RTL contexts
  */
 export function getMirror(codepoint: number): number {
-	const char = String.fromCodePoint(codepoint);
-	const mirrored = getMirroredCharacter(char);
-	return mirrored ? (mirrored.codePointAt(0) ?? codepoint) : codepoint;
+	return mirrorLookup()(codepoint);
 }
 
 /**

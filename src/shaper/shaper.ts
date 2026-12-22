@@ -93,7 +93,8 @@ import {
 	GlyphClass,
 	tag,
 } from "../types.ts";
-import { getMirror } from "../unicode/bidi.ts";
+import { mirrorLookup } from "../unicode/bidi/mirroring.ts";
+
 import { getCombiningClass } from "../unicode/normalize.ts";
 import { getScript, getScriptTag, type Script } from "../unicode/script.ts";
 import { isArabic, setupArabicMasks } from "./complex/arabic.ts";
@@ -186,21 +187,10 @@ function getFace(fontLike: FontLike): Face {
 	return face;
 }
 
-// Direct-mapped Unicode caches share storage across fonts. Verify the full
+// The mark cache is shared across fonts. Verify the full
 // key on every read so code points 512 apart cannot reuse one another's value.
-const mirrors = new Uint32Array(512),
-	mirrorKeys = new Uint32Array(512);
 const markKeys = new Uint32Array(512),
 	markValues = new Uint8Array(512);
-function mirrorCached(cp: number): number {
-	if (!Number.isInteger(cp)) return getMirror(cp);
-	const slot = cp & 511;
-	if (mirrorKeys[slot] !== cp) {
-		mirrors[slot] = getMirror(cp);
-		mirrorKeys[slot] = cp;
-	}
-	return mirrors[slot]!;
-}
 function markCached(cp: number): boolean {
 	const slot = cp & 511;
 	if (markKeys[slot] !== cp) {
@@ -789,14 +779,15 @@ function shapeBuffer(
 		mayHaveSelectors = mapFresh(font, glyphBuffer, input);
 	}
 
-	if (direction === "rtl") {
+	if (direction === "rtl" && glyphBuffer.infos.length) {
 		const infos = glyphBuffer.infos;
-		for (let j = 0; j < infos.length; j++) {
-			const info = infos[j]!;
-			if (info.codepoint < 0 || info.codepoint > 0x10ffff) continue;
-			const mirror = mirrorCached(info.codepoint);
-			if (mirror !== info.codepoint)
-				info.glyphId = font.glyphId(mirror) || info.glyphId;
+		const lookup = mirrorLookup();
+		for (let i = 0; i < infos.length; i++) {
+			const info = infos[i]!,
+				cp = info.codepoint;
+			if (cp < 0 || cp > 0x10ffff) continue;
+			const mirror = lookup(cp);
+			if (mirror !== cp) info.glyphId = font.glyphId(mirror) || info.glyphId;
 		}
 	}
 	// A mark shares its base cluster before any reordering or substitutions.
