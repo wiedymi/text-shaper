@@ -120,51 +120,41 @@ class RecordIndex<T> {
 	}
 }
 
-function indexRecords<T>(
-	reader: Reader,
+function indexedList<K extends string, T>(
+	key: K,
 	parse: (reader: Reader) => T,
-): RecordIndex<T> {
-	const count = reader.uint16();
-	reader.ensureRemaining(count * 6);
-	return new RecordIndex(new Array<T>(count), reader, parse);
+) {
+	// A frozen list can still finish decoding without replacing its accessor.
+	const descriptor = {
+		configurable: true,
+		enumerable: true,
+		get(this: { [pending]: RecordIndex<T> }) {
+			return this[pending].all();
+		},
+		set(this: { [pending]: RecordIndex<T> }, records: T[]) {
+			this[pending] = new RecordIndex(records, null, parse);
+		},
+	};
+	return (reader: Reader) => {
+		const count = reader.uint16();
+		reader.ensureRemaining(count * 6);
+		const index = new RecordIndex<T>(new Array(count), reader, parse);
+		return Object.defineProperty({ [pending]: index }, key, descriptor) as {
+			[pending]: RecordIndex<T>;
+		} & Record<K, T[]>;
+	};
 }
 
-function scriptRecord(reader: Reader): ScriptRecord {
+const layoutScripts = indexedList("scripts", (reader) => {
 	const scriptTag = reader.tag();
 	return { scriptTag, script: parseScript(reader, reader.offset16()) };
-}
+});
 
-function featureRecord(reader: Reader): FeatureRecord {
+const layoutFeatures = indexedList("features", (reader) => {
 	const featureTag = reader.tag();
 	reader.seek(reader.offset16());
 	return { featureTag, feature: parseFeature(reader) };
-}
-
-// Declare both accessors on their objects so a frozen list can finish
-// decoding without replacing a property.
-function layoutScripts(reader: Reader): LayoutScripts {
-	return {
-		[pending]: indexRecords(reader, scriptRecord),
-		get scripts() {
-			return this[pending]!.all();
-		},
-		set scripts(records: ScriptRecord[]) {
-			this[pending] = new RecordIndex(records, null, scriptRecord);
-		},
-	};
-}
-
-function layoutFeatures(reader: Reader): LayoutFeatures {
-	return {
-		[pending]: indexRecords(reader, featureRecord),
-		get features() {
-			return this[pending]!.all();
-		},
-		set features(records: FeatureRecord[]) {
-			this[pending] = new RecordIndex(records, null, featureRecord);
-		},
-	};
-}
+});
 
 /** Parse ScriptList */
 export function parseScriptList(reader: Reader): ScriptList {
