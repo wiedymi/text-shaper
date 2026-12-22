@@ -4,6 +4,7 @@ import {
 	getVariationGlyphId,
 	isVariationSelector,
 } from "../font/tables/cmap.ts";
+import { ClusterLevel } from "../types.ts";
 
 /**
  * Resolve Unicode variation sequences against the font's cmap format 14
@@ -21,12 +22,17 @@ export function applyVariationSelectors(
 ): boolean {
 	const infos = buffer.infos;
 	let sawSelector = false;
-	for (let i = 1; i < infos.length; i++) {
+	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
 		if (!info || !isVariationSelector(info.codepoint)) continue;
 		sawSelector = true;
 		const base = infos[i - 1];
-		if (!base || isVariationSelector(base.codepoint)) continue;
+		if (!base) continue;
+		if (isVariationSelector(base.codepoint)) {
+			if (buffer.clusterLevel === ClusterLevel.MonotoneGraphemes)
+				info.cluster = base.cluster;
+			continue;
+		}
 		const remapped = getVariationGlyphId(
 			font.cmap,
 			base.codepoint,
@@ -41,15 +47,18 @@ export function applyVariationSelectors(
 }
 
 /**
- * Drop variation-selector glyphs from the shaped output. Variation selectors
- * are default-ignorable code points: they participate in cmap format 14 and
- * GSUB/morx matching but must never surface as visible glyphs — without this
- * a font whose cmap maps U+FE0F (most color emoji fonts do) emits a stray
- * zero-advance glyph, and one without such a mapping emits .notdef.
+ * Remove selectors after a base before pair positioning. Leading selectors
+ * have no base to merge into. Return their count for default-ignorable handling.
  */
-export function hideVariationSelectors(buffer: GlyphBuffer): void {
+export function hideVariationSelectors(buffer: GlyphBuffer): number {
 	const infos = buffer.infos;
-	for (let i = 0; i < infos.length; i++) {
+	let leading = 0;
+	while (
+		leading < infos.length &&
+		isVariationSelector(infos[leading]!.codepoint)
+	)
+		leading++;
+	for (let i = leading; i < infos.length; i++) {
 		const info = infos[i];
 		if (info && isVariationSelector(info.codepoint)) {
 			buffer.markDeleted(i);
@@ -58,4 +67,5 @@ export function hideVariationSelectors(buffer: GlyphBuffer): void {
 	if (buffer.hasPendingDeletions()) {
 		buffer.compact();
 	}
+	return leading;
 }

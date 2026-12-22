@@ -674,8 +674,30 @@ function prepareInput(
 	return input;
 }
 
-// Fresh and pooled results both fill their arrays in a single pass.
-// Only the fresh path can rule out variation selectors while mapping.
+// Leave the public initializer in control of custom glyph mappings.
+// A cached cmap can also rule out selectors while filling the object pool.
+function mapPooled(
+	font: Font,
+	buffer: GlyphBuffer,
+	{ codepoints, clusters }: Pick<UnicodeBuffer, "codepoints" | "clusters">,
+): boolean {
+	const cmap =
+		codepoints.length && font.glyphId === defaultGlyphId
+			? font.cmap.bestSubtable
+			: null;
+	const cache = cmap && getLookupCache(cmap);
+	if (!cache) {
+		buffer.initFromCodepointsWithFont(codepoints, clusters, font);
+		return true;
+	}
+	let mayHaveSelectors = false;
+	buffer.initFromCodepoints(codepoints, clusters, (cp) => {
+		if (cp >= 0xfe00) mayHaveSelectors = true;
+		return lookupCached(cache, cp) ?? 0;
+	});
+	return mayHaveSelectors;
+}
+
 function mapFresh(
 	font: Font,
 	glyphBuffer: GlyphBuffer,
@@ -767,17 +789,9 @@ function shapeBuffer(
 
 	const indic = isIndicScript(script);
 	const input = prepareInput(font, buffer, script, indic);
-	// The pooled initializer owns its loop, so keep the full check for reused buffers.
-	let mayHaveSelectors = reuse;
-	if (reuse) {
-		glyphBuffer.initFromCodepointsWithFont(
-			input.codepoints,
-			input.clusters,
-			font,
-		);
-	} else {
-		mayHaveSelectors = mapFresh(font, glyphBuffer, input);
-	}
+	const mayHaveSelectors = reuse
+		? mapPooled(font, glyphBuffer, input)
+		: mapFresh(font, glyphBuffer, input);
 
 	if (direction === "rtl" && glyphBuffer.infos.length) {
 		const infos = glyphBuffer.infos;
@@ -834,16 +848,17 @@ function shapeBuffer(
 	}
 
 	// Variation selectors are default-ignorable. Keep them through the
-	// substitution stages so GSUB/morx can match them, then remove survivors
+	// substitution stages so GSUB/morx can match them, then remove paired selectors
 	// before positioning so they cannot interrupt adjacent pairs.
-	if (hasVariationSelectors) {
-		hideVariationSelectors(glyphBuffer);
-	}
+	const leadingSelectors = hasVariationSelectors
+		? hideVariationSelectors(glyphBuffer)
+		: 0;
 
 	// Initialize positions (using Face for variable font metrics)
 	const hasGpos = plan.gposLookups.length > 0;
 	const flags = initializePositions(face, glyphBuffer, digest, reuse, !hasGpos);
-	const hasIgnorables = !!(flags & PositionFlags.HasIgnorables);
+	const hasIgnorables =
+		!!(flags & PositionFlags.HasIgnorables) || leadingSelectors > 0;
 
 	// Apply GPOS or fallback positioning
 	if (hasGpos) {
@@ -863,7 +878,11 @@ function shapeBuffer(
 	) {
 		for (let i = 0; i < glyphBuffer.length; i++) {
 			const info = glyphBuffer.infos[i]!;
-			if (!isHiddenControl(font, info)) continue;
+			const hidden =
+				i < leadingSelectors
+					? info.glyphId === font.glyphId(info.codepoint)
+					: isHiddenControl(font, info);
+			if (!hidden) continue;
 			if (buffer.flags & BufferFlags.RemoveDefaultIgnorables)
 				glyphBuffer.markDeleted(i);
 			else {
