@@ -2,6 +2,7 @@ import type { Font } from "../../../src/font/font.ts";
 import { GlyphBuffer } from "../../../src/buffer/glyph-buffer.ts";
 import { __testing as shaper } from "../../../src/shaper/shaper.ts";
 import {
+	adjustMarkAnchor,
 	attachmentRows,
 	parseMarkBasePos,
 	parseMarkLigaturePos,
@@ -649,3 +650,51 @@ for (const freeze of [true, false]) {
 		});
 	}
 }
+
+test("lazy mark anchors resolve variation offsets from the anchor in each subtable", () => {
+	const data = [
+		1, 12, 18, 1, 24, 46, 1, 1, 7, 1, 1, 6,
+		1, 0, 6, 3, 1, 2, 10, 0, 3, 9, 0x8000,
+		1, 4, 1, 101, 202,
+	];
+	const tables = parseMarkBasePos(words([0, ...data, ...data]), [2, 2 + 2 * data.length]);
+	for (const table of tables.reverse()) {
+		const base = table.baseArray[0]!.baseAnchors[0]!;
+		const mark = table.markArray.markRecords[0]!.markAnchor;
+		expect(base).toEqual({ xCoordinate: 101, yCoordinate: 202 });
+		const pos = { xOffset: 100, yOffset: 200, xAdvance: 0, yAdvance: 0 };
+		adjustMarkAnchor(pos, base, mark, (index) => {
+			expect(index).toEqual({ deltaSetOuterIndex: 3, deltaSetInnerIndex: 9 });
+			return 7;
+		});
+		expect(pos.xOffset).toBe(93);
+	}
+});
+
+test("a failed lazy mark read preserves the other attachment array", () => {
+	const data = [
+		1, 12, 18, 1, 24, 30, 1, 1, 7, 1, 1, 6,
+		1, 0, 0xffff, 1, 4, 1, 101, 202,
+	];
+	const table = parseMarkMarkPos(words(data), [0])[0]!;
+	expect(() => table.mark1Array.markRecords).toThrow();
+	expect(table.mark2Array[0]!.mark2Anchors[0]?.yCoordinate).toBe(202);
+	expect(() => table.mark1Array.markRecords).toThrow();
+});
+
+test("simple attachment anchors preserve signed limits and respect the table boundary", () => {
+	const data = [
+		1, 12, 18, 1, 24, 36, 1, 1, 7, 1, 1, 6,
+		1, 0, 6, 1, -32768, 32767, 1, 4, 1, 32767, -32768,
+	];
+	const table = parseMarkBasePos(words(data), [0])[0]!;
+	expect(table.markArray.markRecords[0]!.markAnchor).toEqual({
+		xCoordinate: -32768, yCoordinate: 32767,
+	});
+	expect(table.baseArray[0]!.baseAnchors[0]).toEqual({
+		xCoordinate: 32767, yCoordinate: -32768,
+	});
+	const short = parseMarkBasePos(words(data, data.length * 2 - 1), [0])[0]!;
+	expect(() => short.baseArray).toThrow();
+	expect(short.markArray.markRecords[0]!.markAnchor.xCoordinate).toBe(-32768);
+});

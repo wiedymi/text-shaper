@@ -39,3 +39,32 @@ test("Syriac ligature sets remain readable when frozen before first use", async 
 	}
 	expect(count).toBeGreaterThan(0);
 });
+
+test("Naskh mark positions survive reading frozen targets before mark arrays", async () => {
+	const font = await Font.fromFile("tests/fixtures/NotoNaskhArabic[wght].ttf");
+	const run = () => shape(font, new UnicodeBuffer().addStr("بِسْمِ")
+		.setScript("Arab").setDirection(Direction.RTL));
+	const expected = run();
+	expect(expected.positions.some((p) => p.xOffset !== 0 && p.yOffset !== 0)).toBe(true);
+	const marks = [];
+	for (const lookup of font.gpos!.lookups) {
+		for (const table of lookup.subtables) {
+			if ("baseArray" in table) {
+				expect(Object.freeze(table).baseArray).toBeArray();
+				marks.push(table.markArray);
+			} else if ("ligatureArray" in table) {
+				expect(Object.freeze(table).ligatureArray).toBeArray();
+				marks.push(table.markArray);
+			} else if ("mark2Array" in table) {
+				expect(Object.freeze(table).mark2Array).toBeArray();
+				marks.push(table.mark1Array);
+			}
+		}
+	}
+	expect(marks.length).toBeGreaterThan(0);
+	for (const array of marks.reverse())
+		expect(Object.freeze(array).markRecords).toBeArray();
+	const after = run();
+	expect(after.infos).toEqual(expected.infos);
+	expect(after.positions).toEqual(expected.positions);
+});

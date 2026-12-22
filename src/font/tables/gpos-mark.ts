@@ -7,6 +7,7 @@ export { attachmentRows };
 
 import {
 	type Coverage,
+	parseCoverage,
 	parseCoverageAt,
 } from "../../layout/structures/coverage.ts";
 import type { VariationIndexTable } from "../../layout/structures/device.ts";
@@ -14,8 +15,8 @@ import type { GlyphPosition, int16, uint16 } from "../../types.ts";
 import {
 	type Reader,
 	tableView,
-	truncated,
 	uint16At,
+	uint32At,
 } from "../binary/reader.ts";
 import type { GposLookup, VariationDelta } from "./gpos.ts";
 
@@ -229,30 +230,51 @@ export function parseMarkArray(reader: Reader): MarkArray {
 
 // Reject a truncated offset matrix up front. Mark lookups decode the
 // anchors only when both glyphs match their respective coverages.
-function anchorRowCount(reader: Reader, classes: number): number {
+function anchorRowCount(reader: Reader, start: number, classes: number) {
+	reader.seek(start);
 	reader.ensureRemaining(2);
 	const count = reader.uint16();
 	reader.ensureRemaining(count * classes * 2);
 	return count;
 }
 
-// Anchor offsets are relative to the start of this matrix.
-function readAnchorRow(reader: Reader, classes: number) {
-	const anchors: (Anchor | null)[] = new Array(classes);
-	for (let j = 0; j < classes; j++)
-		anchors[j] = parseAnchorAt(reader, reader.offset16());
+// Format 1 stores only a signed coordinate pair. Keep the full parser
+// for contour points, variation offsets and truncated anchors.
+function attachmentAnchor(reader: Reader, offset: number): Anchor {
+	if (offset + 6 <= reader.length && reader[uint16At](offset) === 1)
+		return coordinates(reader[uint32At](offset + 2));
+	reader.seek(offset);
+	return parseAnchor(reader);
+}
+
+// Mark and target records share one reader. Each access starts at the
+// requested row, even if a previous anchor was truncated.
+function readAnchorRow(
+	reader: Reader,
+	start: number,
+	index: number,
+	classes: number,
+) {
+	const row = start + 2 + 2 * index * classes;
+	const anchors = new Array<Anchor | null>(classes);
+	for (let j = 0; j < classes; j++) {
+		const offset = reader[uint16At](row + 2 * j);
+		anchors[j] = offset ? attachmentAnchor(reader, start + offset) : null;
+	}
 	return anchors;
 }
 
-function markRows(reader: Reader): MarkArray {
+function markRows(reader: Reader, offset: number): MarkArray {
+	reader.seek(offset);
 	reader.ensureRemaining(2);
 	const count = reader.uint16();
 	reader.ensureRemaining(count * 4);
 	const rows = new LazyRows(new Array<MarkRecord>(count), (index) => {
-		reader.seek(2 + index * 4);
-		const entry = reader.uint32();
-		reader.seek(entry & 0xffff);
-		return { markClass: entry >>> 16, markAnchor: parseAnchor(reader) };
+		const entry = reader[uint32At](offset + 2 + index * 4);
+		return {
+			markClass: entry >>> 16,
+			markAnchor: attachmentAnchor(reader, offset + (entry & 0xffff)),
+		};
 	});
 	return markRecords({}, rows);
 }
@@ -266,15 +288,13 @@ export function getMarkRecord(array: MarkArray, index: number) {
 
 function anchorMatrix<T>(
 	reader: Reader,
+	start: number,
 	classes: number,
 	record: (anchors: (Anchor | null)[]) => T,
 ) {
-	return new LazyRows(
-		new Array<T>(anchorRowCount(reader, classes)),
-		(index) => {
-			reader.seek(2 + index * classes * 2);
-			return record(readAnchorRow(reader, classes));
-		},
+	const count = anchorRowCount(reader, start, classes);
+	return new LazyRows(new Array<T>(count), (index) =>
+		record(readAnchorRow(reader, start, index, classes)),
 	);
 }
 
@@ -315,163 +335,135 @@ export function parseCursivePos(
 	return subtables;
 }
 
-export function parseMarkBasePos(
+// GPOS 4, 5 and 6 share a format 1 header. The coverage and array
+// offsets are relative to the subtable. Each array owns its anchor offsets.
+function parseAttachments<T>(
 	reader: Reader,
-	subtableOffsets: number[],
-): MarkBasePosSubtable[] {
-	const subtables: MarkBasePosSubtable[] = [];
-
-	for (let i = 0; i < subtableOffsets.length; i++) {
-		const offset = subtableOffsets[i]!;
+	offsets: number[],
+	make: (
+		mark: Coverage,
+		target: Coverage,
+		classes: number,
+		marks: MarkArray,
+		subtable: Reader,
+		start: number,
+	) => T,
+): T[] {
+	const subtables: T[] = [];
+	for (const offset of offsets) {
 		const r = reader.sliceFrom(offset);
 		r.ensureRemaining(2);
-		const format = r.uint16();
+		if (r.uint16() !== 1) continue;
+		r.ensureRemaining(10);
+		const coverages = r.uint32();
+		const classes = r.uint16();
+		const arrays = r.uint32();
+		r.seek(coverages >>> 16);
+		const mark = parseCoverage(r);
+		r.seek(coverages & 0xffff);
+		const target = parseCoverage(r);
+		const marks = markRows(r, arrays >>> 16);
+		subtables.push(make(mark, target, classes, marks, r, arrays & 0xffff));
+	}
+	return subtables;
+}
 
-		if (format === 1) {
-			r.ensureRemaining(10);
-			const markCoverageOffset = r.offset16();
-			const baseCoverageOffset = r.offset16();
-			const markClassCount = r.uint16();
-			const markArrayOffset = r.offset16();
-			const baseArrayOffset = r.offset16();
-
-			const markCoverage = parseCoverageAt(r, markCoverageOffset);
-			const baseCoverage = parseCoverageAt(r, baseCoverageOffset);
-			const markArray = markRows(r.sliceFrom(markArrayOffset));
-
+export function parseMarkBasePos(
+	reader: Reader,
+	offsets: number[],
+): MarkBasePosSubtable[] {
+	return parseAttachments(
+		reader,
+		offsets,
+		(
+			markCoverage,
+			baseCoverage,
+			markClassCount,
+			markArray,
+			subtable,
+			start,
+		) => {
 			const rows = anchorMatrix(
-				r.sliceFrom(baseArrayOffset),
+				subtable,
+				start,
 				markClassCount,
 				(baseAnchors) => ({ baseAnchors }),
 			);
-			subtables.push(
-				baseTable(
-					{
-						markCoverage,
-						baseCoverage,
-						markClassCount,
-						markArray,
-					},
-					rows,
-				),
+			return baseTable(
+				{ markCoverage, baseCoverage, markClassCount, markArray },
+				rows,
 			);
-		}
-	}
-
-	return subtables;
+		},
+	);
 }
 
 export function parseMarkLigaturePos(
 	reader: Reader,
-	subtableOffsets: number[],
+	offsets: number[],
 ): MarkLigaturePosSubtable[] {
-	const subtables: MarkLigaturePosSubtable[] = [];
-
-	for (let i = 0; i < subtableOffsets.length; i++) {
-		const offset = subtableOffsets[i]!;
-		const r = reader.sliceFrom(offset);
-		r.ensureRemaining(2);
-		const format = r.uint16();
-
-		if (format === 1) {
-			r.ensureRemaining(10);
-			const markCoverageOffset = r.offset16();
-			const ligatureCoverageOffset = r.offset16();
-			const markClassCount = r.uint16();
-			const markArrayOffset = r.offset16();
-			const ligatureArrayOffset = r.offset16();
-
-			const markCoverage = parseCoverageAt(r, markCoverageOffset);
-			const ligatureCoverage = parseCoverageAt(r, ligatureCoverageOffset);
-			const markArray = markRows(r.sliceFrom(markArrayOffset));
-
-			// Parse ligature array
-			const ligArrayReader = r.sliceFrom(ligatureArrayOffset);
-			ligArrayReader.ensureRemaining(2);
-			const ligatureCount = ligArrayReader.uint16();
-			ligArrayReader.ensureRemaining(ligatureCount * 2);
-			const offsets = ligArrayReader.uint16Array(ligatureCount);
-			// Check all row bounds now, but only decode the anchors on a match.
-			for (let i = 0; i < offsets.length; i++) {
-				const offset = offsets[i]!;
-				const size = ligArrayReader[uint16At](offset) * markClassCount * 2;
-				const remaining = ligArrayReader.length - offset - 2;
-				if (size > remaining) truncated(size, remaining);
-			}
-
-			const rows = new LazyRows(
-				new Array<LigatureAttach>(ligatureCount),
-				(index) => {
-					const attachment = ligArrayReader.sliceFrom(offsets[index]!);
-					const count = anchorRowCount(attachment, markClassCount);
-					const componentRecords: ComponentRecord[] = new Array(count);
-					for (let i = 0; i < count; i++) {
-						componentRecords[i] = {
-							ligatureAnchors: readAnchorRow(attachment, markClassCount),
-						};
-					}
-					return { componentRecords };
-				},
+	return parseAttachments(
+		reader,
+		offsets,
+		(
+			markCoverage,
+			ligatureCoverage,
+			markClassCount,
+			markArray,
+			subtable,
+			start,
+		) => {
+			subtable.seek(start);
+			subtable.ensureRemaining(2);
+			const count = subtable.uint16();
+			subtable.ensureRemaining(count * 2);
+			const attachment = (index: number) =>
+				start + subtable[uint16At](start + 2 + index * 2);
+			// Validate all component matrices now. Read individual anchors on demand.
+			for (let i = 0; i < count; i++)
+				anchorRowCount(subtable, attachment(i), markClassCount);
+			const rows = new LazyRows(new Array<LigatureAttach>(count), (index) => {
+				const base = attachment(index);
+				const components = anchorRowCount(subtable, base, markClassCount);
+				const componentRecords = new Array<ComponentRecord>(components);
+				for (let j = 0; j < components; j++)
+					componentRecords[j] = {
+						ligatureAnchors: readAnchorRow(subtable, base, j, markClassCount),
+					};
+				return { componentRecords };
+			});
+			return ligatureTable(
+				{ markCoverage, ligatureCoverage, markClassCount, markArray },
+				rows,
 			);
-			subtables.push(
-				ligatureTable(
-					{
-						markCoverage,
-						ligatureCoverage,
-						markClassCount,
-						markArray,
-					},
-					rows,
-				),
-			);
-		}
-	}
-
-	return subtables;
+		},
+	);
 }
 
 export function parseMarkMarkPos(
 	reader: Reader,
-	subtableOffsets: number[],
+	offsets: number[],
 ): MarkMarkPosSubtable[] {
-	const subtables: MarkMarkPosSubtable[] = [];
-
-	for (let i = 0; i < subtableOffsets.length; i++) {
-		const offset = subtableOffsets[i]!;
-		const r = reader.sliceFrom(offset);
-		r.ensureRemaining(2);
-		const format = r.uint16();
-
-		if (format === 1) {
-			r.ensureRemaining(10);
-			const mark1CoverageOffset = r.offset16();
-			const mark2CoverageOffset = r.offset16();
-			const markClassCount = r.uint16();
-			const mark1ArrayOffset = r.offset16();
-			const mark2ArrayOffset = r.offset16();
-
-			const mark1Coverage = parseCoverageAt(r, mark1CoverageOffset);
-			const mark2Coverage = parseCoverageAt(r, mark2CoverageOffset);
-			const mark1Array = markRows(r.sliceFrom(mark1ArrayOffset));
-
+	return parseAttachments(
+		reader,
+		offsets,
+		(
+			mark1Coverage,
+			mark2Coverage,
+			markClassCount,
+			mark1Array,
+			subtable,
+			start,
+		) => {
 			const rows = anchorMatrix(
-				r.sliceFrom(mark2ArrayOffset),
+				subtable,
+				start,
 				markClassCount,
 				(mark2Anchors) => ({ mark2Anchors }),
 			);
-			subtables.push(
-				markTable(
-					{
-						mark1Coverage,
-						mark2Coverage,
-						markClassCount,
-						mark1Array,
-					},
-					rows,
-				),
+			return markTable(
+				{ mark1Coverage, mark2Coverage, markClassCount, mark1Array },
+				rows,
 			);
-		}
-	}
-
-	return subtables;
+		},
+	);
 }
