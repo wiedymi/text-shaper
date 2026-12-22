@@ -114,6 +114,10 @@ test("context lookups scan each shared final coverage once", () => {
 	expect(lookup[lastInput]?.mayHave(7)).toBe(false);
 	expect(scans).toBe(1);
 	expect(lookup.subtables).toHaveLength(3);
+	expect(lookup[lastInput]?.mayHave(8)).toBe(true);
+	lookup.subtables = [];
+	expect(lookup[lastInput]).toBeUndefined();
+	expect(lookup.subtables).toHaveLength(0);
 });
 
 test("extension offsets are relative to each wrapper", () => {

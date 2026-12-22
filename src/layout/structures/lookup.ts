@@ -153,17 +153,20 @@ export function createLookup<T extends number, S>(
 		seen?.add(offset);
 		addCoverage(reader, offset, digest);
 	}
+	// Initialize the fixed fields before the symbol keys. This keeps
+	// record creation fast while sharing the subtable accessor.
 	const lookup = {
-		[lastInput]:
-			kind === SubtableFormats.Context
-				? finalCoverage(reader, offsets)
-				: undefined,
 		type,
 		flag: header.lookupFlag,
 		markFilteringSet: header.markFilteringSet,
 		digest,
-		[lazy]: () => parse(reader, offsets),
 	};
+	const slots = lookup as typeof lookup & Slots<S>;
+	slots[lastInput] =
+		kind === SubtableFormats.Context
+			? finalCoverage(reader, offsets)
+			: undefined;
+	slots[lazy] = parse.bind(undefined, reader, offsets);
 	return Object.defineProperty(
 		lookup,
 		"subtables",
