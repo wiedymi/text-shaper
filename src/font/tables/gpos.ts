@@ -112,6 +112,8 @@ export type PairPosSubtable = PairPosFormat1 | PairPosFormat2;
 const packedPairs = Symbol("packedPairs");
 // Keep the original layout even if a caller edits the public format flags.
 interface PackedPairs {
+	// A sealed table cannot replace the accessor with its decoded array.
+	rows?: PairSet[];
 	offsets: Uint16Array;
 	data: DataView;
 	stride: number;
@@ -394,38 +396,25 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 		for (let i = 0; i < pairSetOffsets.length; i++) pairSetOffsets[i]! -= start;
 		reader.seek(start);
 		const data = new DataView(reader.uint8Array(end - start).buffer);
-		return {
-			format: 1,
+		const packed = {
+			offsets: pairSetOffsets,
+			data,
+			stride,
+			format1: valueFormat1,
+			format2: valueFormat2,
+		};
+		const table = {
+			format: 1 as const,
 			coverage,
 			valueFormat1,
 			valueFormat2,
-			[packedPairs]: {
-				offsets: pairSetOffsets,
-				data,
-				stride,
-				format1: valueFormat1,
-				format2: valueFormat2,
-			},
-			get pairSets() {
-				const rows = readPairSets(
-					new Reader(data),
-					pairSetOffsets,
-					valueFormat1,
-					valueFormat2,
-				);
-				this.pairSets = rows;
-				return rows;
-			},
-			set pairSets(value: PairSet[]) {
-				this[packedPairs] = undefined;
-				Object.defineProperty(this, "pairSets", {
-					value,
-					enumerable: true,
-					configurable: true,
-					writable: true,
-				});
-			},
+			[packedPairs]: packed,
 		};
+		return Object.defineProperty(
+			table,
+			"pairSets",
+			pairDescriptor,
+		) as PairPosFormat1;
 	}
 	const pairSets = readPairSets(
 		reader,
@@ -435,6 +424,41 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 	);
 	return { format: 1, coverage, valueFormat1, valueFormat2, pairSets };
 }
+
+// Share the accessor across tables. Public edits take precedence over
+// the compact data, including when the table itself is read-only.
+const pairDescriptor = {
+	configurable: true,
+	enumerable: true,
+	get(this: PairPosFormat1) {
+		const packed = this[packedPairs]!;
+		if (packed.rows) return packed.rows;
+		const rows = readPairSets(
+			new Reader(packed.data),
+			packed.offsets,
+			packed.format1,
+			packed.format2,
+		);
+		if (Object.isSealed(this)) packed.rows = rows;
+		else this.pairSets = rows;
+		return rows;
+	},
+	set(this: PairPosFormat1, value: PairSet[]) {
+		if (Object.isSealed(this)) {
+			if (Object.isFrozen(this))
+				throw new TypeError("Frozen pair positioning table");
+			this[packedPairs]!.rows = value;
+			return;
+		}
+		this[packedPairs] = undefined;
+		Object.defineProperty(this, "pairSets", {
+			value,
+			enumerable: true,
+			configurable: true,
+			writable: true,
+		});
+	},
+};
 
 function readPairSets(
 	reader: Reader,
@@ -501,30 +525,34 @@ function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 	// The common kerning matrix needs only two bytes per cell. Switch to
 	// writable records on first public access so later edits stay visible.
 	if (!stride || (valueFormat1 === ValueFormat.XAdvance && !valueFormat2)) {
-		const advances = stride
+		let advances: Int16Array | undefined = stride
 			? reader.int16Array(class1Count * class2Count)
 			: emptyAdvances;
+		let rows: Class1Record[] | undefined;
 		return {
 			...table,
-			[classAdvances]: advances,
+			get [classAdvances]() {
+				return advances;
+			},
 			get class1Records() {
-				const rows = !stride
-					? emptyClassRows(class1Count, class2Count)
-					: readClassRows(class1Count, class2Count, (index) => ({
-							value1: { xAdvance: advances[index]! },
-							value2: {},
-						}));
-				this.class1Records = rows;
-				return rows;
+				const matrix = advances;
+				if (matrix) {
+					rows =
+						matrix === emptyAdvances
+							? emptyClassRows(class1Count, class2Count)
+							: readClassRows(class1Count, class2Count, (index) => ({
+									value1: { xAdvance: matrix[index]! },
+									value2: {},
+								}));
+					advances = undefined;
+				}
+				return rows!;
 			},
 			set class1Records(value: Class1Record[]) {
-				this[classAdvances] = undefined;
-				Object.defineProperty(this, "class1Records", {
-					value,
-					enumerable: true,
-					configurable: true,
-					writable: true,
-				});
+				if (Object.isFrozen(this))
+					throw new TypeError("Frozen pair positioning table");
+				advances = undefined;
+				rows = value;
 			},
 		};
 	}
@@ -608,7 +636,7 @@ export function explicitPair(
 	second: GlyphId,
 ): number | PairValueRecord | undefined {
 	const packed = table[packedPairs];
-	if (!packed) {
+	if (!packed || packed.rows) {
 		const set = table.pairSets[index];
 		return set
 			? (findPairValueRecord(set.pairValueRecords, second) ?? undefined)
@@ -766,7 +794,7 @@ export function applyPairSubtables(
 
 		if (subtable.format === 1) {
 			const packed = subtable[packedPairs];
-			if (packed) {
+			if (packed && !packed.rows) {
 				const offset = packedOffset(packed, coverageIndex, secondGlyph);
 				if (offset < 0) continue;
 				if (packed.format1 === ValueFormat.XAdvance && !packed.format2)

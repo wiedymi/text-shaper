@@ -583,3 +583,69 @@ test("class pairs with no value fields respect the declared bounds", () => {
 		expect(getKerning(lookup, 6, 7)).toBeNull();
 	}
 });
+
+for (const freeze of [true, false]) {
+	const state = freeze ? "frozen" : "sealed";
+	test(state + " mark subtables expose their rows without losing edits", () => {
+		const data = [
+			1, 12, 18, 1, 24, 36, 1, 1, 5, 1, 1, 6, 1, 0, 6, 1, 10, -10,
+			1, 4, 1, 25, -25,
+		];
+		const ligatures = [...data.slice(0, 18), 1, 4, ...data.slice(18)];
+		for (const [table, key] of [
+			[parseMarkBasePos(words(data), [0])[0]!, "baseArray"],
+			[parseMarkMarkPos(words(data), [0])[0]!, "mark2Array"],
+			[parseMarkLigaturePos(words(ligatures), [0])[0]!, "ligatureArray"],
+		] as const) {
+			const first = table[attachmentRows]!.read(0);
+			if (freeze) Object.freeze(table);
+			else Object.seal(table);
+			const rows = Reflect.get(table, key);
+			expect(rows[0]).toBe(first);
+			expect(Reflect.get(table, key)).toBe(rows);
+			const copy = { ...table, [key]: [] };
+			expect(copy[attachmentRows]).toBeUndefined();
+			expect(Reflect.get(copy, key)).toHaveLength(0);
+			if (freeze) expect(() => Reflect.set(table, key, [])).toThrow(TypeError);
+			else {
+				Reflect.set(table, key, []);
+				expect(Reflect.get(table, key)).toHaveLength(0);
+			}
+			expect(rows[0]).toBe(first);
+		}
+	});
+
+	for (const [label, body] of [
+		["explicit", [1, 12, 4, 0, 1, 18, 1, 1, 5, 1, 6, -19]],
+		["class", [2, 18, 4, 0, 0, 0, 1, 1, -19, 1, 1, 5]],
+	] as const) {
+		test(state + " " + label + " kerning keeps public rows live", () => {
+			const lookup = __testing.parseGposLookup(words([2, 0, 1, 8, ...body]));
+			if (lookup?.type !== GposLookupType.Pair) throw new Error("expected pairs");
+			const table = lookup.subtables[0]!;
+			if (freeze) Object.freeze(table);
+			else Object.seal(table);
+			expect(getKerning(lookup, 5, 6)?.xAdvance1).toBe(-19);
+			if (table.format === 1) {
+				const rows = table.pairSets;
+				expect(table.pairSets).toBe(rows);
+				rows[0]!.pairValueRecords[0]!.value1.xAdvance = 13;
+			} else {
+				const rows = table.class1Records;
+				expect(table.class1Records).toBe(rows);
+				rows[0]!.class2Records[0]!.value1.xAdvance = 13;
+			}
+			expect(getKerning(lookup, 5, 6)?.xAdvance1).toBe(13);
+			const key = table.format === 1 ? "pairSets" : "class1Records";
+			const copy = { ...lookup, subtables: [{ ...table, [key]: [] }] };
+			expect(getKerning(copy, 5, 6)).toBeNull();
+			if (freeze) {
+				expect(() => Reflect.set(table, key, [])).toThrow(TypeError);
+				expect(getKerning(lookup, 5, 6)?.xAdvance1).toBe(13);
+			} else {
+				Reflect.set(table, key, []);
+				expect(getKerning(lookup, 5, 6)).toBeNull();
+			}
+		});
+	}
+}

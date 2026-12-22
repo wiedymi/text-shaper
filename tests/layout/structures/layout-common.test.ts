@@ -12,11 +12,45 @@ import {
 	findScript,
 	findLangSys,
 	getFeature,
+	parseLayoutTable,
+	selectedFeature,
 } from "../../../src/layout/structures/layout-common.ts";
 
 function createBuffer(...bytes: number[]): ArrayBuffer {
 	return new Uint8Array(bytes).buffer;
 }
+
+function oneFeature(count: number) {
+	// Empty script and lookup lists at 10. Feature list at 12.
+	const reader = new Reader(createBuffer(
+		0, 1, 0, 0, 0, 10, 0, 12, 0, 10, 0, 0,
+		0, 1, 0x6c, 0x69, 0x67, 0x61, 0, 8,
+		0, 0, 0, count, 0, 7,
+	));
+	return parseLayoutTable(reader, () => null).featureList;
+}
+
+test("a disabled feature can be enabled later and retains public edits", () => {
+	const list = oneFeature(1);
+	const enabled = new Set<number>();
+	expect(selectedFeature(list, 0, enabled)).toBeNull();
+	enabled.add(0x6c696761);
+	const record = selectedFeature(list, 0, enabled)!;
+	expect(record.feature.lookupListIndices).toEqual([7]);
+	expect(getFeature(list, 0)).toBe(record);
+	record.featureTag = 0x6d61726b;
+	expect(selectedFeature(list, 0, enabled)).toBeNull();
+	enabled.add(record.featureTag);
+	expect(selectedFeature(list, 0, enabled)).toBe(record);
+	expect(list.features[0]).toBe(record);
+	expect(selectedFeature(list, 0, enabled)).toBe(record);
+});
+
+test("disabled features still validate the entire list of lookup indices", () => {
+	const list = oneFeature(2);
+	expect(() => selectedFeature(list, 0, new Set())).toThrow("need 4 bytes, have 2");
+	expect(() => getFeature(list, 0)).toThrow("need 4 bytes, have 2");
+});
 
 test("a partial feature header leaves the reader at its start", () => {
 	const reader = new Reader(createBuffer(0, 0xff, 0xfe, 0, 0), 1, 3);

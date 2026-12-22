@@ -11,8 +11,8 @@ import { findMatchingFeatureVariation } from "../layout/structures/feature-varia
 import {
 	findLangSys,
 	findScript,
-	getFeature,
 	layoutLookups,
+	selectedFeature,
 } from "../layout/structures/layout-common.ts";
 import type { Tag, uint16 } from "../types.ts";
 import { FeatureTags, tag } from "../types.ts";
@@ -519,55 +519,66 @@ function collectLookups(
 	const required = langSys.requiredFeatureIndex;
 	for (let f = required === 0xffff ? 0 : -1; f < featureIndices.length; f++) {
 		const featureIndex = f < 0 ? required : featureIndices[f]!;
-		const featureRecord = getFeature(gsub.featureList, featureIndex);
+		const featureRecord = selectedFeature(
+			gsub.featureList,
+			featureIndex,
+			f < 0 ? undefined : enabledFeatures,
+		);
 		if (!featureRecord) continue;
-
-		if (f < 0 || enabledFeatures.has(featureRecord.featureTag)) {
-			// Check if this feature has a substitution
-			const substitutedLookups = featureSubstitutions?.get(featureIndex);
-			const lookups =
-				substitutedLookups ?? featureRecord.feature.lookupListIndices;
-			const mask = f < 0 ? 0 : (forms?.get(featureRecord.featureTag) ?? 0);
-			const feature = featureRecord.featureTag;
-			const policy =
-				feature === markTag || feature === mkmkTag
-					? JoinerPolicy.Block
-					: feature === cligTag || feature === ligaTag || feature === rligTag
-						? JoinerPolicy.Skip
-						: undefined;
-			// Required variations run before the script stages, even when
-			// their lookup indices follow the standard lookups in the font.
-			let stage = 0;
-			if (feature === rvrnTag) {
-				order ??= new Uint8Array(indexed.length);
-				stage = 1;
-			} else if (stages) {
-				const index = stages.indexOf(feature);
-				if (index >= 0) stage = index + 2;
+		// Check if this feature has a substitution
+		const substitutedLookups = featureSubstitutions?.get(featureIndex);
+		const lookups =
+			substitutedLookups ?? featureRecord.feature.lookupListIndices;
+		const mask = f < 0 ? 0 : (forms?.get(featureRecord.featureTag) ?? 0);
+		const feature = featureRecord.featureTag;
+		const policy =
+			feature === markTag || feature === mkmkTag
+				? JoinerPolicy.Block
+				: feature === cligTag || feature === ligaTag || feature === rligTag
+					? JoinerPolicy.Skip
+					: undefined;
+		// Required variations run before the script stages, even when
+		// their lookup indices follow the standard lookups in the font.
+		let stage = 0;
+		if (feature === rvrnTag) {
+			order ??= new Uint8Array(indexed.length);
+			stage = 1;
+		} else if (stages) {
+			const index = stages.indexOf(feature);
+			if (index >= 0) stage = index + 2;
+		}
+		for (const index of lookups) {
+			if (index >= indexed.length) continue;
+			let entry = entries[index];
+			if (!entry) {
+				const lookup = indexed.get(index);
+				if (!lookup) continue;
+				entry = { index, lookup };
+				if (mask) entry.featureMask = mask;
+				entries[index] = entry;
+				result.push(entry);
+			} else if (entry.featureMask) {
+				// An unconditional feature overrides any form restriction.
+				if (mask) entry.featureMask |= mask;
+				else delete entry.featureMask;
 			}
-			for (const index of lookups) {
-				if (index >= indexed.length) continue;
-				let entry = entries[index];
-				if (!entry) {
-					const lookup = indexed.get(index);
-					if (!lookup) continue;
-					entry = { index, lookup };
-					if (mask) entry.featureMask = mask;
-					entries[index] = entry;
-					result.push(entry);
-				} else if (entry.featureMask) {
-					// An unconditional feature overrides any form restriction.
-					if (mask) entry.featureMask |= mask;
-					else delete entry.featureMask;
-				}
-				if (policy !== undefined) entry.joinerPolicy = policy;
-				if (order && stage && (!order[index] || stage < order[index]!))
-					order[index] = stage;
-			}
+			if (policy !== undefined) entry.joinerPolicy = policy;
+			if (order && stage && (!order[index] || stage < order[index]!))
+				order[index] = stage;
 		}
 	}
 
 	if (result.length < 2) return result;
+	// The index already has file order. Scan it when that costs at most
+	// eight slots per selected lookup. Sort sparse and staged plans below.
+	if (!order && entries.length <= 8 * result.length) {
+		let n = 0;
+		for (let i = 0; i < entries.length; i++) {
+			const item = entries[i];
+			if (item) result[n++] = item;
+		}
+		return result;
+	}
 	const last = (stages?.length ?? 0) + 2;
 	result.sort(
 		order

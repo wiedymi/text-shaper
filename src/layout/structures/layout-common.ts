@@ -1,4 +1,4 @@
-import type { Reader } from "../../font/binary/reader.ts";
+import { type Reader, uint16At, uint32At } from "../../font/binary/reader.ts";
 import type { Tag, uint16 } from "../../types.ts";
 import type { SequenceLookupRecord } from "./chaining.ts";
 import { type Coverage, parseCoverageAt } from "./coverage.ts";
@@ -275,8 +275,8 @@ export function findScript(
 		const reader = index.reader;
 		// Search file order, including duplicate tags and unsorted lists.
 		for (let i = 0; i < index.records.length; i++) {
-			reader.seek(2 + i * 6);
-			if (reader.tag() === scriptTag) return index.read(reader, i).script;
+			if (reader[uint32At](2 + i * 6) === scriptTag)
+				return index.read(reader, i).script;
 		}
 		return null;
 	}
@@ -324,6 +324,16 @@ export function getFeature(
 	featureList: FeatureList,
 	index: number,
 ): FeatureRecord | null {
+	return selectedFeature(featureList, index);
+}
+
+// A language system can reference many disabled features. Validate their
+// lookup lists without copying the indices until a plan or caller needs them.
+export function selectedFeature(
+	featureList: FeatureList,
+	index: number,
+	enabled?: ReadonlySet<Tag>,
+): FeatureRecord | null {
 	const directory = (featureList as LayoutFeatures)[pending];
 	if (directory?.reader) {
 		if (
@@ -332,9 +342,25 @@ export function getFeature(
 			!Number.isInteger(index)
 		)
 			return null;
-		return directory.read(directory.reader, index);
+		if (!enabled) return directory.read(directory.reader, index);
+		const existing = directory.records[index];
+		if (existing) return enabled.has(existing.featureTag) ? existing : null;
+		const at = 2 + 6 * index;
+		const reader = directory.reader;
+		const featureTag = reader[uint32At](at);
+		const offset = reader[uint16At](at + 4);
+		reader.seek(offset);
+		if (!enabled.has(featureTag)) {
+			const count = reader.uint32() & 0xffff;
+			reader.ensureRemaining(count * 2);
+			return null;
+		}
+		const record = { featureTag, feature: parseFeature(reader) };
+		directory.records[index] = record;
+		return record;
 	}
-	return featureList.features[index] ?? null;
+	const item = featureList.features[index];
+	return item && (!enabled || enabled.has(item.featureTag)) ? item : null;
 }
 
 // OpenType feature and context records refer to the original lookup indices.

@@ -4,7 +4,12 @@ import {
 } from "../../layout/structures/coverage.ts";
 import type { VariationIndexTable } from "../../layout/structures/device.ts";
 import type { GlyphPosition, int16, uint16 } from "../../types.ts";
-import { type Reader, tableView } from "../binary/reader.ts";
+import {
+	type Reader,
+	tableView,
+	truncated,
+	uint16At,
+} from "../binary/reader.ts";
 import type { GposLookup, VariationDelta } from "./gpos.ts";
 
 const xVariation = Symbol("xVariation");
@@ -258,19 +263,6 @@ class LazyRows<T> {
 	}
 }
 
-// Mark anchors have offsets relative to the MarkArray. Keep all directory
-// bounds eager, but decode only the marks that actually attach.
-const markDescriptor = {
-	enumerable: true,
-	configurable: true,
-	get(this: MarkArray) {
-		return this[attachmentRows]!.all();
-	},
-	set(this: MarkArray, records: MarkRecord[]) {
-		this[attachmentRows] = new LazyRows(records);
-	},
-};
-
 function markRows(reader: Reader): MarkArray {
 	reader.ensureRemaining(2);
 	const count = reader.uint16();
@@ -281,17 +273,7 @@ function markRows(reader: Reader): MarkArray {
 		reader.seek(entry & 0xffff);
 		return { markClass: entry >>> 16, markAnchor: parseAnchor(reader) };
 	});
-	// A spread copy must carry only the public records. Otherwise an
-	// override on the copy would still read from the original row cache.
-	const array = Object.defineProperty({}, attachmentRows, {
-		value: rows,
-		writable: true,
-	});
-	return Object.defineProperty(
-		array,
-		"markRecords",
-		markDescriptor,
-	) as MarkArray;
+	return markRecords({}, rows);
 }
 
 export function getMarkRecord(array: MarkArray, index: number) {
@@ -315,19 +297,43 @@ function anchorMatrix<T>(
 	);
 }
 
-function exposeRows(
-	target: { [attachmentRows]?: unknown },
-	key: string,
-	value: unknown[],
-) {
-	target[attachmentRows] = undefined;
-	Object.defineProperty(target, key, {
-		value,
-		writable: true,
-		configurable: true,
+// Keep the private row cache out of spread copies. A sealed table
+// can finish decoding without redefining its public accessor.
+function rowTable<K extends string>(key: K) {
+	const descriptor = {
 		enumerable: true,
-	});
+		configurable: true,
+		get<T>(this: { [attachmentRows]: LazyRows<T> }) {
+			const records = this[attachmentRows].all();
+			if (!Object.isSealed(this)) expose(this, records);
+			return records;
+		},
+		set<T>(this: { [attachmentRows]: LazyRows<T> }, records: T[]) {
+			if (Object.isSealed(this)) this[attachmentRows] = new LazyRows(records);
+			else expose(this, records);
+		},
+	};
+	function expose<T>(target: { [attachmentRows]?: LazyRows<T> }, records: T[]) {
+		target[attachmentRows] = undefined;
+		Object.defineProperty(target, key, {
+			value: records,
+			writable: true,
+			configurable: true,
+			enumerable: true,
+		});
+	}
+	return <S extends object, T>(table: S, rows: LazyRows<T>) => {
+		Object.defineProperty(table, attachmentRows, {
+			value: rows,
+			writable: true,
+		});
+		return Object.defineProperty(table, key, descriptor) as S & Record<K, T[]>;
+	};
 }
+const markRecords = rowTable("markRecords");
+const baseTable = rowTable("baseArray");
+const ligatureTable = rowTable("ligatureArray");
+const markTable = rowTable("mark2Array");
 
 export function parseCursivePos(
 	reader: Reader,
@@ -390,21 +396,17 @@ export function parseMarkBasePos(
 				markClassCount,
 				(baseAnchors) => ({ baseAnchors }),
 			);
-			subtables.push({
-				[attachmentRows]: rows,
-				markCoverage,
-				baseCoverage,
-				markClassCount,
-				markArray,
-				get baseArray() {
-					const records = rows.all();
-					this.baseArray = records;
-					return records;
-				},
-				set baseArray(value: BaseRecord[]) {
-					exposeRows(this, "baseArray", value);
-				},
-			});
+			subtables.push(
+				baseTable(
+					{
+						markCoverage,
+						baseCoverage,
+						markClassCount,
+						markArray,
+					},
+					rows,
+				),
+			);
 		}
 	}
 
@@ -444,8 +446,9 @@ export function parseMarkLigaturePos(
 			// Check all row bounds now, but only decode the anchors on a match.
 			for (let i = 0; i < offsets.length; i++) {
 				const offset = offsets[i]!;
-				ligArrayReader.seek(offset);
-				anchorRowCount(ligArrayReader, markClassCount);
+				const size = ligArrayReader[uint16At](offset) * markClassCount * 2;
+				const remaining = ligArrayReader.length - offset - 2;
+				if (size > remaining) truncated(size, remaining);
 			}
 
 			const rows = new LazyRows(
@@ -462,21 +465,17 @@ export function parseMarkLigaturePos(
 					return { componentRecords };
 				},
 			);
-			subtables.push({
-				[attachmentRows]: rows,
-				markCoverage,
-				ligatureCoverage,
-				markClassCount,
-				markArray,
-				get ligatureArray() {
-					const records = rows.all();
-					this.ligatureArray = records;
-					return records;
-				},
-				set ligatureArray(value: LigatureAttach[]) {
-					exposeRows(this, "ligatureArray", value);
-				},
-			});
+			subtables.push(
+				ligatureTable(
+					{
+						markCoverage,
+						ligatureCoverage,
+						markClassCount,
+						markArray,
+					},
+					rows,
+				),
+			);
 		}
 	}
 
@@ -512,21 +511,17 @@ export function parseMarkMarkPos(
 				markClassCount,
 				(mark2Anchors) => ({ mark2Anchors }),
 			);
-			subtables.push({
-				[attachmentRows]: rows,
-				mark1Coverage,
-				mark2Coverage,
-				markClassCount,
-				mark1Array,
-				get mark2Array() {
-					const records = rows.all();
-					this.mark2Array = records;
-					return records;
-				},
-				set mark2Array(value: Mark2Record[]) {
-					exposeRows(this, "mark2Array", value);
-				},
-			});
+			subtables.push(
+				markTable(
+					{
+						mark1Coverage,
+						mark2Coverage,
+						markClassCount,
+						mark1Array,
+					},
+					rows,
+				),
+			);
 		}
 	}
 
