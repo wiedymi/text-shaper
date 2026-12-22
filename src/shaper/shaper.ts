@@ -17,6 +17,7 @@ import {
 } from "../font/tables/gdef.ts";
 import {
 	type AnyGposLookup,
+	adjustPosition,
 	applyPairSubtables,
 	type CursivePosLookup,
 	classAdvances,
@@ -29,6 +30,7 @@ import {
 	type PairPosFormat2,
 	type PairPosLookup,
 	type SinglePosLookup,
+	type VariationDelta,
 } from "../font/tables/gpos.ts";
 import type {
 	ChainingContextPosLookup,
@@ -38,7 +40,12 @@ import type {
 	ContextPosLookup,
 	PosLookupRecord,
 } from "../font/tables/gpos-contextual.ts";
-import { attachmentRows, getMarkRecord } from "../font/tables/gpos-mark.ts";
+import {
+	anchorX,
+	anchorY,
+	attachmentRows,
+	getMarkRecord,
+} from "../font/tables/gpos-mark.ts";
 import {
 	type AlternateSubstLookup,
 	type AnyGsubLookup,
@@ -2411,13 +2418,35 @@ function applyGposLookup(
 	if (depth > 8) return;
 	switch (lookup.type) {
 		case GposLookupType.Single:
-			applySinglePosLookup(font, buffer, lookup, hasMarks, target);
+			applySinglePosLookup(
+				font,
+				buffer,
+				lookup,
+				hasMarks,
+				target,
+				plan[nestedLookups]?.delta,
+			);
 			break;
 		case GposLookupType.Pair:
-			applyPairPosLookup(font, buffer, lookup, hasMarks, target, hasIgnorables);
+			applyPairPosLookup(
+				font,
+				buffer,
+				lookup,
+				hasMarks,
+				target,
+				hasIgnorables,
+				plan[nestedLookups]?.delta,
+			);
 			break;
 		case GposLookupType.Cursive:
-			applyCursivePosLookup(font, buffer, lookup, hasMarks, target);
+			applyCursivePosLookup(
+				font,
+				buffer,
+				lookup,
+				hasMarks,
+				target,
+				plan[nestedLookups]?.delta,
+			);
 			break;
 		case GposLookupType.MarkToBase:
 			// Skip mark-to-base if no marks in buffer - O(1) check saves full buffer scan
@@ -2430,6 +2459,7 @@ function applyGposLookup(
 				plan.direction,
 				target,
 				attachments,
+				plan[nestedLookups]?.delta,
 			);
 			break;
 		case GposLookupType.MarkToLigature:
@@ -2444,6 +2474,7 @@ function applyGposLookup(
 				target,
 				plan.direction,
 				attachments,
+				plan[nestedLookups]?.delta,
 			);
 			break;
 		case GposLookupType.MarkToMark:
@@ -2456,6 +2487,7 @@ function applyGposLookup(
 				glyphClasses,
 				target,
 				attachments,
+				plan[nestedLookups]?.delta,
 			);
 			break;
 		case GposLookupType.Context:
@@ -2510,6 +2542,7 @@ function applySinglePosLookup(
 	lookup: SinglePosLookup,
 	hasMarks: boolean,
 	target = -1,
+	delta?: VariationDelta,
 ): void {
 	const infos = buffer.infos;
 	const positions = buffer.positions;
@@ -2522,7 +2555,7 @@ function applySinglePosLookup(
 		target < 0 && needsPositionFilter(font, lookup.flag, hasMarks);
 
 	// Optimized fast path: single subtable format 1 (common case)
-	if (subtables.length === 1 && !needsSkip) {
+	if (subtables.length === 1 && !needsSkip && !delta) {
 		const subtable = subtables[0]!;
 		if (subtable.format === 1 && subtable.value) {
 			const value = subtable.value;
@@ -2566,12 +2599,7 @@ function applySinglePosLookup(
 				subtable.format === 1
 					? subtable.value
 					: subtable.values?.[coverageIndex];
-			if (value) {
-				if (value.xPlacement) pos.xOffset += value.xPlacement;
-				if (value.yPlacement) pos.yOffset += value.yPlacement;
-				if (value.xAdvance) pos.xAdvance += value.xAdvance;
-				if (value.yAdvance) pos.yAdvance += value.yAdvance;
-			}
+			if (value) adjustPosition(pos, value, delta);
 			break;
 		}
 	};
@@ -2641,6 +2669,7 @@ function applyPairPosLookup(
 	hasMarks: boolean,
 	target = -1,
 	hasIgnorables = true,
+	delta?: VariationDelta,
 ): void {
 	const infos = buffer.infos;
 	const positions = buffer.positions;
@@ -2665,6 +2694,7 @@ function applyPairPosLookup(
 				infos[j]!.glyphId,
 				positions[target]!,
 				positions[j]!,
+				delta,
 			);
 		return;
 	}
@@ -2732,7 +2762,14 @@ function applyPairPosLookup(
 			const info2 = infos[i + 1]!;
 			const pos1 = positions[i]!;
 			const pos2 = positions[i + 1]!;
-			applyPairSubtables(subtables, info1.glyphId, info2.glyphId, pos1, pos2);
+			applyPairSubtables(
+				subtables,
+				info1.glyphId,
+				info2.glyphId,
+				pos1,
+				pos2,
+				delta,
+			);
 		}
 		return;
 	}
@@ -2758,6 +2795,7 @@ function applyPairPosLookup(
 				info.glyphId,
 				positions[left]!,
 				positions[right]!,
+				delta,
 			);
 		}
 		left = startsPair ? right : -1;
@@ -2770,6 +2808,7 @@ function applyCursivePosLookup(
 	lookup: CursivePosLookup,
 	hasMarks: boolean,
 	target = -1,
+	delta?: VariationDelta,
 ): void {
 	const infos = buffer.infos;
 	const positions = buffer.positions;
@@ -2802,7 +2841,7 @@ function applyCursivePosLookup(
 
 			const pos2 = positions[j];
 			if (pos2) {
-				pos2.yOffset = exitAnchor.yCoordinate - entryAnchor.yCoordinate;
+				pos2.yOffset = anchorY(exitAnchor, delta) - anchorY(entryAnchor, delta);
 			}
 
 			break;
@@ -2852,6 +2891,7 @@ function applyMarkBasePosLookup(
 	direction: "ltr" | "rtl",
 	target = -1,
 	attachments?: MarkAttachments,
+	delta?: VariationDelta,
 ): void {
 	const props = lookupProps(lookup);
 	const gdef = props ? font.gdef : null;
@@ -2904,8 +2944,8 @@ function applyMarkBasePosLookup(
 			const basePos = positions[baseIndex];
 			if (!markPos || !basePos) continue;
 
-			markPos.xOffset = baseAnchor.xCoordinate - markAnchor.xCoordinate;
-			markPos.yOffset = baseAnchor.yCoordinate - markAnchor.yCoordinate;
+			markPos.xOffset = anchorX(baseAnchor, delta) - anchorX(markAnchor, delta);
+			markPos.yOffset = anchorY(baseAnchor, delta) - anchorY(markAnchor, delta);
 			if (attachments?.spacing && i > baseIndex + 1) {
 				attachments.parents ??= new Int32Array(infos.length);
 				attachments.parents[i] = baseIndex + 1;
@@ -2932,6 +2972,7 @@ function applyMarkLigaturePosLookup(
 	target = -1,
 	direction: "ltr" | "rtl" = "ltr",
 	attachments?: MarkAttachments,
+	delta?: VariationDelta,
 ): void {
 	const props = lookupProps(lookup);
 	const gdef = props ? font.gdef : null;
@@ -2993,8 +3034,8 @@ function applyMarkLigaturePosLookup(
 			const ligPos = positions[ligIndex];
 			if (!markPos || !ligPos) continue;
 
-			markPos.xOffset = ligAnchor.xCoordinate - markAnchor.xCoordinate;
-			markPos.yOffset = ligAnchor.yCoordinate - markAnchor.yCoordinate;
+			markPos.xOffset = anchorX(ligAnchor, delta) - anchorX(markAnchor, delta);
+			markPos.yOffset = anchorY(ligAnchor, delta) - anchorY(markAnchor, delta);
 			if (attachments?.spacing && i > ligIndex + 1) {
 				attachments.parents ??= new Int32Array(infos.length);
 				attachments.parents[i] = ligIndex + 1;
@@ -3019,6 +3060,7 @@ function applyMarkMarkPosLookup(
 	glyphClasses: GlyphClasses,
 	target = -1,
 	attachments?: MarkAttachments,
+	delta?: VariationDelta,
 ): void {
 	const props = lookupProps(lookup);
 	const gdef = props ? font.gdef : null;
@@ -3126,8 +3168,10 @@ function applyMarkMarkPosLookup(
 			const mark2Pos = positions[mark2Index];
 			if (!mark1Pos || !mark2Pos) continue;
 
-			mark1Pos.xOffset = mark2Anchor.xCoordinate - mark1Anchor.xCoordinate;
-			mark1Pos.yOffset = mark2Anchor.yCoordinate - mark1Anchor.yCoordinate;
+			mark1Pos.xOffset =
+				anchorX(mark2Anchor, delta) - anchorX(mark1Anchor, delta);
+			mark1Pos.yOffset =
+				anchorY(mark2Anchor, delta) - anchorY(mark1Anchor, delta);
 			if (attachments) {
 				attachments.parents ??= new Int32Array(infos.length);
 				attachments.parents[i] = mark2Index + 1;

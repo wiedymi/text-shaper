@@ -9,6 +9,7 @@ import {
 import type { GlyphId, uint16 } from "../../types.ts";
 import { GlyphClass } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
+import { type ItemVariationStore, parseItemVariationStore } from "./hvar.ts";
 
 /** Attach point for a glyph */
 export interface AttachPoint {
@@ -48,6 +49,8 @@ export interface GdefTable {
 
 	/** Mark glyph sets (version 1.2+) */
 	markGlyphSets: MarkGlyphSets | null;
+	/** Shared variation data for GPOS value records (version 1.3+). */
+	readonly itemVariationStore?: ItemVariationStore | null;
 }
 
 export function parseGdef(reader: Reader): GdefTable {
@@ -63,6 +66,11 @@ export function parseGdef(reader: Reader): GdefTable {
 	if (majorVersion === 1 && minorVersion >= 2) {
 		markGlyphSetsDefOffset = reader.offset16();
 	}
+
+	const storeOffset =
+		majorVersion === 1 && minorVersion >= 3 && reader.hasRemaining(4)
+			? reader.offset32()
+			: 0;
 
 	// Parse glyph class definitions
 	const glyphClassDef = parseClassDefAt(reader, glyphClassDefOffset);
@@ -81,7 +89,7 @@ export function parseGdef(reader: Reader): GdefTable {
 		? deferredMarkSets(reader, markGlyphSetsDefOffset)
 		: null;
 
-	return {
+	const table: GdefTable = {
 		version: { major: majorVersion, minor: minorVersion },
 		glyphClassDef,
 		get attachList() {
@@ -107,6 +115,27 @@ export function parseGdef(reader: Reader): GdefTable {
 		markAttachClassDef,
 		markGlyphSets,
 	};
+	if (storeOffset >= 18 && storeOffset + 8 <= reader.length) {
+		let store: ItemVariationStore | null | undefined;
+		Object.defineProperty(table, "itemVariationStore", {
+			get() {
+				if (store === undefined) {
+					try {
+						const data = reader.sliceFrom(storeOffset);
+						store =
+							data.peek(() => data.uint16()) === 1
+								? parseItemVariationStore(data)
+								: null;
+					} catch {
+						// Ignore malformed optional deltas and retain the base positioning.
+						store = null;
+					}
+				}
+				return store;
+			},
+		});
+	}
+	return table;
 }
 
 export function parseAttachList(reader: Reader): Map<GlyphId, AttachPoint> {

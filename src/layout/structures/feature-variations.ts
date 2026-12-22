@@ -1,6 +1,6 @@
 import type { Reader } from "../../font/binary/reader.ts";
-import type { Tag, uint16, uint32 } from "../../types.ts";
-import { parseFeature } from "./layout-common.ts";
+import type { Tag, uint16 } from "../../types.ts";
+import type { Feature } from "./layout-common.ts";
 
 /**
  * FeatureVariations table
@@ -60,119 +60,105 @@ export interface FeatureSubstitutionRecord {
 /**
  * Alternate feature table
  */
-export interface AlternateFeature {
-	featureParamsOffset: uint16;
-	lookupListIndices: uint16[];
+export type AlternateFeature = Feature;
+
+export function parseFeature(reader: Reader): Feature {
+	const header = reader.uint32();
+	const featureParamsOffset = header >>> 16,
+		lookupIndexCount = header & 0xffff;
+	const lookupListIndices = reader.uint16List(lookupIndexCount);
+
+	return {
+		featureParamsOffset,
+		lookupListIndices,
+	};
 }
 
-/**
- * Parse FeatureVariations table
- */
+/** Read shared tables once, including when many records point to one list. */
 export function parseFeatureVariations(reader: Reader): FeatureVariations {
 	const majorVersion = reader.uint16();
 	const minorVersion = reader.uint16();
-	const featureVariationRecordCount = reader.uint32();
-
-	const recordOffsets: {
-		conditionSetOffset: uint32;
-		featureSubstOffset: uint32;
-	}[] = [];
-	for (let i = 0; i < featureVariationRecordCount; i++) {
-		recordOffsets.push({
-			conditionSetOffset: reader.offset32(),
-			featureSubstOffset: reader.offset32(),
-		});
-	}
-
 	const featureVariationRecords: FeatureVariationRecord[] = [];
-	for (let i = 0; i < recordOffsets.length; i++) {
-		const offsets = recordOffsets[i]!;
-		const conditionSet = parseConditionSet(
-			reader.sliceFrom(offsets.conditionSetOffset),
-		);
-		const featureTableSubstitution = parseFeatureTableSubstitution(
-			reader.sliceFrom(offsets.featureSubstOffset),
-		);
-
-		featureVariationRecords.push({
-			conditionSet,
-			featureTableSubstitution,
-		});
+	const result = { majorVersion, minorVersion, featureVariationRecords };
+	if (majorVersion !== 1) return result;
+	const count = reader.uint32();
+	reader.ensureRemaining(count * 8);
+	const conditions = new Map<number, ConditionSet | null>([
+		[0, { conditions: [] }],
+	]);
+	const replacements = new Map<number, FeatureTableSubstitution | null>([
+		[0, { majorVersion: 1, minorVersion: 0, substitutions: [] }],
+	]);
+	const alternates = new Map<number, Feature>();
+	for (let i = 0; i < count; i++) {
+		const setOffset = reader.offset32();
+		const substOffset = reader.offset32();
+		let conditionSet = conditions.get(setOffset);
+		if (conditionSet === undefined) {
+			conditionSet = parseConditionSet(reader.sliceFrom(setOffset));
+			conditions.set(setOffset, conditionSet);
+		}
+		if (!conditionSet) continue;
+		let featureTableSubstitution = replacements.get(substOffset);
+		if (featureTableSubstitution === undefined) {
+			featureTableSubstitution = parseFeatureTableSubstitution(
+				reader.sliceFrom(substOffset),
+				substOffset,
+				alternates,
+			);
+			replacements.set(substOffset, featureTableSubstitution);
+		}
+		if (featureTableSubstitution)
+			featureVariationRecords.push({ conditionSet, featureTableSubstitution });
 	}
-
-	return {
-		majorVersion,
-		minorVersion,
-		featureVariationRecords,
-	};
+	return result;
 }
 
-/**
- * Parse condition set from binary data
- * @param reader - Binary reader positioned at condition set start
- * @returns Parsed condition set containing all axis conditions
- */
-function parseConditionSet(reader: Reader): ConditionSet {
-	const conditionCount = reader.uint16();
-	const conditionOffsets: uint32[] = [];
-	for (let i = 0; i < conditionCount; i++) {
-		conditionOffsets.push(reader.offset32());
-	}
-
+function parseConditionSet(reader: Reader): ConditionSet | null {
+	const count = reader.uint16();
+	reader.ensureRemaining(count * 4);
 	const conditions: Condition[] = [];
-	for (let i = 0; i < conditionOffsets.length; i++) {
-		const offset = conditionOffsets[i]!;
-		const condReader = reader.sliceFrom(offset);
-		const format = condReader.uint16();
-
-		if (format === 1) {
-			conditions.push({
-				format,
-				axisIndex: condReader.uint16(),
-				filterRangeMinValue: condReader.f2dot14(),
-				filterRangeMaxValue: condReader.f2dot14(),
-			});
-		}
+	for (let i = 0; i < count; i++) {
+		const offset = reader.offset32();
+		if (!offset) return null;
+		const condition = reader.sliceFrom(offset);
+		const format = condition.uint16();
+		// Dropping an unknown condition could make the entire set unconditional.
+		if (format !== 1) return null;
+		conditions.push({
+			format,
+			axisIndex: condition.uint16(),
+			filterRangeMinValue: condition.f2dot14(),
+			filterRangeMaxValue: condition.f2dot14(),
+		});
 	}
-
 	return { conditions };
 }
 
-/**
- * Parse feature table substitution from binary data
- * @param reader - Binary reader positioned at feature table substitution start
- * @returns Parsed feature table substitution containing all feature substitution records
- */
 function parseFeatureTableSubstitution(
 	reader: Reader,
-): FeatureTableSubstitution {
+	start: number,
+	alternates: Map<number, Feature>,
+): FeatureTableSubstitution | null {
 	const majorVersion = reader.uint16();
 	const minorVersion = reader.uint16();
-	const substitutionCount = reader.uint16();
-
-	const substitutionRecords: { featureIndex: uint16; offset: uint32 }[] = [];
-	for (let i = 0; i < substitutionCount; i++) {
-		substitutionRecords.push({
-			featureIndex: reader.uint16(),
-			offset: reader.offset32(),
-		});
-	}
-
+	if (majorVersion !== 1) return null;
+	const count = reader.uint16();
+	reader.ensureRemaining(count * 6);
 	const substitutions: FeatureSubstitutionRecord[] = [];
-	for (let i = 0; i < substitutionRecords.length; i++) {
-		const record = substitutionRecords[i]!;
-		const featureReader = reader.sliceFrom(record.offset);
-		substitutions.push({
-			featureIndex: record.featureIndex,
-			alternateFeature: parseFeature(featureReader),
-		});
+	for (let i = 0; i < count; i++) {
+		const featureIndex = reader.uint16();
+		const offset = reader.offset32();
+		if (!offset) return null;
+		const key = start + offset;
+		let alternateFeature = alternates.get(key);
+		if (!alternateFeature) {
+			alternateFeature = parseFeature(reader.sliceFrom(offset));
+			alternates.set(key, alternateFeature);
+		}
+		substitutions.push({ featureIndex, alternateFeature });
 	}
-
-	return {
-		majorVersion,
-		minorVersion,
-		substitutions,
-	};
+	return { majorVersion, minorVersion, substitutions };
 }
 
 /**
@@ -182,9 +168,11 @@ function parseFeatureTableSubstitution(
 export function evaluateConditionSet(
 	conditionSet: ConditionSet,
 	axisCoords: number[],
+	axisCount = Infinity,
 ): boolean {
 	for (let i = 0; i < conditionSet.conditions.length; i++) {
 		const condition = conditionSet.conditions[i]!;
+		if (condition.axisIndex >= axisCount) return false;
 		const axisValue = axisCoords[condition.axisIndex] ?? 0;
 		if (
 			axisValue < condition.filterRangeMinValue ||
@@ -203,10 +191,11 @@ export function evaluateConditionSet(
 export function findMatchingFeatureVariation(
 	featureVariations: FeatureVariations,
 	axisCoords: number[],
+	axisCount?: number,
 ): FeatureVariationRecord | null {
 	for (let i = 0; i < featureVariations.featureVariationRecords.length; i++) {
 		const record = featureVariations.featureVariationRecords[i]!;
-		if (evaluateConditionSet(record.conditionSet, axisCoords)) {
+		if (evaluateConditionSet(record.conditionSet, axisCoords, axisCount)) {
 			return record;
 		}
 	}

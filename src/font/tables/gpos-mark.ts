@@ -2,12 +2,18 @@ import {
 	type Coverage,
 	parseCoverageAt,
 } from "../../layout/structures/coverage.ts";
+import type { VariationIndexTable } from "../../layout/structures/device.ts";
 import type { int16, uint16 } from "../../types.ts";
 import { type Reader, tableView } from "../binary/reader.ts";
-import type { GposLookup } from "./gpos.ts";
+import type { GposLookup, VariationDelta } from "./gpos.ts";
+
+const xVariation = Symbol("xVariation");
+const yVariation = Symbol("yVariation");
 
 /** Anchor point for attachment */
 export interface Anchor {
+	[xVariation]?: VariationIndexTable;
+	[yVariation]?: VariationIndexTable;
 	xCoordinate: int16;
 	yCoordinate: int16;
 	/** Contour point index (format 2) */
@@ -117,6 +123,37 @@ function coordinates(xy: number): Anchor {
 	return { xCoordinate: xy >> 16, yCoordinate: (xy << 16) >> 16 };
 }
 
+// Format 3 shares the device offsets with VariationIndex records.
+// Keep the public offsets intact and resolve only variation references.
+function readVariation(
+	reader: Reader,
+	offset: number,
+	anchor: Anchor,
+	key: typeof xVariation | typeof yVariation,
+) {
+	if (offset < 10) return;
+	const start = reader.offset - 10 + offset;
+	if (start + 6 > reader.length) return;
+	const index = reader.sliceFrom(start);
+	const deltaSetOuterIndex = index.uint16(),
+		deltaSetInnerIndex = index.uint16();
+	if (index.uint16() === 0x8000)
+		Object.defineProperty(anchor, key, {
+			value: { deltaSetOuterIndex, deltaSetInnerIndex },
+		});
+}
+
+export function anchorX(anchor: Anchor, delta?: VariationDelta) {
+	return delta && anchor[xVariation]
+		? anchor.xCoordinate + delta(anchor[xVariation])
+		: anchor.xCoordinate;
+}
+export function anchorY(anchor: Anchor, delta?: VariationDelta) {
+	return delta && anchor[yVariation]
+		? anchor.yCoordinate + delta(anchor[yVariation])
+		: anchor.yCoordinate;
+}
+
 export function parseAnchor(reader: Reader): Anchor {
 	reader.ensureRemaining(6);
 	const format = reader.uint16();
@@ -129,6 +166,8 @@ export function parseAnchor(reader: Reader): Anchor {
 		reader.ensureRemaining(4);
 		anchor.xDeviceOffset = reader.uint16();
 		anchor.yDeviceOffset = reader.uint16();
+		readVariation(reader, anchor.xDeviceOffset, anchor, xVariation);
+		readVariation(reader, anchor.yDeviceOffset, anchor, yVariation);
 	}
 
 	return anchor;

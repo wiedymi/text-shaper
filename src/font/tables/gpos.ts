@@ -10,6 +10,7 @@ import {
 	type DeviceOrVariationIndex,
 	parseDeviceAt,
 } from "../../layout/structures/device.ts";
+import type { FeatureVariations } from "../../layout/structures/feature-variations.ts";
 import {
 	type FeatureList,
 	parseLayoutTable,
@@ -197,6 +198,7 @@ export type AnyGposLookup =
 /** GPOS table */
 export interface GposTable {
 	version: { major: number; minor: number };
+	featureVariations?: FeatureVariations;
 	scriptList: ScriptList;
 	featureList: FeatureList;
 	lookups: AnyGposLookup[];
@@ -710,7 +712,18 @@ export function getKerning(
 	return null;
 }
 
-function adjustPosition(position: GlyphPosition, value: ValueRecord): void {
+export type VariationDelta = (index: DeviceOrVariationIndex) => number;
+export function adjustPosition(
+	position: GlyphPosition,
+	value: ValueRecord,
+	delta?: VariationDelta,
+): void {
+	if (delta) {
+		if (value.xPlaDevice) position.xOffset += delta(value.xPlaDevice);
+		if (value.yPlaDevice) position.yOffset += delta(value.yPlaDevice);
+		if (value.xAdvDevice) position.xAdvance += delta(value.xAdvDevice);
+		if (value.yAdvDevice) position.yAdvance += delta(value.yAdvDevice);
+	}
 	if (value.xPlacement) position.xOffset += value.xPlacement;
 	if (value.yPlacement) position.yOffset += value.yPlacement;
 	if (value.xAdvance) position.xAdvance += value.xAdvance;
@@ -744,6 +757,7 @@ export function applyPairSubtables(
 	secondGlyph: GlyphId,
 	pos1: GlyphPosition,
 	pos2: GlyphPosition,
+	delta?: VariationDelta,
 ): boolean {
 	for (let i = 0; i < subtables.length; i++) {
 		const subtable = subtables[i]!;
@@ -772,8 +786,8 @@ export function applyPairSubtables(
 		if (record === undefined) continue;
 		if (typeof record === "number") pos1.xAdvance += record;
 		else {
-			adjustPosition(pos1, record.value1);
-			adjustPosition(pos2, record.value2);
+			adjustPosition(pos1, record.value1, delta);
+			adjustPosition(pos2, record.value2, delta);
 		}
 		return true;
 	}

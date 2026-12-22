@@ -101,11 +101,12 @@ export function parseHvar(reader: Reader): HvarTable {
 	};
 }
 
-function parseItemVariationStore(reader: Reader): ItemVariationStore {
+export function parseItemVariationStore(reader: Reader): ItemVariationStore {
 	const format = reader.uint16();
 	const variationRegionListOffset = reader.offset32();
 	const itemVariationDataCount = reader.uint16();
 
+	reader.ensureRemaining(itemVariationDataCount * 4);
 	const itemVariationDataOffsets: uint32[] = [];
 	for (let i = 0; i < itemVariationDataCount; i++) {
 		itemVariationDataOffsets.push(reader.offset32());
@@ -116,6 +117,7 @@ function parseItemVariationStore(reader: Reader): ItemVariationStore {
 	const axisCount = regionReader.uint16();
 	const regionCount = regionReader.uint16();
 
+	regionReader.ensureRemaining(axisCount * regionCount * 6);
 	const variationRegions: VariationRegion[] = [];
 	for (let i = 0; i < regionCount; i++) {
 		const regionAxes: RegionAxisCoordinates[] = [];
@@ -131,13 +133,20 @@ function parseItemVariationStore(reader: Reader): ItemVariationStore {
 
 	// Parse item variation data
 	const itemVariationData: ItemVariationData[] = [];
+	const shared = new Map<number, ItemVariationData>();
 	for (let i = 0; i < itemVariationDataOffsets.length; i++) {
 		const offset = itemVariationDataOffsets[i]!;
+		const cached = shared.get(offset);
+		if (cached) {
+			itemVariationData.push(cached);
+			continue;
+		}
 		const dataReader = reader.sliceFrom(offset);
 		const itemCount = dataReader.uint16();
 		const wordDeltaCount = dataReader.uint16();
 		const regionIndexCount = dataReader.uint16();
 
+		dataReader.ensureRemaining(regionIndexCount * 2);
 		const regionIndexes: uint16[] = [];
 		for (let i = 0; i < regionIndexCount; i++) {
 			regionIndexes.push(dataReader.uint16());
@@ -148,6 +157,10 @@ function parseItemVariationStore(reader: Reader): ItemVariationStore {
 		const wordCount = wordDeltaCount & 0x7fff;
 		const shortCount = regionIndexCount - wordCount;
 
+		if (shortCount < 0) throw new RangeError("Invalid variation word count");
+		dataReader.ensureRemaining(
+			itemCount * (regionIndexCount + wordCount) * (longWords ? 2 : 1),
+		);
 		const deltaSets: number[][] = [];
 		for (let i = 0; i < itemCount; i++) {
 			const deltas: number[] = [];
@@ -170,7 +183,9 @@ function parseItemVariationStore(reader: Reader): ItemVariationStore {
 			deltaSets.push(deltas);
 		}
 
-		itemVariationData.push({ itemCount, regionIndexes, deltaSets });
+		const data = { itemCount, regionIndexes, deltaSets };
+		shared.set(offset, data);
+		itemVariationData.push(data);
 	}
 
 	return { format, variationRegions, itemVariationData };
@@ -192,7 +207,7 @@ function parseDeltaSetIndexMap(reader: Reader): DeltaSetIndexMap {
 		}
 
 		const inner = entry & ((1 << innerIndexBitCount) - 1);
-		const outer = entry >> innerIndexBitCount;
+		const outer = entry >>> innerIndexBitCount;
 		mapData.push({ outer, inner });
 	}
 
@@ -219,11 +234,7 @@ export function calculateRegionScalar(
 		}
 
 		// Ignore axes that explicitly cross zero with a non-zero peak.
-		if (
-			axis.startCoord < 0 &&
-			axis.endCoord > 0 &&
-			axis.peakCoord !== 0
-		) {
+		if (axis.startCoord < 0 && axis.endCoord > 0 && axis.peakCoord !== 0) {
 			continue;
 		}
 
@@ -260,27 +271,25 @@ function getDeltaFromMapping(
 	coords: number[],
 	mapping: DeltaSetIndexMap | null,
 ): number {
-	// Get outer/inner index
-	let outer: number;
-	let inner: number;
+	// A shortened map repeats its last entry. Only an absent map uses
+	// the glyph ID directly as the inner index.
+	if (!mapping)
+		return variationDelta(hvar.itemVariationStore, 0, glyphId, coords);
+	const entries = mapping.mapData;
+	const entry = entries[Math.min(glyphId, entries.length - 1)];
+	return entry
+		? variationDelta(hvar.itemVariationStore, entry.outer, entry.inner, coords)
+		: 0;
+}
 
-	if (mapping && glyphId < mapping.mapData.length) {
-		const entry = mapping.mapData[glyphId];
-		if (!entry) {
-			outer = 0;
-			inner = glyphId;
-		} else {
-			outer = entry.outer;
-			inner = entry.inner;
-		}
-	} else {
-		// Direct mapping: outer = 0, inner = glyphId
-		outer = 0;
-		inner = glyphId;
-	}
-
+export function variationDelta(
+	store: ItemVariationStore,
+	outer: number,
+	inner: number,
+	coords: number[],
+): number {
 	// Get variation data
-	const varData = hvar.itemVariationStore.itemVariationData[outer];
+	const varData = store.itemVariationData[outer];
 	if (!varData || inner >= varData.itemCount) {
 		return 0;
 	}
@@ -294,7 +303,7 @@ function getDeltaFromMapping(
 	let delta = 0;
 	for (let i = 0; i < varData.regionIndexes.length; i++) {
 		const regionIndex = varData.regionIndexes[i]!;
-		const region = hvar.itemVariationStore.variationRegions[regionIndex];
+		const region = store.variationRegions[regionIndex];
 		if (!region) continue;
 
 		const scalar = calculateRegionScalar(region, coords);

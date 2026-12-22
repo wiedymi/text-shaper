@@ -1,7 +1,7 @@
 import type { GlyphId, Tag, Variation } from "../types.ts";
 import { tag } from "../types.ts";
 import type { Font } from "./font.ts";
-import { applyAvar } from "./tables/avar.ts";
+import { applyAvarMapping } from "./tables/avar.ts";
 import { normalizeAxisValue, type VariationAxis } from "./tables/fvar.ts";
 import { getAdvanceWidthDelta, getLsbDelta } from "./tables/hvar.ts";
 
@@ -65,17 +65,20 @@ export class Face {
 			}
 		}
 
-		// Normalize coordinates
+		// Normalization and avar interpolation each round to 16.16 before
+		// the final conversion to F2DOT14 (OpenType variation overview).
+		const maps = this.font.avar?.axisSegmentMaps;
 		for (let i = 0; i < fvar.axes.length; i++) {
 			const axis = fvar.axes[i]!;
 			const userValue = this._variations.get(axis.tag) ?? axis.defaultValue;
-			this._coords[i] = normalizeAxisValue(axis, userValue);
-		}
-
-		// Apply avar mapping if present
-		const avar = this.font.avar;
-		if (avar) {
-			this._coords = applyAvar(avar, this._coords);
+			const normalized = normalizeAxisValue(
+				axis,
+				Math.round(userValue * 65536) / 65536,
+			);
+			let fixed = Math.round(normalized * 65536);
+			const map = maps?.[i];
+			if (map) fixed = Math.round(applyAvarMapping(map, fixed / 65536) * 65536);
+			this._coords[i] = ((fixed + 2) >> 2) / 16384;
 		}
 	}
 

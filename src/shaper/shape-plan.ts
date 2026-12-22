@@ -1,10 +1,13 @@
 import type { Font } from "../font/font.ts";
-import type { AnyGposLookup, GposTable } from "../font/tables/gpos.ts";
+import type {
+	AnyGposLookup,
+	GposTable,
+	VariationDelta,
+} from "../font/tables/gpos.ts";
 import type { AnyGsubLookup, GsubTable } from "../font/tables/gsub.ts";
-import {
-	type FeatureVariations,
-	findMatchingFeatureVariation,
-} from "../layout/structures/feature-variations.ts";
+import { variationDelta } from "../font/tables/hvar.ts";
+import { isVariationIndexTable } from "../layout/structures/device.ts";
+import { findMatchingFeatureVariation } from "../layout/structures/feature-variations.ts";
 import {
 	findLangSys,
 	findScript,
@@ -58,6 +61,7 @@ export interface ShapePlan {
 	[nestedLookups]?: {
 		gsub: GsubTable | null;
 		gpos: GposTable | null;
+		delta?: VariationDelta;
 	};
 	script: Tag;
 	language: Tag | null;
@@ -93,7 +97,9 @@ function buildLookupMap<T>(
 }
 
 // Plans only query these sets. A caller's overrides get their own copy.
+const rvrnTag = tag("rvrn");
 const commonFeatures = [
+	"rvrn",
 	"ccmp",
 	"locl",
 	"rlig",
@@ -199,12 +205,6 @@ function withOverrides(base: ReadonlySet<Tag>, overrides: ShapeFeature[]) {
 	return enabled;
 }
 
-// Custom layout tables can supply conditional feature substitutions.
-function variations(table: GsubTable | GposTable | null) {
-	return (table as { featureVariations?: FeatureVariations } | null)
-		?.featureVariations;
-}
-
 /** Generate cache key for shape plan */
 function getCacheKey(
 	script: string,
@@ -242,8 +242,8 @@ export function getOrCreateShapePlan(
 	// to omitting it and should reuse the same plan.
 	if (
 		axisCoords?.length === 0 &&
-		!variations(font.gsub) &&
-		!variations(font.gpos)
+		!font.gsub?.featureVariations &&
+		!font.gpos?.featureVariations
 	)
 		axisCoords = null;
 	const cacheKey = getCacheKey(
@@ -328,6 +328,7 @@ function createShapePlanInternal(
 
 	// Collect GSUB lookups (with feature variations support)
 	const gsubLookups = collectLookups(
+		font,
 		font.gsub,
 		scriptTag,
 		languageTag,
@@ -338,6 +339,7 @@ function createShapePlanInternal(
 
 	// Collect GPOS lookups (with feature variations support)
 	const gposLookups = collectLookups(
+		font,
 		font.gpos,
 		scriptTag,
 		languageTag,
@@ -347,10 +349,27 @@ function createShapePlanInternal(
 
 	// Nested contextual lookups reference the global lookup list, not just the
 	// top-level feature-selected subset collected above.
-	const nested = {
+	const nested: NonNullable<ShapePlan[typeof nestedLookups]> = {
 		gsub: font.gsub,
 		gpos: font.gpos,
 	};
+	if (axisCoords?.length && gposLookups.length) {
+		// A face can be retuned after its plan is cached. Keep this plan's
+		// coordinates and resolve only the variation indices actually used.
+		const coords = axisCoords.slice();
+		nested.delta = (index) => {
+			if (!isVariationIndexTable(index)) return 0;
+			const store = font.gdef?.itemVariationStore;
+			return store
+				? variationDelta(
+						store,
+						index.deltaSetOuterIndex,
+						index.deltaSetInnerIndex,
+						coords,
+					)
+				: 0;
+		};
+	}
 	let gsubLookupMap: ShapePlan["gsubLookupMap"] | undefined;
 	let gposLookupMap: ShapePlan["gposLookupMap"] | undefined;
 
@@ -414,17 +433,16 @@ const indicStages = [
 	"vatu",
 	"cjct",
 ].map((f) => tag(f));
-function collectLookups<T extends { lookups: unknown[] }>(
-	table: T | null,
+function collectLookups(
+	font: Font,
+	gsub: GsubTable | GposTable | null,
 	scriptTag: Tag,
 	languageTag: Tag | null,
 	enabledFeatures: ReadonlySet<Tag>,
 	axisCoords: number[] | null,
 	stages?: Tag[],
 ): LookupEntry<unknown>[] {
-	if (!table) return [];
-
-	const gsub = table as unknown as GsubTable | GposTable;
+	if (!gsub) return [];
 	const forms =
 		scriptTag === devaTag
 			? indicForms
@@ -457,10 +475,14 @@ function collectLookups<T extends { lookups: unknown[] }>(
 		return [];
 
 	// Get feature variations substitutions if applicable
-	const featureVariations = variations(gsub);
+	const featureVariations = axisCoords && gsub.featureVariations;
 	const matchingVariation =
 		featureVariations && axisCoords
-			? findMatchingFeatureVariation(featureVariations, axisCoords)
+			? findMatchingFeatureVariation(
+					featureVariations,
+					axisCoords,
+					font.fvar === null ? 0 : font.fvar?.axes.length,
+				)
 			: null;
 
 	// Build a map of feature indices to their substituted lookup lists
@@ -480,7 +502,7 @@ function collectLookups<T extends { lookups: unknown[] }>(
 	const indexed = layoutLookups<unknown>(gsub);
 	// Stage numbers start at one. Zero sorts after all ordered stages.
 	// Use one byte per lookup in the font, including unsupported lookups.
-	const order = stages ? new Uint8Array(indexed.length) : undefined;
+	let order = stages ? new Uint8Array(indexed.length) : undefined;
 	// Keep one entry per selected lookup, even when several features share it.
 	const entries: LookupEntry<unknown>[] = new Array(indexed.length);
 	const result: LookupEntry<unknown>[] = [];
@@ -505,7 +527,16 @@ function collectLookups<T extends { lookups: unknown[] }>(
 					: feature === cligTag || feature === ligaTag || feature === rligTag
 						? JoinerPolicy.Skip
 						: undefined;
-			const stage = stages?.indexOf(feature) ?? -1;
+			// Required variations run before the script stages, even when
+			// their lookup indices follow the standard lookups in the font.
+			let stage = 0;
+			if (feature === rvrnTag) {
+				order ??= new Uint8Array(indexed.length);
+				stage = 1;
+			} else if (stages) {
+				const index = stages.indexOf(feature);
+				if (index >= 0) stage = index + 2;
+			}
 			for (const index of lookups) {
 				if (index >= indexed.length) continue;
 				let entry = entries[index];
@@ -522,14 +553,14 @@ function collectLookups<T extends { lookups: unknown[] }>(
 					else delete entry.featureMask;
 				}
 				if (policy !== undefined) entry.joinerPolicy = policy;
-				if (order && stage >= 0 && (!order[index] || stage + 1 < order[index]!))
-					order[index] = stage + 1;
+				if (order && stage && (!order[index] || stage < order[index]!))
+					order[index] = stage;
 			}
 		}
 	}
 
 	if (result.length < 2) return result;
-	const last = (stages?.length ?? 0) + 1;
+	const last = (stages?.length ?? 0) + 2;
 	result.sort(
 		order
 			? (a, b) =>

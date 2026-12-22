@@ -2,6 +2,7 @@ import {
 	type Coverage,
 	parseCoverageAt,
 } from "../../layout/structures/coverage.ts";
+import type { FeatureVariations } from "../../layout/structures/feature-variations.ts";
 import {
 	type FeatureList,
 	parseLayoutTable,
@@ -143,6 +144,7 @@ export type AnyGsubLookup =
 /** GSUB table */
 export interface GsubTable {
 	version: { major: number; minor: number };
+	featureVariations?: FeatureVariations;
 	scriptList: ScriptList;
 	featureList: FeatureList;
 	lookups: AnyGsubLookup[];

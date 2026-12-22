@@ -1,8 +1,14 @@
 import type { Reader } from "../../font/binary/reader.ts";
 import type { Tag, uint16 } from "../../types.ts";
-
 import type { SequenceLookupRecord } from "./chaining.ts";
 import { type Coverage, parseCoverageAt } from "./coverage.ts";
+import {
+	type FeatureVariations,
+	parseFeature,
+	parseFeatureVariations,
+} from "./feature-variations.ts";
+
+export { parseFeature };
 
 /** Language system record */
 export interface LangSysRecord {
@@ -201,18 +207,6 @@ export function parseFeatureList(reader: Reader): FeatureList {
 	return { features };
 }
 
-export function parseFeature(reader: Reader): Feature {
-	const header = reader.uint32();
-	const featureParamsOffset = header >>> 16,
-		lookupIndexCount = header & 0xffff;
-	const lookupListIndices = reader.uint16List(lookupIndexCount);
-
-	return {
-		featureParamsOffset,
-		lookupListIndices,
-	};
-}
-
 /** Parse lookup headers (does not parse subtables) */
 export function parseLookupHeaders(reader: Reader): LookupHeader[] {
 	const lookupCount = reader.uint16();
@@ -347,7 +341,7 @@ export function parseLayoutTable<T>(
 	const scriptOffset = reader.offset16();
 	const featureOffset = reader.offset16();
 	const lookupOffset = reader.offset16();
-	if (major === 1 && minor >= 1) reader.offset32();
+	const variationOffset = major === 1 && minor >= 1 ? reader.offset32() : 0;
 
 	const scriptList = layoutScripts(reader.sliceFrom(scriptOffset));
 	const featureList = parseFeatureList(reader.sliceFrom(featureOffset));
@@ -371,7 +365,7 @@ export function parseLayoutTable<T>(
 		},
 	};
 	let all: T[] | undefined;
-	return {
+	const table = {
 		version: { major, minor },
 		scriptList,
 		featureList,
@@ -392,6 +386,29 @@ export function parseLayoutTable<T>(
 			this[lookupList] = undefined;
 		},
 	};
+	if (variationOffset >= 14 && variationOffset + 8 <= reader.length) {
+		// A frozen table must still be readable. Cache even invalid optional
+		// data without redefining the property on first access.
+		let value: FeatureVariations | null | undefined;
+		Object.defineProperty(table, "featureVariations", {
+			enumerable: true,
+			configurable: true,
+			get() {
+				if (value === undefined) {
+					try {
+						value = parseFeatureVariations(reader.sliceFrom(variationOffset));
+					} catch {
+						value = null;
+					}
+				}
+				return value ?? undefined;
+			},
+			set(replacement: FeatureVariations | undefined) {
+				value = replacement ?? null;
+			},
+		});
+	}
+	return table;
 }
 
 // Coverage offsets are relative to the subtable. Cache by position within
