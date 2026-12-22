@@ -3,7 +3,7 @@ import { getGlyphClass } from "../font/tables/gdef.ts";
 import { getKernValue } from "../font/tables/kern.ts";
 import type { GlyphInfo, GlyphPosition } from "../types.ts";
 import { GlyphClass } from "../types.ts";
-import { getCombiningClass } from "../unicode/normalize.ts";
+import { getCombiningClass, reorderMarks } from "../unicode/normalize.ts";
 
 // The fallback mark ranges fit in the BMP. One bit per code point
 // lets width initialization check them without another scan of the run.
@@ -160,47 +160,5 @@ export function recategorizeCombiningMarks(
 	_font: Font,
 	infos: GlyphInfo[],
 ): void {
-	// For Hebrew, Arabic, and other scripts, ensure marks are in canonical order
-	// This is typically handled by normalization, but we do a final check here
-
-	let i = 0;
-	while (i < infos.length) {
-		const info = infos[i];
-		if (!info) {
-			i++;
-			continue;
-		}
-
-		const ccc = getCombiningClass(info.codepoint);
-		if (ccc === 0) {
-			i++;
-			continue;
-		}
-
-		// Find extent of combining sequence
-		let j = i + 1;
-		while (j < infos.length) {
-			const nextInfo = infos[j];
-			if (!nextInfo) break;
-			const nextCcc = getCombiningClass(nextInfo.codepoint);
-			if (nextCcc === 0) break;
-			j++;
-		}
-
-		// Sort combining marks by CCC (stable sort)
-		if (j - i > 1) {
-			const marks = infos.slice(i, j);
-			marks.sort((a, b) => {
-				const cccA = getCombiningClass(a.codepoint);
-				const cccB = getCombiningClass(b.codepoint);
-				return cccA - cccB;
-			});
-			for (let k = 0; k < marks.length; k++) {
-				const mark = marks[k]!;
-				infos[i + k] = mark;
-			}
-		}
-
-		i = j;
-	}
+	reorderMarks(infos);
 }

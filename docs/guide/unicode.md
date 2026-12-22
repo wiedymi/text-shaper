@@ -33,7 +33,9 @@ function decomposeGlyphs(infos: GlyphInfo[]) {
 }
 ```
 
-The other glyph modes are `None`, `Compose`, and `Auto`. Normalize text before shaping if you need the font to map the new code points.
+The glyph helpers support reversible decompositions with marks from the Combining Diacritical Marks block (U+0300–U+036F). `Compose` combines supported pairs once. For example, `A` and a combining acute accent become a single `Á`. The result keeps the base glyph’s ID, cluster and mask. `Auto` uses the same behavior as `Decompose`. `None` returns the original array.
+
+For full Unicode normalization, call `String.normalize` before shaping. This lets the font map the resulting code points to glyph IDs.
 
 ## Line Breaking (UAX #14)
 
