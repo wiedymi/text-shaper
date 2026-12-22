@@ -35,7 +35,7 @@ interface RangeRecord {
  * monomorphic call sites in V8. Polymorphic calls can be 7-8x slower!
  */
 export class Coverage {
-	// Format 1: direct index for dense spans, hash map for sparse lists.
+	// Format 1: direct indices, ranked bitmaps or a sparse map.
 	private readonly glyphMap: Map<GlyphId, number> | null;
 	// Format 2: retain ranges for enumeration and sparse binary search.
 	private readonly ranges: ArrayLike<number> | null;
@@ -92,6 +92,32 @@ export class Coverage {
 				}
 				if (i === size)
 					return new Coverage(null, null, glyphArray, size, first, indices);
+			}
+			// Sorted lists can share the range bitmap layout. Cap the bitmap
+			// at 2 KiB and 32 bytes per glyph. A block stores the rank of its
+			// first glyph, so duplicates and unordered lists need the map.
+			if (span > 0 && span <= Math.min(8192, size * 128)) {
+				const blocks = new Uint32Array(Math.ceil(span / 16));
+				let previous = first - 1,
+					i = 0;
+				for (; i < size; i++) {
+					const glyph = glyphArray[i]!;
+					const offset = glyph - first;
+					if (glyph <= previous || offset >= span) break;
+					const block = offset >>> 4;
+					blocks[block] = (blocks[block] || i << 16) | (1 << (offset & 15));
+					previous = glyph;
+				}
+				if (i === size)
+					return new Coverage(
+						null,
+						null,
+						glyphArray,
+						size,
+						first,
+						null,
+						blocks,
+					);
 			}
 		}
 		const glyphMap = new Map<GlyphId, number>();

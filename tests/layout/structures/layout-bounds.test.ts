@@ -172,3 +172,24 @@ test("coverage membership agrees with index lookup for all storage formats", () 
 		}
 	}
 });
+
+test("sparse glyph lists retain block ranks and the last duplicate index", () => {
+	for (const ids of [
+		[0, 1, 15, 16, 31, 127, 128, 255],
+		[65535 - 255, 65535 - 16, 65535 - 15, 65535],
+		[0, 15, 15, 127],
+		[0, 129, 16, 127],
+		[0, 99, 5, 127],
+		[0, 255],
+		[0, 256],
+	]) {
+		const glyphs = new Uint16Array(ids);
+		const coverage = Coverage.format1(glyphs);
+		glyphs.fill(42);
+		for (let g = Math.min(...ids) - 1; g <= Math.max(...ids) + 1; g++) {
+			const index = ids.lastIndexOf(g);
+			expect(coverage.get(g)).toBe(index < 0 ? null : index);
+			expect(coverage.covers(g)).toBe(index >= 0);
+		}
+	}
+});
