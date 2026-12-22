@@ -81,6 +81,66 @@ export function getMarkAttachmentType(lookupFlag: uint16): number {
 	return (lookupFlag & LookupFlag.MarkAttachmentTypeMask) >> 8;
 }
 
+// A plan selects a script by tag. Decode its language systems once and
+// keep the same objects when callers request the complete editable list.
+const pendingScripts = Symbol("pendingScripts");
+type LayoutScripts = ScriptList & { [pendingScripts]?: ScriptIndex };
+
+class ScriptIndex {
+	readonly records: ScriptRecord[];
+
+	constructor(
+		private readonly reader: Reader,
+		count: number,
+	) {
+		this.records = new Array(count);
+	}
+
+	read(index: number): ScriptRecord {
+		const cached = this.records[index];
+		if (cached) return cached;
+		const reader = this.reader;
+		reader.seek(2 + index * 6);
+		const scriptTag = reader.tag();
+		const script = parseScript(reader, reader.offset16());
+		const record = { scriptTag, script };
+		this.records[index] = record;
+		return record;
+	}
+
+	find(tag: Tag): Script | null {
+		// Search file order, including duplicate tags and unsorted lists.
+		for (let i = 0; i < this.records.length; i++) {
+			this.reader.seek(2 + i * 6);
+			if (this.reader.tag() === tag) return this.read(i).script;
+		}
+		return null;
+	}
+}
+
+function layoutScripts(reader: Reader): LayoutScripts {
+	const count = reader.uint16();
+	reader.ensureRemaining(count * 6);
+	const index = new ScriptIndex(reader, count);
+	return {
+		[pendingScripts]: index,
+		get scripts() {
+			for (let i = 0; i < count; i++) index.read(i);
+			this.scripts = index.records;
+			return index.records;
+		},
+		set scripts(value: ScriptRecord[]) {
+			this[pendingScripts] = undefined;
+			Object.defineProperty(this, "scripts", {
+				value,
+				configurable: true,
+				enumerable: true,
+				writable: true,
+			});
+		},
+	};
+}
+
 /** Parse ScriptList */
 export function parseScriptList(reader: Reader): ScriptList {
 	const scriptCount = reader.uint16();
@@ -204,6 +264,8 @@ export function findScript(
 	scriptList: ScriptList,
 	scriptTag: Tag,
 ): Script | null {
+	const index = (scriptList as LayoutScripts)[pendingScripts];
+	if (index) return index.find(scriptTag);
 	for (let i = 0; i < scriptList.scripts.length; i++) {
 		const record = scriptList.scripts[i]!;
 		if (record.scriptTag === scriptTag) {
@@ -282,7 +344,7 @@ export function parseLayoutTable<T>(
 	const lookupOffset = reader.offset16();
 	if (major === 1 && minor >= 1) reader.offset32();
 
-	const scriptList = parseScriptList(reader.sliceFrom(scriptOffset));
+	const scriptList = layoutScripts(reader.sliceFrom(scriptOffset));
 	const featureList = parseFeatureList(reader.sliceFrom(featureOffset));
 	const list = reader.sliceFrom(lookupOffset);
 	const offsets = list.uint16List(list.uint16());

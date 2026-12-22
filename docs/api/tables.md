@@ -454,3 +454,7 @@ if (font.hasTable(Tags.GSUB)) {
   const gsub = font.gsub;
 }
 ```
+
+GSUB and GPOS read the script directory first. Shaping decodes the language systems for the script it selects. Reading `font.gsub?.scriptList.scripts` or `font.gpos?.scriptList.scripts` decodes the remaining scripts and returns the full editable array. A malformed script can therefore throw when a caller first selects it or reads the array.
+
+Keep the font bytes intact while the font is in use. The standalone `parseScriptList` function still reads all script records immediately.
