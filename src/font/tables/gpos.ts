@@ -377,15 +377,21 @@ function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 	if (((valueFormat1 | valueFormat2) & ~0xf) === 0) {
 		const stride =
 			2 + valueRecordSize(valueFormat1) + valueRecordSize(valueFormat2);
+		let start = pairSetOffsets[0] ?? 0;
 		let end = 0;
-		for (const offset of pairSetOffsets) {
+		for (let i = 0; i < pairSetOffsets.length; i++) {
+			const offset = pairSetOffsets[i]!;
+			start = Math.min(start, offset);
 			reader.seek(offset);
 			const size = reader.uint16() * stride;
 			reader.ensureRemaining(size);
 			end = Math.max(end, reader.offset + size);
 		}
-		reader.seek(0);
-		const data = new DataView(reader.uint8Array(end).buffer);
+		// Rebase the private offsets so both shaping and editable rows can
+		// use the same snapshot without retaining the prefix before the rows.
+		for (let i = 0; i < pairSetOffsets.length; i++) pairSetOffsets[i]! -= start;
+		reader.seek(start);
+		const data = new DataView(reader.uint8Array(end - start).buffer);
 		return {
 			format: 1,
 			coverage,

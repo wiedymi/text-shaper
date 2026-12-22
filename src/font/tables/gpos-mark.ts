@@ -114,8 +114,10 @@ export interface MarkMarkPosSubtable {
 export function parseAnchor(reader: Reader): Anchor {
 	reader.ensureRemaining(6);
 	const format = reader.uint16();
-	const xCoordinate = reader.int16();
-	const yCoordinate = reader.int16();
+	// Both halves are signed design coordinates. Sign-extend each independently.
+	const xy = reader.int32();
+	const xCoordinate = xy >> 16;
+	const yCoordinate = (xy << 16) >> 16;
 
 	const anchor: Anchor = { xCoordinate, yCoordinate };
 
@@ -142,8 +144,9 @@ export function parseMarkArray(reader: Reader): MarkArray {
 	reader.ensureRemaining(markCount * 4);
 	const markRecords: MarkRecord[] = new Array(markCount);
 	for (let i = 0; i < markCount; i++) {
-		const markClass = reader.uint16();
-		const markAnchor = reader.readAt(reader.offset16(), parseAnchor);
+		const entry = reader.uint32();
+		const markClass = entry >>> 16;
+		const markAnchor = reader.readAt(entry & 0xffff, parseAnchor);
 		markRecords[i] = { markClass, markAnchor };
 	}
 	return { markRecords };
@@ -329,7 +332,8 @@ export function parseMarkLigaturePos(
 			ligArrayReader.ensureRemaining(ligatureCount * 2);
 			const offsets = ligArrayReader.uint16Array(ligatureCount);
 			// Check all row bounds now, but only decode the anchors on a match.
-			for (const offset of offsets) {
+			for (let i = 0; i < offsets.length; i++) {
+				const offset = offsets[i]!;
 				ligArrayReader.seek(offset);
 				anchorRowCount(ligArrayReader, markClassCount);
 			}

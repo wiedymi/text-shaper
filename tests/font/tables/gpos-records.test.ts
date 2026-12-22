@@ -68,6 +68,30 @@ test("mark anchors and arrays stay within the declared table", () => {
 	).toThrow();
 });
 
+test("mark records keep unsigned classes and offsets and signed anchor coordinates", () => {
+	const offset = 0x8001;
+	const bytes = new ArrayBuffer(offset + 10);
+	const view = new DataView(bytes);
+	[1, 65535, offset].forEach((v, i) => view.setUint16(i * 2, v));
+	[3, -32768, 32767, 5, 6].forEach((v, i) => view.setUint16(offset + 2 * i, v));
+	const reader = new Reader(bytes);
+	expect(parseMarkArray(reader).markRecords).toEqual([{
+		markClass: 65535,
+		markAnchor: {
+			xCoordinate: -32768,
+			yCoordinate: 32767,
+			xDeviceOffset: 5,
+			yDeviceOffset: 6,
+		},
+	}]);
+	expect(reader.offset).toBe(6);
+	expect(parseAnchor(words([2, 32767, -32768, 65535]))).toEqual({
+		xCoordinate: 32767,
+		yCoordinate: -32768,
+		anchorPoint: 65535,
+	});
+});
+
 test("anchor matrices keep null cells and reject a truncated final row", () => {
 	// Header, two coverage tables, a mark array, then two rows of two offsets.
 	const data = [
@@ -326,6 +350,35 @@ test("mixed pair adjustments keep both glyphs and independent writable rows", ()
 	expect(getKerning(lookup, 5, 7)?.xAdvance1).toBe(0);
 	table.pairSets = [];
 	expect(getKerning(lookup, 6, 7)).toBeNull();
+});
+
+test("packed pairs copy only the span of the pair sets", () => {
+	// A single row at the largest Offset16. The end is a byte count
+	// and can exceed 65535. The prefix contains no pair records.
+	const offset = 0xffff;
+	const data = new DataView(new ArrayBuffer(offset + 6));
+	[1, 12, 4, 0, 1, offset, 1, 1, 5].forEach((v, i) => data.setUint16(2 * i, v));
+	data.setUint16(offset, 1);
+	data.setUint16(offset + 2, 7);
+	data.setInt16(offset + 4, -23);
+	let copied = 0;
+	class CountingReader extends Reader {
+		override sliceFrom(start: number) {
+			const row = super.sliceFrom(start);
+			const copy = row.uint8Array.bind(row);
+			row.uint8Array = (size) => {
+				copied += size;
+				return copy(size);
+			};
+			return row;
+		}
+	}
+	expect(() => __testing.parsePairPos(new Reader(data, 0, offset + 5), [0])).toThrow();
+	const table = __testing.parsePairPos(new CountingReader(data), [0])[0];
+	if (table?.format !== 1) throw new Error("expected explicit pairs");
+	expect(copied).toBe(6);
+	data.setInt16(offset + 4, 123);
+	expect(table.pairSets[0]!.pairValueRecords[0]!.value1.xAdvance).toBe(-23);
 });
 
 test("packed pair rows handle odd, shared and reversed offsets without aliasing edits", () => {

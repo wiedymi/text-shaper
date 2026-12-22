@@ -12,7 +12,8 @@ export function readLookup(
 	if (header.lookupType !== extension) return header;
 	const offsets = header.subtableOffsets;
 	let size = 0;
-	for (const offset of offsets) {
+	for (let i = 0; i < offsets.length; i++) {
+		const offset = offsets[i]!;
 		const wrapper = reader.sliceFrom(offset);
 		wrapper.ensureRemaining(2);
 		if (wrapper.uint16() !== 1) continue;
@@ -97,7 +98,8 @@ function finalCoverage(reader: Reader, offsets: number[]) {
 	// Different rules can point to the same final coverage. Deduplicate
 	// lookup-relative addresses, just as for the first input.
 	const seen = offsets.length > 1 ? new Set<number>() : undefined;
-	for (const offset of offsets) {
+	for (let i = 0; i < offsets.length; i++) {
+		const offset = offsets[i]!;
 		reader.seek(offset);
 		reader.ensureRemaining(4);
 		if (reader.uint16() !== 3) return;
@@ -147,7 +149,8 @@ export function createLookup<T extends number, S>(
 	const offsets = header.subtableOffsets;
 	const digest = new SetDigest();
 	const seen = offsets.length > 1 ? new Set<number>() : undefined;
-	for (const start of offsets) {
+	for (let i = 0; i < offsets.length; i++) {
+		const start = offsets[i]!;
 		const offset = firstCoverage(reader, start, kind);
 		if (offset === null || seen?.has(offset)) continue;
 		seen?.add(offset);

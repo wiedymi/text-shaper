@@ -273,7 +273,8 @@ export function parseLayoutTable<T>(
 	const featureList = parseFeatureList(reader.sliceFrom(featureOffset));
 	const list = reader.sliceFrom(lookupOffset);
 	const offsets = list.uint16List(list.uint16());
-	for (const offset of offsets) {
+	for (let i = 0; i < offsets.length; i++) {
+		const offset = offsets[i]!;
 		// Every lookup has a type, flags and subtable count.
 		if (offset + 6 > list.length)
 			throw new RangeError("Truncated lookup header");
