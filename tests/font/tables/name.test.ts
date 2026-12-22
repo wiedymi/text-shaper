@@ -831,3 +831,51 @@ describe("name table", () => {
 		});
 	});
 });
+
+function unicodeNames(lengths: number[], data: Uint8Array): Reader {
+	const start = 6 + lengths.length * 12;
+	const buffer = new ArrayBuffer(start + data.length);
+	const view = new DataView(buffer);
+	view.setUint16(2, lengths.length);
+	view.setUint16(4, start);
+	let offset = 0;
+	for (let i = 0; i < lengths.length; i++) {
+		const entry = 6 + i * 12;
+		view.setUint16(entry, PlatformId.Windows);
+		view.setUint16(entry + 2, WindowsEncodingId.UnicodeBMP);
+		view.setUint16(entry + 6, NameId.FullName);
+		view.setUint16(entry + 8, lengths[i]!);
+		view.setUint16(entry + 10, offset);
+		offset += lengths[i]!;
+	}
+	new Uint8Array(buffer, start).set(data);
+	return new Reader(buffer);
+}
+
+test("an odd UTF-16 name cannot borrow a byte from the next name", () => {
+	const reader = unicodeNames([1, 2], Uint8Array.of(0x41, 0, 0x42));
+	const { records } = parseName(reader);
+	expect(records.map((record) => record.value)).toEqual(["B"]);
+	expect(reader.offset).toBe(30);
+});
+
+test("UTF-16 names preserve empty strings, BOMs, pairs and lone surrogates", () => {
+	const data = Uint8Array.of(0xfe, 0xff, 0xd8, 0x3d, 0xde, 0x80, 0xd8, 0);
+	const { records } = parseName(unicodeNames([0, 8], data));
+	expect(records.map((record) => record.value)).toEqual([
+		"",
+		"\ufeff\u{1f680}\ud800",
+	]);
+});
+
+test("the longest even name length fits and truncated data still fails", () => {
+	const data = new Uint8Array(65534);
+	data[65533] = 65;
+	const table = parseName(unicodeNames([65534], data));
+	expect(table.records[0]!.value).toBe("\0".repeat(32766) + "A");
+	expect(() => parseName(unicodeNames([2], new Uint8Array(1)))).toThrow(
+		RangeError,
+	);
+	const header = Uint8Array.of(0, 0, 255, 255, 0, 6);
+	expect(() => parseName(new Reader(header.buffer))).toThrow(RangeError);
+});
