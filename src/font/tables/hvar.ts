@@ -134,10 +134,14 @@ export function parseItemVariationStore(reader: Reader): ItemVariationStore {
 	// Parse item variation data
 	const itemVariationData: ItemVariationData[] = [];
 	const shared = new Map<number, ItemVariationData>();
+	// Keep the decoded record private when offsets repeat. A font can
+	// reference a large matrix many times, so copy only on first access.
+	const aliases = new Set<number>();
 	for (let i = 0; i < itemVariationDataOffsets.length; i++) {
 		const offset = itemVariationDataOffsets[i]!;
 		const cached = shared.get(offset);
 		if (cached) {
+			aliases.add(offset);
 			itemVariationData.push(cached);
 			continue;
 		}
@@ -188,6 +192,28 @@ export function parseItemVariationStore(reader: Reader): ItemVariationStore {
 		itemVariationData.push(data);
 	}
 
+	if (aliases.size) {
+		for (let i = 0; i < itemVariationData.length; i++) {
+			if (!aliases.has(itemVariationDataOffsets[i]!)) continue;
+			const data = itemVariationData[i]!;
+			let value: ItemVariationData | undefined;
+			Object.defineProperty(itemVariationData, i, {
+				enumerable: true,
+				configurable: true,
+				get() {
+					value ??= {
+						itemCount: data.itemCount,
+						regionIndexes: data.regionIndexes.slice(),
+						deltaSets: data.deltaSets.map((row) => row.slice()),
+					};
+					return value;
+				},
+				set(next: ItemVariationData) {
+					value = next;
+				},
+			});
+		}
+	}
 	return { format, variationRegions, itemVariationData };
 }
 
@@ -220,6 +246,7 @@ function parseDeltaSetIndexMap(reader: Reader): DeltaSetIndexMap {
 export function calculateRegionScalar(
 	region: VariationRegion,
 	coords: number[], // Normalized axis coordinates [-1, 1]
+	singlePrecision = false,
 ): number {
 	let scalar = 1.0;
 
@@ -252,11 +279,13 @@ export function calculateRegionScalar(
 			continue;
 		}
 
-		if (coord < axis.peakCoord) {
-			scalar *= (coord - axis.startCoord) / (axis.peakCoord - axis.startCoord);
-		} else {
-			scalar *= (axis.endCoord - coord) / (axis.endCoord - axis.peakCoord);
-		}
+		const factor =
+			coord < axis.peakCoord
+				? (coord - axis.startCoord) / (axis.peakCoord - axis.startCoord)
+				: (axis.endCoord - coord) / (axis.endCoord - axis.peakCoord);
+		scalar = singlePrecision
+			? Math.fround(scalar * Math.fround(factor))
+			: scalar * factor;
 	}
 
 	return scalar;
@@ -288,7 +317,7 @@ export function variationDelta(
 	inner: number,
 	coords: number[],
 ): number {
-	return Math.round(rawVariationDelta(store, outer, inner, coords));
+	return Math.round(rawVariationDelta(store, outer, inner, coords, true));
 }
 
 // Mark attachment can require the difference of two fractional adjustments.
@@ -297,6 +326,7 @@ export function rawVariationDelta(
 	outer: number,
 	inner: number,
 	coords: number[],
+	singlePrecision = false,
 ): number {
 	// Get variation data
 	const varData = store.itemVariationData[outer];
@@ -316,9 +346,13 @@ export function rawVariationDelta(
 		const region = store.variationRegions[regionIndex];
 		if (!region) continue;
 
-		const scalar = calculateRegionScalar(region, coords);
+		const scalar = calculateRegionScalar(region, coords, singlePrecision);
 		const regionDelta = deltaSet[i] ?? 0;
-		delta += scalar * regionDelta;
+		// HVAR interpolates with single-precision operands. A double can land
+		// exactly on a half unit when the float lies just below it.
+		delta = singlePrecision
+			? Math.fround(delta + Math.fround(scalar * regionDelta))
+			: delta + scalar * regionDelta;
 	}
 
 	return delta;

@@ -65,6 +65,16 @@ export function applyAvarMapping(
 	segmentMap: AxisSegmentMap,
 	coord: number,
 ): number {
+	return mapAxisCoordinate(segmentMap, coord, false);
+}
+
+// The public mapping helper retains full precision. Font instances use
+// single precision for interpolation before converting to fixed point.
+export function mapAxisCoordinate(
+	segmentMap: AxisSegmentMap,
+	coord: number,
+	singlePrecision: boolean,
+): number {
 	const maps = segmentMap.axisValueMaps;
 
 	if (maps.length === 0) return coord;
@@ -87,7 +97,9 @@ export function applyAvarMapping(
 		validMaps.some(
 			(map) => map.fromCoordinate === -1 && map.toCoordinate === -1,
 		) &&
-		validMaps.some((map) => map.fromCoordinate === 0 && map.toCoordinate === 0) &&
+		validMaps.some(
+			(map) => map.fromCoordinate === 0 && map.toCoordinate === 0,
+		) &&
 		validMaps.some((map) => map.fromCoordinate === 1 && map.toCoordinate === 1);
 	if (!hasRequiredExtrema) {
 		return coord;
@@ -104,7 +116,10 @@ export function applyAvarMapping(
 			const t =
 				(coord - map1.fromCoordinate) /
 				(map2.fromCoordinate - map1.fromCoordinate);
-			return map1.toCoordinate + t * (map2.toCoordinate - map1.toCoordinate);
+			const offset = t * (map2.toCoordinate - map1.toCoordinate);
+			return singlePrecision
+				? Math.fround(map1.toCoordinate + Math.fround(offset))
+				: map1.toCoordinate + offset;
 		}
 	}
 

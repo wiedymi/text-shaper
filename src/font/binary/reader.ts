@@ -32,7 +32,7 @@ export class Reader {
 
 	constructor(buffer: ArrayBuffer | DataView, offset = 0, length?: number) {
 		// Keep positions relative to the supplied view, including odd offsets.
-		const view = buffer instanceof DataView ? buffer : new DataView(buffer);
+		const view = ArrayBuffer.isView(buffer) ? buffer : new DataView(buffer);
 		if (!Number.isInteger(offset) || offset < 0 || offset > view.byteLength)
 			throw new RangeError("Invalid reader offset");
 		if (length === undefined) this.data = view;

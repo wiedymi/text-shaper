@@ -404,22 +404,71 @@ function isIndicScript(script: string): boolean {
 function arabicSignClass(cp: number): number {
 	// Only shaping gives shadda priority over the short vowels.
 	if (cp >= 0x64b && cp <= 0x650) return cp - 0x64b + 28;
+	if (cp === 0x655) return 25;
+	if (cp === 0x654) return 26;
 	if (cp === 0x651) return 27;
 	return cp === 0x652 ? 34 : cp === 0x670 ? 35 : 0;
 }
 
 // Most runs contain no adjacent Arabic marks. Keep the general sorter
 // off that path and check the preceding rank only for a possible mark.
-function orderArabicSigns(buffer: UnicodeBuffer) {
+function orderArabicSigns(font: Font, buffer: UnicodeBuffer) {
 	const { codepoints } = buffer;
+	let reorder = false,
+		hamza = false;
 	for (let i = 1; i < codepoints.length; i++) {
 		const cp = codepoints[i]!;
 		if (cp < 0x64b || cp > 0x670) continue;
+		if (cp === 0x654 || cp === 0x655) hamza = true;
 		const rank = arabicSignClass(cp);
-		if (rank && rank < arabicSignClass(codepoints[i - 1]!))
-			return orderCombiningSigns(buffer, arabicSignClass);
+		if (rank && rank < arabicSignClass(codepoints[i - 1]!)) reorder = true;
 	}
-	return buffer;
+	const ordered = reorder
+		? orderCombiningSigns(buffer, arabicSignClass, arabicClasses)
+		: buffer;
+	return hamza ? composeHamza(font, ordered) : ordered;
+}
+
+// Recompose a supported hamza before GSUB. This keeps the following
+// marks together for contextual substitution, including shadda exceptions.
+function composeHamza(
+	font: Font,
+	input: Pick<UnicodeBuffer, "codepoints" | "clusters">,
+) {
+	const { codepoints, clusters } = input;
+	let out: typeof input | undefined;
+	for (let i = 0; i < codepoints.length; i++) {
+		const cp = codepoints[i]!,
+			next = codepoints[i + 1];
+		if ((next === 0x654 || next === 0x655) && cp >= 0x600 && cp <= 0x6ff) {
+			const pair = String.fromCodePoint(cp, next).normalize("NFC");
+			if (pair.length === 1 && font.glyphId(pair.charCodeAt(0))) {
+				out ??= {
+					codepoints: codepoints.slice(0, i),
+					clusters: clusters.slice(0, i),
+				};
+				out.codepoints.push(pair.charCodeAt(0));
+				out.clusters.push(clusters[i]!);
+				i++;
+				continue;
+			}
+		}
+		if (out) {
+			out.codepoints.push(cp);
+			out.clusters.push(clusters[i]!);
+		}
+	}
+	return out ?? input;
+}
+
+// Hebrew fixed-position points have a shaping order distinct from NFC.
+// For example, the shin dot and dagesh precede vowel points.
+const hebrewRanks = [
+	22, 15, 16, 17, 23, 18, 19, 20, 21, 14, 24, 12, 25, 13, 10, 11,
+];
+function hebrewSignClass(cp: number): number {
+	if (cp < 0x5b0 || cp > 0x5c7) return 0;
+	return hebrewRanks[getCombiningClass(cp) - 10] ?? 0;
 }
 
 function myanmarSignClass(cp: number): number {
@@ -432,9 +481,17 @@ function devanagariSignClass(cp: number): number {
 	return cp >= 0x951 && cp <= 0x954 ? getCombiningClass(cp) : 0;
 }
 
+const hebrewClasses = Array.from(
+	{ length: hebrewRanks.length },
+	(_, i) => i + 10,
+);
+const arabicClasses = [25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35];
+const indicClasses = [7, 9, 220, 230];
+
 function orderCombiningSigns(
 	buffer: UnicodeBuffer,
 	signClass: (cp: number) => number,
+	classes: readonly number[] = indicClasses,
 ): Pick<UnicodeBuffer, "codepoints" | "clusters"> {
 	const { codepoints, clusters } = buffer;
 	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
@@ -446,8 +503,8 @@ function orderCombiningSigns(
 		else if (rank < prev) {
 			let end = i + 1;
 			while (end < codepoints.length && signClass(codepoints[end]!)) end++;
-			// The Arabic shaper leaves overlong mark sequences in input order.
-			if (signClass === arabicSignClass && end - start > maxCombiningMarks) {
+			// Leave overlong mark sequences in input order.
+			if (classes !== indicClasses && end - start > maxCombiningMarks) {
 				i = end - 1;
 				start = end;
 				prev = 0;
@@ -455,10 +512,6 @@ function orderCombiningSigns(
 			}
 			result ??= { codepoints: codepoints.slice(), clusters: clusters.slice() };
 			let at = start;
-			const classes =
-				signClass === arabicSignClass
-					? [27, 28, 29, 30, 31, 32, 33, 34, 35]
-					: [7, 9, 220, 230];
 			for (const value of classes) {
 				for (let j = start; j < end; j++) {
 					if (signClass(codepoints[j]!) !== value) continue;
@@ -510,7 +563,9 @@ function insertDottedCircles(
 		if (
 			!beginning ||
 			first === undefined ||
-			(script !== "arab" && first !== buffer.codepoints[0]) ||
+			(script !== "arab" &&
+				first !== buffer.codepoints[0] &&
+				!isCombiningMark(buffer.codepoints[0]!)) ||
 			first < 0x300 ||
 			first > 0x10ffff ||
 			!markCached(first) ||
@@ -625,7 +680,8 @@ function normalizeCluster(
 }
 
 function composeSupported(font: Font, ordered: string): string {
-	let base = "",
+	let result = "",
+		base = "",
 		marks = "";
 	let previousClass = 0;
 	for (const mark of ordered) {
@@ -634,6 +690,13 @@ function composeSupported(font: Font, ordered: string): string {
 			continue;
 		}
 		const cls = getCombiningClass(mark.codePointAt(0)!);
+		if (cls === 0) {
+			result += base + marks;
+			base = mark;
+			marks = "";
+			previousClass = 0;
+			continue;
+		}
 		if (cls > previousClass) {
 			const pair = (base + mark).normalize("NFC");
 			const cp = pair.codePointAt(0)!;
@@ -651,7 +714,7 @@ function composeSupported(font: Font, ordered: string): string {
 		marks += mark;
 		previousClass = cls;
 	}
-	return base + marks;
+	return result + base + marks;
 }
 
 // Normalize one cluster at a time so composition never shifts later source
@@ -717,7 +780,9 @@ function prepareInput(
 	let input: Pick<UnicodeBuffer, "codepoints" | "clusters"> = buffer;
 	if (script === "thai" || script === "lao ") input = preprocessThaiLao(buffer);
 	else if (script === "sinh") input = preprocessSinhala(buffer);
-	else if (script === "arab") input = orderArabicSigns(buffer);
+	else if (script === "arab") input = orderArabicSigns(font, buffer);
+	else if (script === "hebr")
+		input = orderCombiningSigns(buffer, hebrewSignClass, hebrewClasses);
 	else if (script === "mymr")
 		input = orderCombiningSigns(buffer, myanmarSignClass);
 	else if (script === "deva")
@@ -920,7 +985,7 @@ function shapeBuffer(
 		mayHaveSelectors && applyVariationSelectors(font, glyphBuffer);
 
 	// Pre-shaping: Apply complex script analysis
-	preShape(glyphBuffer, script, buffer.clusterLevel, indic, font);
+	preShape(glyphBuffer, script, buffer.clusterLevel, indic, font, plan);
 
 	// Apply GSUB
 	const digest = applyGsub(font, glyphBuffer, plan);
@@ -994,6 +1059,7 @@ function preShape(
 	clusterLevel: ClusterLevel,
 	indic: boolean,
 	font: Font,
+	plan: ShapePlan,
 ): void {
 	// Arabic joining analysis
 	if (
@@ -1030,7 +1096,7 @@ function preShape(
 
 	// Indic scripts (syllable-based)
 	if (indic) {
-		shapeIndic(buffer.infos, clusterLevel !== ClusterLevel.Characters);
+		shapeIndic(buffer.infos, clusterLevel !== ClusterLevel.Characters, plan);
 		return;
 	}
 
@@ -1617,7 +1683,14 @@ function commitLigature(
 		info = infos[i]!,
 		ids = ligature.componentGlyphIds;
 	const classes = (gdef ?? font.gdef)?.glyphClassDef;
-	if (classes?.get(ligature.ligatureGlyph) === GlyphClass.Mark) {
+	const resultClass = classes?.get(ligature.ligatureGlyph);
+	// Composing a base with marks does not create addressable components.
+	const baseComposition =
+		resultClass === GlyphClass.Base &&
+		classes &&
+		classes.get(info.glyphId) === GlyphClass.Base &&
+		ids.every((id) => classes.get(id) === GlyphClass.Mark);
+	if (resultClass === GlyphClass.Mark && classes) {
 		let independent = classes.get(info.glyphId) !== GlyphClass.Mark;
 		for (let k = 0; !independent && k < ids.length; k++)
 			independent = classes.get(ids[k]!) !== GlyphClass.Mark;
@@ -1641,8 +1714,10 @@ function commitLigature(
 				infos[j]!.glyphId !== ids[component] &&
 				isHiddenControl(font, infos[j]!))
 		) {
-			buffer.ligatureComponents ??= new Map();
-			buffer.ligatureComponents.set(infos[j]!, component);
+			if (!baseComposition) {
+				buffer.ligatureComponents ??= new Map();
+				buffer.ligatureComponents.set(infos[j]!, component);
+			}
 			// A skipped mark survives inside the ligature's source span.
 			if (merge) infos[j]!.cluster = info.cluster;
 			continue;
@@ -1734,16 +1809,19 @@ type ContextualLookup =
 	| ContextSubstLookup;
 type CandidateList = ContextualLookup["subtables"][number][];
 type CandidateCache = Map<GlyphId, CandidateList>;
-const lookupIndexes = new WeakMap<CandidateList, CandidateCache>();
+// The lookup setter renews its digest even when assigned the same array.
+const lookupIndexes = new WeakMap<
+	CandidateList,
+	{ digest: SetDigest; map: CandidateCache }
+>();
 
 function candidates(lookup: ContextualLookup): CandidateCache | null {
 	const tables = lookup.subtables;
 	if (tables.length < 3) return null;
-	let map = lookupIndexes.get(tables);
-	if (!map) {
-		map = new Map();
-		lookupIndexes.set(tables, map);
-	}
+	const cached = lookupIndexes.get(tables);
+	if (cached && cached.digest === lookup.digest) return cached.map;
+	const map: CandidateCache = new Map();
+	lookupIndexes.set(tables, { digest: lookup.digest, map });
 	return map;
 }
 
@@ -1825,6 +1903,14 @@ function applyChainingContextSubstLookup(
 			} else if (subtable.format === 3) {
 				inputEnd = chainingInputEnd(font, buffer, i, subtable, props, skipZwnj);
 				if (!inputEnd) continue;
+				// A joiner in the following syllable cannot request a half form
+				// from the reph moved to the end of this one.
+				if (
+					plan.script === devaTag &&
+					inputEnd > i + 1 &&
+					info.mask >>> 16 !== infos[inputEnd - 1]!.mask >>> 16
+				)
+					continue;
 				lookupRecords = subtable.lookupRecords;
 			}
 

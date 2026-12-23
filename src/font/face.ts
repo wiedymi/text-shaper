@@ -1,7 +1,7 @@
 import type { GlyphId, Tag, Variation } from "../types.ts";
 import { tag } from "../types.ts";
 import type { Font } from "./font.ts";
-import { applyAvarMapping } from "./tables/avar.ts";
+import { mapAxisCoordinate } from "./tables/avar.ts";
 import { normalizeAxisValue, type VariationAxis } from "./tables/fvar.ts";
 import { getAdvanceWidthDelta, getLsbDelta } from "./tables/hvar.ts";
 
@@ -77,7 +77,8 @@ export class Face {
 			);
 			let fixed = Math.round(normalized * 65536);
 			const map = maps?.[i];
-			if (map) fixed = Math.round(applyAvarMapping(map, fixed / 65536) * 65536);
+			if (map)
+				fixed = Math.round(mapAxisCoordinate(map, fixed / 65536, true) * 65536);
 			this._coords[i] = ((fixed + 2) >> 2) / 16384;
 		}
 	}

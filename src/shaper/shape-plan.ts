@@ -4,7 +4,11 @@ import type {
 	GposTable,
 	VariationDelta,
 } from "../font/tables/gpos.ts";
-import type { AnyGsubLookup, GsubTable } from "../font/tables/gsub.ts";
+import {
+	type AnyGsubLookup,
+	GsubLookupType,
+	type GsubTable,
+} from "../font/tables/gsub.ts";
 import { rawVariationDelta } from "../font/tables/hvar.ts";
 import { isVariationIndexTable } from "../layout/structures/device.ts";
 import { findMatchingFeatureVariation } from "../layout/structures/feature-variations.ts";
@@ -395,10 +399,18 @@ function createShapePlanInternal(
 			nested.gsub = null;
 			return gsubLookupMap;
 		},
+		set gsubLookupMap(value: ShapePlan["gsubLookupMap"]) {
+			gsubLookupMap = value;
+			nested.gsub = null;
+		},
 		get gposLookupMap() {
 			gposLookupMap ??= buildLookupMap(font.gpos);
 			nested.gpos = null;
 			return gposLookupMap;
+		},
+		set gposLookupMap(value: ShapePlan["gposLookupMap"]) {
+			gposLookupMap = value;
+			nested.gpos = null;
 		},
 	};
 }
@@ -570,7 +582,15 @@ function collectLookups(
 				else delete entry.featureMask;
 			}
 			if (!perSyllable && entry.perSyllable) delete entry.perSyllable;
-			if (policy !== undefined) entry.joinerPolicy = policy;
+			// Arabic ligatures must match a ZWJ explicitly. Contextual
+			// lookups under the same features still inspect either side of it.
+			if (policy !== undefined)
+				entry.joinerPolicy =
+					policy === JoinerPolicy.Skip &&
+					scriptTag === arabTag &&
+					(entry.lookup as AnyGsubLookup).type === GsubLookupType.Ligature
+						? JoinerPolicy.ContextOnly
+						: policy;
 			if (order && stage && (!order[index] || stage < order[index]!))
 				order[index] = stage;
 		}

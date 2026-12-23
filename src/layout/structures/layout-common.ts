@@ -422,6 +422,9 @@ class LookupIndex<T extends object> {
 
 	get(index: number) {
 		const slot = this.slots[index];
+		// After filtering, numeric slots refer to the live public array.
+		if (this.visible && this.visible !== this.slots)
+			return typeof slot === "number" ? this.visible[slot] : slot;
 		if (typeof slot !== "number") return slot;
 		const lookup = this.parse(this.list.sliceFrom(slot));
 		this.slots[index] = lookup;
@@ -437,6 +440,12 @@ class LookupIndex<T extends object> {
 			const lookup = this.get(i);
 			if (!lookup) filtered ??= this.slots.slice(0, i) as T[];
 			else filtered?.push(lookup);
+		}
+		if (filtered) {
+			let visibleIndex = 0;
+			for (let i = 0; i < this.slots.length; i++) {
+				if (this.slots[i] !== null) this.slots[i] = visibleIndex++;
+			}
 		}
 		this.visible = filtered ?? (this.slots as T[]);
 		return this.visible;

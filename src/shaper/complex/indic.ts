@@ -1,4 +1,6 @@
+import { applyLigatureSubst, GsubLookupType } from "../../font/tables/gsub.ts";
 import type { GlyphInfo } from "../../types.ts";
+import type { ShapePlan } from "../shape-plan.ts";
 
 /**
  * Indic syllable categories based on Unicode and OpenType spec
@@ -524,10 +526,34 @@ function endsInHalant(infos: GlyphInfo[], end: number): boolean {
 	return getIndicCategory(infos[end - 2]?.codepoint ?? 0) !== IndicCategory.M;
 }
 
+// A visible virama stops reph movement. If the font can form a half RA,
+// the next consonant remains the base of the conjunct.
+function hasHalfForm(
+	plan: ShapePlan,
+	ra: GlyphInfo,
+	virama: GlyphInfo,
+): boolean {
+	for (const { lookup, featureMask } of plan.gsubLookups) {
+		if (
+			lookup.type !== GsubLookupType.Ligature ||
+			!featureMask ||
+			!(featureMask & IndicFeatureMask.half)
+		)
+			continue;
+		if (
+			applyLigatureSubst(lookup, [ra.glyphId, virama.glyphId], 0)?.consumed ===
+			2
+		)
+			return true;
+	}
+	return false;
+}
+
 function parseSyllable(
 	infos: GlyphInfo[],
 	start: number,
 	afterFinalHalant = endsInHalant(infos, start),
+	plan?: ShapePlan,
 ): Syllable {
 	const n = infos.length;
 	let pos = start;
@@ -598,7 +624,11 @@ function parseSyllable(
 			pos++;
 			if (
 				(joinedPlaceholder && isJoiner(infos[pos]?.codepoint ?? 0)) ||
-				(hasReph && infos[pos]?.codepoint === 0x200d)
+				// Letters with an intrinsic nukta behave like their decomposed
+				// equivalents, where the nukta separates the consonant and ZWJ.
+				(hasReph &&
+					infos[pos]?.codepoint === 0x200d &&
+					!(cp >= 0x958 && cp <= 0x95f))
 			)
 				pos++;
 			// Read the category once unless a nukta separates the halant.
@@ -613,9 +643,12 @@ function parseSyllable(
 				// halant still permits a following Ra ligature.
 				if (
 					cp === 0x930 &&
+					getIndicCategory(infos[pos]?.codepoint ?? 0) === IndicCategory.C &&
 					((afterFinalHalant && pos === start + 2) ||
-						(hasReph && pos === start + 4)) &&
-					getIndicCategory(infos[pos]?.codepoint ?? 0) === IndicCategory.C
+						(hasReph &&
+							pos === start + 4 &&
+							plan &&
+							!hasHalfForm(plan, info, infos[pos - 1]!)))
 				)
 					break;
 
@@ -1035,13 +1068,17 @@ export function reorderIndic(
 
 /** Finish each syllable before parsing the next. Reordering never moves
  * a glyph across the syllable boundary, so no array of spans is needed. */
-export function shapeIndic(infos: GlyphInfo[], mergeClusters: boolean): void {
+export function shapeIndic(
+	infos: GlyphInfo[],
+	mergeClusters: boolean,
+	plan?: ShapePlan,
+): void {
 	const preBase: GlyphInfo[] = [];
 	let start = 0,
 		index = 0;
 	let afterFinalHalant = false;
 	while (start < infos.length) {
-		const syllable = parseSyllable(infos, start, afterFinalHalant);
+		const syllable = parseSyllable(infos, start, afterFinalHalant, plan);
 		afterFinalHalant =
 			infos[syllable.end]?.codepoint === 0x930 &&
 			endsInHalant(infos, syllable.end);
