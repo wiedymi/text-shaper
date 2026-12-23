@@ -272,6 +272,56 @@ describe("Coverage", () => {
 			));
 
 			expect(() => parseCoverage(reader)).toThrow();
+			expect(reader.offset).toBe(2);
 		});
 	});
+});
+
+test("coverage headers preserve the unsigned count and reject incomplete data", () => {
+	for (const format of [1, 2]) {
+		const size = 4 + 65535 * (format === 1 ? 2 : 6);
+		const bytes = new ArrayBuffer(1 + size);
+		const view = new DataView(bytes, 1);
+		view.setUint16(0, format);
+		view.setUint16(2, 65535);
+		const reader = new Reader(view, 0, size - 1);
+		expect(() => parseCoverage(reader)).toThrow();
+		expect(reader.offset).toBe(4);
+	}
+});
+
+test("format 1 keeps coverage indices and gaps across the byte index limit", () => {
+	for (const count of [2, 15, 16, 127, 128, 255, 256]) {
+		const limit = Math.min(4096, count * (count < 16 ? 16 : 32));
+		for (const span of [limit, limit + 1]) {
+			const ids = Array.from({ length: count }, (_, i) =>
+				0xffff - span + 1 + Math.floor(i * (span - 1) / (count - 1)),
+			);
+			const reader = new Reader(createBuffer(
+				0, 1, count >>> 8, count & 255,
+				...ids.flatMap(id => [id >>> 8, id & 255]),
+			));
+			const coverage = parseCoverage(reader);
+			expect(coverage.glyphs()).toEqual(ids);
+			for (const [index, id] of ids.entries()) {
+				expect(coverage.get(id)).toBe(index);
+				expect(coverage.covers(id)).toBe(true);
+				expect(coverage.get(id - 1)).toBeNull();
+				expect(coverage.covers(id - 1)).toBe(false);
+			}
+			expect(coverage.get(0x10000)).toBeNull();
+		}
+	}
+});
+
+test("range coverage rejects non-integral glyph IDs", () => {
+	const coverage = parseCoverage(
+		new Reader(createBuffer(0, 2, 0, 1, 0, 10, 0, 15, 0, 0)),
+	);
+	for (const glyph of [12.5, NaN, Infinity, -Infinity]) {
+		expect(coverage.covers(glyph)).toBe(false);
+		expect(coverage.get(glyph)).toBeNull();
+	}
+	expect(coverage.get(10)).toBe(0);
+	expect(coverage.get(15)).toBe(5);
 });

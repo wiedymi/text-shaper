@@ -2215,87 +2215,270 @@ describe("cmap table - coverage for remaining lines", () => {
 			}
 		});
 
-		test("tests duplicate offset with parseInt matching (lines 121-123)", () => {
-			// This tests lines 121-123 where the code splits on @ and parses offset
-			// The key is created as "platformId-encodingId"
-			// When split on @, parts[0] is the whole key
-			// parseInt("100-1") returns 100 (stops at the dash)
-			// So we need platformId to equal the offset to trigger the match
+		test("shared encoding records resolve by offset and keep the full glyph range", () => {
+			// Unicode and Windows share a format 4 table. A maps to 65535 and B to 0.
+			const words = [
+				0, 2, 0, 3, 0, 20, 3, 1, 0, 20,
+				4, 32, 0, 4, 4, 1, 0, 66, 0xffff, 0, 65, 0xffff, -66, 1, 0, 0,
+			];
+			const bytes = new ArrayBuffer(words.length * 2);
+			const view = new DataView(bytes);
+			words.forEach((word, i) => view.setUint16(i * 2, word));
+			const cmap = parseCmap(new Reader(bytes), bytes.byteLength);
+			const table = cmap.subtables.get("3-1")!;
+			expect(table).toBeDefined();
+			expect(cmap.subtables.get("0-3")).toBe(table);
+			expect(cmap.bestSubtable).toBe(table);
+			expect(table.lookup(64)).toBeUndefined();
+			expect(table.lookup(65)).toBe(65535);
+			expect(table.lookup(66)).toBe(0);
+			expect(table.lookup(67)).toBeUndefined();
+		});
 
-			// Create a cmap where first record has platformId=100, offset=100
-			// and second record has different platformId/encodingId but same offset=100
-			const buffer = new ArrayBuffer(400);
-			const view = new DataView(buffer);
-			let offset = 0;
-
-			// Cmap header
-			view.setUint16(offset, 0); // version
-			offset += 2;
-			view.setUint16(offset, 2); // numTables - two records pointing to same offset
-			offset += 2;
-
-			// First encoding record: platformId=100, encodingId=1, offset=100
-			// Key will be "100-1", parseInt("100-1") = 100, matches offset!
-			view.setUint16(offset, 100); // platformId = 100 (unusual but valid)
-			offset += 2;
-			view.setUint16(offset, 1); // encodingId
-			offset += 2;
-			view.setUint32(offset, 100); // offset to subtable = 100
-			offset += 4;
-
-			// Second encoding record - same offset, different platform/encoding
-			view.setUint16(offset, 3); // platformId = Windows
-			offset += 2;
-			view.setUint16(offset, 10); // encodingId
-			offset += 2;
-			view.setUint32(offset, 100); // same offset as first = 100
-			offset += 4;
-
-			// Format 4 subtable at offset 100
-			offset = 100;
-			view.setUint16(offset, 4); // format
-			offset += 2;
-			view.setUint16(offset, 100); // length
-			offset += 2;
-			view.setUint16(offset, 0); // language
-			offset += 2;
-			view.setUint16(offset, 2); // segCountX2 (1 segment)
-			offset += 2;
-			// searchRange, entrySelector, rangeShift
-			view.setUint16(offset, 2);
-			offset += 2;
-			view.setUint16(offset, 0);
-			offset += 2;
-			view.setUint16(offset, 0);
-			offset += 2;
-			// endCodes
-			view.setUint16(offset, 0xFFFF);
-			offset += 2;
-			// reservedPad
-			view.setUint16(offset, 0);
-			offset += 2;
-			// startCodes
-			view.setUint16(offset, 0xFFFF);
-			offset += 2;
-			// idDeltas
-			view.setInt16(offset, 1);
-			offset += 2;
-			// idRangeOffsets
-			view.setUint16(offset, 0);
-			offset += 2;
-
-			const reader = new Reader(buffer);
-			const cmap = parseCmap(reader, buffer.byteLength);
-
-			// Both keys should point to the same subtable instance
-			// "100-1" was added first
-			// "3-10" should find the existing subtable because parseInt("100-1") === 100
-			const subtable1 = cmap.subtables.get("100-1");
-			const subtable2 = cmap.subtables.get("3-10");
-
-			expect(subtable1).toBeDefined();
-			expect(subtable2).toBeDefined();
-			expect(subtable1).toBe(subtable2); // Same instance - lines 121-123 executed!
+		test("format 4 range offsets cannot read the following subtable", () => {
+			const words = [
+				0, 1, 3, 1, 0, 12,
+				4, 32, 0, 4, 4, 1, 0, 65, 0xffff, 0, 65, 0xffff, 0, 1, 4, 0,
+				123,
+			];
+			const bytes = new ArrayBuffer(words.length * 2);
+			const view = new DataView(bytes);
+			words.forEach((word, i) => view.setUint16(i * 2, word));
+			const cmap = parseCmap(new Reader(bytes), bytes.byteLength);
+			expect(cmap.bestSubtable!.lookup(65)).toBe(0);
 		});
 	});
+});
+
+test("format 4 rejects invalid keys without losing a Latin-1 mapping", () => {
+	const words = [
+		0, 1, 3, 1, 0, 12,
+		4, 40, 0, 6, 4, 1, 2, 65, 2113, 0xffff, 0,
+		65, 2113, 0xffff, 0xffbe, 1, 1, 0, 0, 0,
+	];
+	const view = new DataView(new ArrayBuffer(words.length * 2));
+	words.forEach((word, i) => view.setUint16(i * 2, word));
+	const table = parseCmap(new Reader(view), view.byteLength).bestSubtable!;
+	for (const cp of [65.5, -1, 65 - 2 ** 24, 65 + 2 ** 32, 0x10041]) {
+		expect(table.lookup(cp)).toBeUndefined();
+		expect(table.lookup(65)).toBe(0xffff);
+		expect(table.lookup(2113)).toBe(2114);
+	}
+});
+
+test("format 12 groups cannot read bytes outside their declared subtable", () => {
+	const words = [
+		0, 1, 3, 10, 0, 12, 12, 0, 0, 16, 0, 0, 0, 1, 0, 65, 0, 65, 0, 5,
+	];
+	const buffer = new ArrayBuffer(words.length * 2);
+	const view = new DataView(buffer);
+	words.forEach((v, i) => view.setUint16(i * 2, v));
+	expect(() => parseCmap(new Reader(buffer), buffer.byteLength)).toThrow();
+});
+
+test("format 12 shares mappings and preserves the font snapshot", () => {
+	const words = [
+		0, 2, 0, 4, 0, 20, 3, 10, 0, 20, 12, 0, 0, 40, 0, 0, 0, 2, 0, 65, 0, 65, 0,
+		5, 1, 0, 1, 5, 0, 17,
+	];
+	const source = new Uint8Array(words.length * 2 + 3);
+	const view = new DataView(source.buffer, 3);
+	words.forEach((v, i) => view.setUint16(i * 2, v));
+	const cmap = parseCmap(new Reader(view), view.byteLength);
+	const table = cmap.bestSubtable;
+	if (table?.format !== 12) throw new Error("expected format 12");
+	expect(cmap.subtables.get("0-4")).toBe(table);
+	source.fill(0);
+	for (let cp = 0; cp < 32; cp++) table.lookup(cp);
+	expect(table.lookup(65)).toBe(5);
+	expect(table.lookup(0x10001)).toBe(18);
+	expect(table.lookup(0x10006)).toBeUndefined();
+	expect(table.groups).toBe(table.groups);
+	table.groups[0]!.startGlyphId = 9;
+	table.groups[1]!.startGlyphId = 27;
+	expect(table.lookup(65)).toBe(9);
+	expect(table.lookup(0x10001)).toBe(28);
+	expect(table.lookup(0x10005)).toBe(32);
+	table.groups[1]!.endCharCode = 0x10006;
+	expect(table.lookup(0x10006)).toBe(33);
+	table.groups = [];
+	expect(table.lookup(65)).toBeUndefined();
+	expect(table.lookup(0x10001)).toBeUndefined();
+	expect(table.lookup(0x10004)).toBeUndefined();
+});
+
+test("format 12 keeps valid keys and glyph widths consistent after exposing groups", () => {
+	// One continuous group across printable ASCII, with a glyph beyond 16 bits.
+	const words = [
+		0, 1, 3, 10, 0, 12, 12, 0, 0, 28, 0, 0, 0, 1, 0, 30, 0, 127, 0, 65533,
+	];
+	const data = new DataView(new ArrayBuffer(words.length * 2));
+	words.forEach((word, i) => data.setUint16(i * 2, word));
+	const table = parseCmap(new Reader(data), data.byteLength).bestSubtable;
+	if (table?.format !== 12) throw new Error("expected format 12");
+	const lookup = table.lookup;
+	function check(first: number) {
+		for (const cp of [30, 31, 32, 33, 65, 126, 127])
+			expect(lookup(cp)).toBe(first + cp - 30);
+		for (const cp of [29, 128, 65.5, Number.NaN, -1, 0x110000])
+			expect(lookup(cp)).toBeUndefined();
+	}
+	check(65533);
+	table.groups[0]!.startGlyphId = 0;
+	check(0);
+	table.groups = [{ startCharCode: 30, endCharCode: 127, startGlyphId: 9 }];
+	check(9);
+});
+
+test("format 12 lookup distinguishes empty slots, missing glyphs and high code points", () => {
+	// Exercise colliding keys, Latin-1, and values too wide for the cache.
+	const rows = [
+		[0x41, 0xffffffff],
+		[0x42, 0xffff],
+		[0x1ff, 0],
+		[0x241, 1],
+		[0x242, 0],
+		[0x3ff, 0xffff],
+		[0x5ff, 0x10000],
+		[0x841, 0x7fff],
+		[0x842, 1],
+		[0x9ff, 0xffff],
+		[0x10ffff, 42],
+	];
+	const data = new DataView(new ArrayBuffer(28 + rows.length * 12));
+	[0, 1, 3, 10, 0, 12, 12, 0].forEach((v, i) => data.setUint16(2 * i, v));
+	data.setUint32(16, data.byteLength - 12);
+	data.setUint32(24, rows.length);
+	for (const [i, [cp, id]] of rows.entries()) {
+		data.setUint32(28 + i * 12, cp!);
+		data.setUint32(32 + i * 12, cp!);
+		data.setUint32(36 + i * 12, id!);
+	}
+	const table = parseCmap(new Reader(data), data.byteLength).bestSubtable!;
+	for (const [cp, id] of [...rows, [0x11ff, undefined], ...rows]) {
+		expect(table.lookup(cp!)).toBe(id);
+		expect(table.lookup(cp!)).toBe(id);
+		expect(table.lookup(cp! + 0.5)).toBeUndefined();
+		expect(table.lookup(cp! + 2 ** 32)).toBeUndefined();
+		expect(table.lookup(cp! - 2 ** 24)).toBeUndefined();
+		expect(table.lookup(cp!)).toBe(id);
+	}
+});
+
+test("format 14 selector records and mappings stay inside the subtable", () => {
+	// The selector starts at byte 10. The default or non-default UVS list starts at 21.
+	for (const [length, offset] of [
+		[10, 0],
+		[28, 13],
+		[29, 17],
+	] as const) {
+		const view = new DataView(new ArrayBuffer(12 + 30));
+		[0, 1, 0, 5, 0, 12, 14, 0, length, 0, 1].forEach((word, i) =>
+			view.setUint16(i * 2, word),
+		);
+		if (offset) view.setUint32(12 + offset, 21);
+		view.setUint32(12 + 21, 1);
+		expect(() => parseCmap(new Reader(view), view.byteLength)).toThrow();
+	}
+});
+
+test("format 4 observes edits to cached mappings, gaps and glyph arrays", () => {
+	const words = [
+		0, 1, 3, 1, 0, 12,
+		4, 42, 0, 6, 4, 1, 2,
+		65, 70, 0xffff, 0, 65, 70, 0xffff,
+		1, 2, 1, 0, 4, 0, 100,
+	];
+	const bytes = new DataView(new ArrayBuffer(words.length * 2));
+	words.forEach((v, i) => bytes.setUint16(i * 2, v));
+	const table = parseCmap(new Reader(bytes), bytes.byteLength).bestSubtable;
+	if (table?.format !== 4) throw new Error("expected format 4");
+	const lookup = table.lookup;
+	// Exercise edits after the short-run search has switched to caching.
+	for (let cp = 0; cp < 32; cp++) lookup(cp);
+	expect(lookup(65)).toBe(66);
+	expect(lookup(66)).toBeUndefined();
+	expect(lookup(70)).toBe(102);
+	table.idDeltas[0] = -2;
+	for (let i = 0; i < 32; i++) expect(lookup(65)).toBe(63);
+	table.idDeltas[0] = -3;
+	expect(lookup(65)).toBe(62);
+	table.idDeltas[0] = -2;
+	table.endCodes[0] = 66;
+	expect(lookup(66)).toBe(64);
+	table.startCodes[0] = 66;
+	expect(lookup(65)).toBeUndefined();
+	table.glyphIdArray[0] = 0;
+	expect(lookup(70)).toBe(0);
+	table.idRangeOffsets[1] = 0;
+	expect(lookup(70)).toBe(72);
+	table.idDeltas = new Int16Array([2, -1, 1]);
+	expect(lookup(70)).toBe(69);
+	for (const cp of [-1, 66.5, Number.NaN, 0x10042]) expect(lookup(cp)).toBeUndefined();
+});
+
+test("format 4 snapshots unaligned bytes and bounds incomplete glyphs", () => {
+	for (const [length, offset, expected] of [
+		[34, 4, 99],
+		[33, 4, 0], // Only one byte belongs to this subtable.
+		[34, 2, 0], // Points into the offset array.
+		[34, 3, 0],
+		[34, 5, 0],
+	] as const) {
+		const words = [
+			0, 1, 3, 1, 0, 12,
+			4, length, 0, 4, 4, 1, 0, 65, 0xffff, 0, 65, 0xffff, -1, 1, offset, 0, 100,
+		];
+		const view = new DataView(new ArrayBuffer(1 + 2 * words.length), 1);
+		words.forEach((v, i) => view.setUint16(i * 2, v));
+		expect(() => parseCmap(new Reader(view), 43)).toThrow();
+		const table = parseCmap(new Reader(view), view.byteLength).bestSubtable;
+		if (table?.format !== 4) throw new Error("expected format 4");
+		new Uint8Array(view.buffer).fill(0);
+		const lookup = table.lookup;
+		expect(lookup(65)).toBe(expected);
+		table.idDeltas = new Int16Array([-2, 1]);
+		expect(lookup(65)).toBe(expected ? 98 : 0);
+		expect(table.glyphIdArray.length).toBe(length === 34 ? 1 : 0);
+		expect(table.startCodes[0]).toBe(65);
+	}
+});
+
+test("standalone cmap parsing respects the supplied length and preserves the cursor", () => {
+	const data = new DataView(new ArrayBuffer(19), 1);
+	data.setUint16(2, 1);
+	data.setUint32(4, 0x00030001);
+	data.setUint32(8, 12);
+	data.setUint16(12, 99); // Unsupported subtable immediately after the header.
+	const reader = new Reader(data);
+	reader.seek(3);
+	expect(() => parseCmap(reader, 12)).toThrow();
+	expect(reader.offset).toBe(3);
+	expect(parseCmap(reader, 14).bestSubtable).toBeNull();
+	expect(reader.offset).toBe(3);
+});
+
+test("nonadjacent cmap aliases preserve unsigned IDs and Unicode preference", () => {
+	const words = [
+		0, 4,
+		0xffff, 0xffff, 0, 36,
+		3, 1, 0, 52,
+		3, 10, 0, 36,
+		0, 3, 0, 52,
+		12, 0, 0, 16, 0, 0, 0, 0,
+		12, 0, 0, 16, 0, 0, 0, 0,
+	];
+	const view = new DataView(new ArrayBuffer(words.length * 2));
+	words.forEach((word, i) => view.setUint16(2 * i, word));
+	const cmap = parseCmap(new Reader(view), view.byteLength);
+	expect(cmap.encodingRecords[0]).toEqual({
+		platformId: 65535,
+		encodingId: 65535,
+		offset: 36,
+	});
+	expect(cmap.subtables.size).toBe(4);
+	expect(cmap.subtables.get("65535-65535")).toBe(cmap.subtables.get("3-10"));
+	expect(cmap.subtables.get("0-3")).toBe(cmap.subtables.get("3-1"));
+	expect(cmap.bestSubtable).toBe(cmap.subtables.get("3-10")!);
+	expect(cmap.bestSubtable).not.toBe(cmap.subtables.get("3-1")!);
 });

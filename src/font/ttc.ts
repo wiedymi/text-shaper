@@ -1,6 +1,6 @@
 import { Reader } from "./binary/reader.ts";
 
-const TTCF_MAGIC = 0x74746366; // "ttcf"
+export const TTCF_MAGIC = 0x74746366; // "ttcf"
 
 export interface TtcHeader {
 	version: number;

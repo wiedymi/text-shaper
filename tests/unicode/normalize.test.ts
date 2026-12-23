@@ -530,16 +530,14 @@ describe("unicode normalization", () => {
 				makeInfo(0x0301), // acute
 			];
 			const result = normalize(infos, NormalizationMode.Compose);
-			// The first output should be the composed character
+			expect(result).toHaveLength(1);
 			expect(result[0].codepoint).toBe(0x00c1); // Á
 		});
 
 		test("NormalizationMode.Compose decomposes already-composed then recomposes", () => {
 			const infos = [makeInfo(0x00c1)]; // Á
 			const result = normalize(infos, NormalizationMode.Compose);
-			// NFC: first decompose (A + acute), reorder, then compose -> Á
-			// But composing only works if mark wasn't already composed, so it outputs both
-			// The implementation decomposes to A + acute, then tries to compose
+			expect(result).toHaveLength(1);
 			expect(result[0].codepoint).toBe(0x00c1); // Should be composed back
 		});
 
@@ -551,8 +549,7 @@ describe("unicode normalization", () => {
 				makeInfo(0x0301), // acute
 			];
 			const result = normalize(infos, NormalizationMode.Compose);
-			// Should compose A + grave = À, leave acute
-			expect(result[0].codepoint).toBe(0x00c0); // À
+			expect(result).toEqual([makeInfo(0x00c0), infos[2]]);
 		});
 
 		test("NormalizationMode.Auto behaves like Decompose", () => {
@@ -765,31 +762,73 @@ describe("unicode normalization", () => {
 		});
 	});
 
-	describe("coverage - normalize compose edge cases", () => {
-		test("NormalizationMode.Compose with blocked mark (lines 858-859, 1022)", () => {
-			// When a mark has lower or equal CCC to previous mark, composition is blocked
-			// A + cedilla(202) + grave(230) - cedilla blocks grave from composing
-			const infos = [
-				makeInfo(0x0041), // A
-				makeInfo(0x0327), // cedilla (ccc 202)
-				makeInfo(0x0300), // grave (ccc 230)
-			];
-			const result = normalize(infos, NormalizationMode.Compose);
-			// Should handle blocking correctly
-			expect(result.length).toBeGreaterThanOrEqual(2);
+	describe("canonical composition", () => {
+		test("an unconsumed mark blocks another of equal class", () => {
+			const infos = [makeInfo(0x41), makeInfo(0x030b, 1), makeInfo(0x0301, 2)];
+			expect(normalize(infos, NormalizationMode.Compose)).toEqual(infos);
 		});
 
-		test("NormalizationMode.Compose skips mark with same or lower CCC (line 1029)", () => {
-			// Test case where mark has same CCC as previous mark
-			// A + grave(230) + acute(230) - acute has same CCC as grave
-			const infos = [
-				makeInfo(0x0041), // A
-				makeInfo(0x0300), // grave (ccc 230)
-				makeInfo(0x0301), // acute (ccc 230) - same CCC, blocked
-			];
+		test("a lower class allows composition without losing the intervening mark", () => {
+			const base = { glyphId: 42, cluster: 7, mask: 17, codepoint: 0x41 };
+			const cedilla = makeInfo(0x0327, 8);
+			const acute = makeInfo(0x0301, 9);
+			const infos = [base, cedilla, acute, acute];
 			const result = normalize(infos, NormalizationMode.Compose);
-			// À should be composed, acute should remain
-			expect(result[0].codepoint).toBe(0x00c0); // À
+			expect(result).toEqual([{ ...base, codepoint: 0x00c1 }, cedilla, acute]);
+			expect(base.codepoint).toBe(0x41);
+			expect(infos).toEqual([base, cedilla, acute, acute]);
+			expect(normalize(result, NormalizationMode.Compose)).toEqual(result);
+		});
+
+		test("leading marks stay separate and each starter consumes its own marks", () => {
+			const infos = [0x0301, 0x41, 0x0301, 0x45, 0x0300].map(makeInfo);
+			expect(normalize(infos, NormalizationMode.Compose)).toEqual([
+				infos[0], makeInfo(0x00c1, 1), makeInfo(0x00c8, 3),
+			]);
 		});
 	});
+
+	test("long mark runs stay stable across starter and gap boundaries", () => {
+		const high = Array.from({ length: 1024 }, (_, i) => makeInfo(0x0300, i));
+		const low = Array.from({ length: 1024 }, (_, i) => makeInfo(0x0327, i));
+		const infos = [...high, ...low, makeInfo(0x41), high[0]!, low[0]!];
+		infos[infos.length + 1] = low[1]!;
+		reorderMarks(infos);
+		expect(infos.slice(0, 2048)).toEqual([...low, ...high]);
+		expect(infos[2048]!.codepoint).toBe(0x41);
+		expect(infos[2049]).toBe(low[0]);
+		expect(infos[2050]).toBe(high[0]);
+		expect(2051 in infos).toBe(false);
+		expect(infos[2052]).toBe(low[1]);
+	});
+});
+
+test("distinguish below marks and the dot above right in Latin combining marks", () => {
+	for (const cp of [0x347, 0x348, 0x349, 0x34d, 0x34e])
+		expect(getCombiningClass(cp)).toBe(220);
+	expect(getCombiningClass(0x358)).toBe(232);
+});
+
+test("composition and decomposition agree on every supported pair", () => {
+	for (const cp of [0x01cd, 0x01ce, 0x01d3, 0x01d4, 0x01ea, 0x01eb]) {
+		expect(decompose(cp)).not.toBeNull();
+	}
+	for (let cp = 0; cp <= 0x10ffff; cp++) {
+		const pair = decompose(cp);
+		if (!pair) continue;
+		const text = String.fromCodePoint(cp);
+		expect(String.fromCodePoint(...pair)).toBe(text.normalize("NFD"));
+		expect(String.fromCodePoint(...pair).normalize("NFC")).toBe(text);
+		const starter = String.fromCodePoint(...pair.slice(0, -1)).normalize("NFC");
+		expect(tryCompose(starter.codePointAt(0)!, pair.at(-1)!)).toBe(cp);
+		expect(normalize(pair.map(makeInfo), NormalizationMode.Compose)).toEqual([makeInfo(cp)]);
+	}
+});
+
+test("a composed starter can accept another mark of the same class", () => {
+	for (const text of ["A\u0302\u0301", "A\u030a\u0301", "Α\u0313\u0300", "A\u0327\u0307"]) {
+		const input = Array.from(text, (c, i) => makeInfo(c.codePointAt(0)!, i));
+		const result = normalize(input, NormalizationMode.Compose);
+		expect(String.fromCodePoint(...result.map(g => g.codepoint))).toBe(text.normalize("NFC"));
+	}
 });

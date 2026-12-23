@@ -1,25 +1,6 @@
 import type { GlyphId, TableRecord, Tag } from "../types.ts";
 import { Tags, tagToString } from "../types.ts";
 import { Reader } from "./binary/reader.ts";
-import { isTtc, type TtcHeader, parseTtcHeader } from "./ttc.ts";
-import { woff2ToSfnt } from "./woff2.ts";
-
-// WOFF/WOFF2 magic numbers
-const WOFF_MAGIC = 0x774f4646; // 'wOFF'
-const WOFF2_MAGIC = 0x774f4632; // 'wOF2'
-
-/** Check if buffer is WOFF2 format */
-function isWoff2(buffer: ArrayBuffer): boolean {
-	const view = new DataView(buffer);
-	return view.getUint32(0, false) === WOFF2_MAGIC;
-}
-
-/** Check if buffer is WOFF format */
-function isWoff(buffer: ArrayBuffer): boolean {
-	const view = new DataView(buffer);
-	return view.getUint32(0, false) === WOFF_MAGIC;
-}
-
 import { type AvarTable, parseAvar } from "./tables/avar.ts";
 import { type BaseTable, parseBase } from "./tables/base.ts";
 import {
@@ -34,7 +15,7 @@ import {
 	executeCffCharString,
 } from "./tables/cff-charstring.ts";
 import { type Cff2Table, parseCff2 } from "./tables/cff2.ts";
-import { type CmapTable, getGlyphId, parseCmap } from "./tables/cmap.ts";
+import { type CmapTable, getGlyphId, readCmap } from "./tables/cmap.ts";
 import { type ColrTable, parseColr } from "./tables/colr.ts";
 import { type CpalTable, parseCpal } from "./tables/cpal.ts";
 import { type FeatTable, parseFeat } from "./tables/feat.ts";
@@ -66,6 +47,7 @@ import {
 	parsePrep,
 } from "./tables/hinting.ts";
 import {
+	checkedHmtxLength,
 	getAdvanceWidth,
 	getLeftSideBearing,
 	type HmtxTable,
@@ -101,6 +83,12 @@ import { parseVhea, type VheaTable } from "./tables/vhea.ts";
 import { parseVmtx, type VmtxTable } from "./tables/vmtx.ts";
 import { parseVorg, type VorgTable } from "./tables/vorg.ts";
 import { parseVvar, type VvarTable } from "./tables/vvar.ts";
+import { isTtc, parseTtcHeader, TTCF_MAGIC, type TtcHeader } from "./ttc.ts";
+import { woff2ToSfnt } from "./woff2.ts";
+
+// WOFF/WOFF2 magic numbers
+const WOFF_MAGIC = 0x774f4646; // 'wOFF'
+const WOFF2_MAGIC = 0x774f4632; // 'wOF2'
 
 /** Font loading options */
 export interface FontLoadOptions {
@@ -179,6 +167,24 @@ export class FontCollection {
 	}
 }
 
+// Shaping reads a single metrics snapshot per run. Keep this internal to the
+// font and the shaper so callers still get the writable table through hmtx.
+export const packedMetrics = Symbol("packedMetrics");
+
+interface PackedMetrics {
+	data: DataView;
+	count: number;
+}
+
+export function packedWidth(
+	data: DataView,
+	last: number,
+	glyph: GlyphId,
+): number {
+	// The final long metric supplies the width for all remaining glyphs.
+	return data.getUint16(Math.min(glyph, last) * 4);
+}
+
 /**
  * Represents a loaded font file.
  * Tables are parsed lazily on first access.
@@ -191,6 +197,8 @@ export class Font {
 	private _head: HeadTable | null = null;
 	private _maxp: MaxpTable | null = null;
 	private _hhea: HheaTable | null = null;
+	// Keep metrics in their compact on-disk layout until the public table is requested.
+	private _packedHmtx: PackedMetrics | null = null;
 	private _hmtx: HmtxTable | null = null;
 	private _cmap: CmapTable | null = null;
 	private _gdef: GdefTable | null | undefined = undefined;
@@ -243,17 +251,7 @@ export class Font {
 
 	/** Load font from ArrayBuffer (sync - WOFF2 requires async loading) */
 	static load(buffer: ArrayBuffer, options?: FontLoadOptions): Font {
-		if (isWoff2(buffer)) {
-			throw new Error(
-				"WOFF2 requires async loading. Use Font.loadAsync() instead.",
-			);
-		}
-		if (isWoff(buffer)) {
-			throw new Error(
-				"WOFF format is not supported. Please use TTF, OTF, or WOFF2.",
-			);
-		}
-		return Font.loadFromBuffer(buffer, options);
+		return Font.loadFromView(new DataView(buffer), options);
 	}
 
 	/** Load font from ArrayBuffer with WOFF2 support (async) */
@@ -261,14 +259,10 @@ export class Font {
 		buffer: ArrayBuffer,
 		options?: FontLoadOptions,
 	): Promise<Font> {
-		if (isWoff2(buffer)) {
-			buffer = await woff2ToSfnt(buffer);
-		} else if (isWoff(buffer)) {
-			throw new Error(
-				"WOFF format is not supported. Please use TTF, OTF, or WOFF2.",
-			);
-		}
-		return Font.loadFromBuffer(buffer, options);
+		let view = new DataView(buffer);
+		if (view.getUint32(0) === WOFF2_MAGIC)
+			view = new DataView(await woff2ToSfnt(buffer));
+		return Font.loadFromView(view, options);
 	}
 
 	/** Load font from URL (works in browser and Bun, supports WOFF2) */
@@ -302,16 +296,23 @@ export class Font {
 		);
 	}
 
-	private static loadFromBuffer(
-		buffer: ArrayBuffer,
+	private static loadFromView(
+		view: DataView<ArrayBuffer>,
 		options?: FontLoadOptions,
 	): Font {
-		if (isTtc(buffer)) {
-			return Font.loadFromTtc(buffer, options);
-		}
-		const reader = new Reader(buffer);
-		const directory = parseFontDirectory(reader);
-		return new Font(reader, directory, options);
+		const signature = view.getUint32(0);
+		if (signature === TTCF_MAGIC) return Font.loadFromTtc(view.buffer, options);
+		if (signature === WOFF2_MAGIC)
+			throw new Error(
+				"WOFF2 requires async loading. Use Font.loadAsync() instead.",
+			);
+		if (signature === WOFF_MAGIC)
+			throw new Error(
+				"WOFF format is not supported. Please use TTF, OTF, or WOFF2.",
+			);
+
+		const reader = new Reader(view);
+		return new Font(reader, parseFontDirectory(reader), options);
 	}
 
 	private static loadFromTtc(
@@ -389,23 +390,27 @@ export class Font {
 
 	get hmtx(): HmtxTable {
 		if (!this._hmtx) {
-			const reader = this.getTableReader(Tags.hmtx);
+			const packed = this._packedHmtx;
+			const reader = packed
+				? new Reader(packed.data)
+				: this.getTableReader(Tags.hmtx);
 			if (!reader) throw new Error("Missing required 'hmtx' table");
-			this._hmtx = parseHmtx(
-				reader,
-				this.hhea.numberOfHMetrics,
-				this.numGlyphs,
-			);
+			const count = packed?.count ?? this.hhea.numberOfHMetrics;
+			// Each glyph has a bearing, but only the first count glyphs have a width.
+			const total = packed
+				? packed.data.byteLength / 2 - count
+				: this.numGlyphs;
+			this._hmtx = parseHmtx(reader, count, total);
+			this._packedHmtx = null;
 		}
 		return this._hmtx;
 	}
 
 	get cmap(): CmapTable {
 		if (!this._cmap) {
-			const record = this.getTableRecord(Tags.cmap);
 			const reader = this.getTableReader(Tags.cmap);
-			if (!reader || !record) throw new Error("Missing required 'cmap' table");
-			this._cmap = parseCmap(reader, record.length);
+			if (!reader) throw new Error("Missing required 'cmap' table");
+			this._cmap = readCmap(reader);
 		}
 		return this._cmap;
 	}
@@ -852,11 +857,38 @@ export class Font {
 
 	/** Get advance width for a glyph */
 	advanceWidth(glyphId: GlyphId): number {
+		if (glyphId >= 0 && Number.isInteger(glyphId)) {
+			const packed = this[packedMetrics];
+			if (packed) return packedWidth(packed.data, packed.count - 1, glyphId);
+		}
 		return getAdvanceWidth(this.hmtx, glyphId);
+	}
+
+	/** Snapshot all bearings as well as widths, just as parseHmtx would. */
+	get [packedMetrics](): PackedMetrics | null {
+		if (this._hmtx) return null;
+		if (this._packedHmtx) return this._packedHmtx;
+		const reader = this.getTableReader(Tags.hmtx);
+		if (!reader) return null;
+		const count = this.hhea.numberOfHMetrics;
+		if (!count) return null;
+		const length = checkedHmtxLength(reader, count, this.numGlyphs);
+		const bytes = reader.uint8Array(length);
+		this._packedHmtx = { data: new DataView(bytes.buffer), count };
+		return this._packedHmtx;
 	}
 
 	/** Get left side bearing for a glyph */
 	leftSideBearing(glyphId: GlyphId): number {
+		if (glyphId >= 0 && Number.isInteger(glyphId)) {
+			const packed = this[packedMetrics];
+			if (packed) {
+				const { data, count } = packed;
+				if (glyphId < count) return data.getInt16(glyphId * 4 + 2);
+				const offset = 2 * (count + glyphId);
+				return offset < data.byteLength ? data.getInt16(offset) : 0;
+			}
+		}
 		return getLeftSideBearing(this.hmtx, glyphId);
 	}
 

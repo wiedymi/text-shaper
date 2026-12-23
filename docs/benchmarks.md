@@ -4,7 +4,7 @@
 
 ## Text shaping
 
-**harfbuzzjs** was faster on **12 of 14** paragraphs. text-shaper led in English (10.3%) and Korean (2.6%).
+**text-shaper** was faster on **14 of 14** paragraphs. Both engines reuse a loaded font for these paragraphs. [First use](#first-use) includes font loading.
 
 <BenchmarkComparison section="shaping" />
 
@@ -14,20 +14,20 @@
 
 | Paragraph | Code points | Glyphs | text-shaper (µs) | harfbuzzjs (µs) |
 | --- | ---: | ---: | ---: | ---: |
-| English | 1056 | 1054 | 164.3 / 268.8 / 297.7 | 181.2 / 195.1 / 203.8 |
-| Arabic | 1121 | 1090 | 334.4 / 461.9 / 517.1 | 266.5 / 289.8 / 299.8 |
-| Hebrew | 1220 | 1220 | 204.7 / 281.1 / 320.9 | 120.8 / 129.8 / 136.6 |
-| Hindi | 1275 | 1158 | 707.5 / 809.2 / 845.5 | 658 / 680.3 / 695.2 |
-| Thai | 1301 | 1310 | 472.6 / 569.4 / 618.5 | 285.8 / 303.2 / 311.6 |
-| Khmer | 1128 | 966 | 565.3 / 705.1 / 793.5 | 439.2 / 466.1 / 474.9 |
-| Russian | 1001 | 1001 | 66.28 / 73.99 / 77.8 | 48.78 / 51.33 / 54.14 |
-| Ukrainian | 788 | 788 | 48.84 / 53.33 / 56.9 | 39.67 / 42.31 / 47.52 |
-| Belarusian | 712 | 712 | 44.36 / 51.76 / 55.25 | 35.97 / 38.73 / 41.21 |
-| Chinese Simplified | 329 | 329 | 19.31 / 21.69 / 22.54 | 19.2 / 20.33 / 21.12 |
-| Chinese Traditional | 313 | 313 | 18.42 / 19.8 / 20.96 | 18.2 / 19.23 / 19.87 |
-| Japanese | 418 | 418 | 26.63 / 28.73 / 34.27 | 26.32 / 27.3 / 28.58 |
-| Korean | 449 | 449 | 34.62 / 39.76 / 42.48 | 35.51 / 37.96 / 39.83 |
-| Greek | 997 | 997 | 53.99 / 57.69 / 78.92 | 50.83 / 53.73 / 62.27 |
+| English | 1056 | 1054 | 59.25 / 112.6 / 146.6 | 178.4 / 194 / 202.7 |
+| Arabic | 1121 | 1090 | 101.6 / 171.2 / 202.7 | 266 / 285.9 / 293.4 |
+| Hebrew | 1220 | 1220 | 64.2 / 124 / 153.6 | 119 / 131.5 / 136.1 |
+| Hindi | 1275 | 1158 | 306.7 / 393.9 / 442.2 | 665.7 / 697.6 / 711.4 |
+| Thai | 1301 | 1310 | 137.5 / 227.4 / 274.1 | 282.7 / 305.9 / 315.6 |
+| Khmer | 1128 | 966 | 287.9 / 386.6 / 411.9 | 445.5 / 471 / 485.4 |
+| Russian | 1001 | 1001 | 24.6 / 50.45 / 84.25 | 50.62 / 54.27 / 57.21 |
+| Ukrainian | 788 | 788 | 19.73 / 24.73 / 31.27 | 40.61 / 42.74 / 46.76 |
+| Belarusian | 712 | 712 | 12.76 / 14.77 / 17.54 | 37.06 / 40.71 / 44.88 |
+| Chinese Simplified | 329 | 329 | 7.017 / 8.525 / 10.88 | 19.65 / 20.66 / 22.11 |
+| Chinese Traditional | 313 | 313 | 6.392 / 7.375 / 11.78 | 18.66 / 19.53 / 19.86 |
+| Japanese | 418 | 418 | 7.6 / 11.75 / 12.52 | 27.12 / 28.55 / 30.36 |
+| Korean | 449 | 449 | 11.01 / 15.68 / 18.12 | 36.82 / 41.64 / 48.95 |
+| Greek | 997 | 997 | 16.91 / 20.1 / 22.3 | 51.92 / 53.91 / 55.6 |
 
 :::
 
@@ -38,11 +38,43 @@ Glyph counts are text-shaper / HarfBuzz. A shared missing glyph counts as an out
 
 | Paragraph | Code points | Glyphs | Reason | text-shaper (µs) |
 | --- | ---: | ---: | --- | ---: |
-| Myanmar | 1916 | 1889 / 1889 | Both engines returned 6 missing glyphs in NotoSansMyanmar-Regular.ttf (U+0028, U+0035, U+0036, U+00B0, U+0046, U+0029) | 2459 / 2591 / 2651 |
+| Myanmar | 1916 | 1889 / 1889 | Both engines returned 6 missing glyphs in NotoSansMyanmar-Regular.ttf (U+0028, U+0035, U+0036, U+00B0, U+0046, U+0029) | 956.8 / 1083 / 1244 |
+
+## First use
+
+**text-shaper** was faster on **10 of 15** words. **harfbuzzjs** was faster on **5 of 15** words. Each operation loads a fresh font from memory and shapes one word.
+
+**Font choice matters.** The first 7 words each use a different Noto Sans font. The other 8 words all use Arial Unicode. Each word counts once, so one font can account for several wins.
+
+<BenchmarkComparison section="firstUse" />
+
+15 of 15 words matched on all six glyph fields with full font coverage.
+
+::: details First-use timings by font (median / p95 / p99)
+
+| Language | Font | Code points | Glyphs | text-shaper (µs) | harfbuzzjs (µs) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| English | NotoSans-Regular.ttf | 7 | 7 / 7 | 54.04 / 84.83 / 115.9 | 46.75 / 58.46 / 63.21 |
+| Arabic | NotoSansArabic-Regular.ttf | 3 | 3 / 3 | 22.83 / 36.17 / 55 | 25.96 / 32.17 / 46.25 |
+| Hebrew | NotoSansHebrew-Regular.ttf | 8 | 8 / 8 | 17.75 / 28.42 / 49.33 | 9.083 / 11.29 / 24.04 |
+| Hindi | NotoSansDevanagari-Regular.ttf | 4 | 4 / 4 | 34 / 48.83 / 63.79 | 47.92 / 51.54 / 62.13 |
+| Thai | NotoSansThai-Regular.ttf | 11 | 11 / 11 | 21.33 / 29.88 / 35.42 | 9.791 / 11.25 / 13.33 |
+| Khmer | NotoSansKhmer-Regular.ttf | 7 | 6 / 6 | 45.42 / 60.29 / 70.08 | 26 / 28.17 / 32.88 |
+| Myanmar | NotoSansMyanmar-Regular.ttf | 3 | 3 / 3 | 34.25 / 44.88 / 56.54 | 30.33 / 32.79 / 35.88 |
+| Russian | Arial Unicode.ttf | 6 | 6 / 6 | 28.38 / 36.46 / 41.63 | 530.3 / 619.3 / 659.2 |
+| Ukrainian | Arial Unicode.ttf | 6 | 6 / 6 | 22.42 / 31.33 / 38.25 | 523 / 584.4 / 675.7 |
+| Belarusian | Arial Unicode.ttf | 10 | 10 / 10 | 20.25 / 36.17 / 43.17 | 524.4 / 636.7 / 731.8 |
+| Chinese Simplified | Arial Unicode.ttf | 2 | 2 / 2 | 25.5 / 33.25 / 39.67 | 523 / 622.1 / 657 |
+| Chinese Traditional | Arial Unicode.ttf | 2 | 2 / 2 | 22.79 / 31.88 / 34.42 | 520 / 558.9 / 617 |
+| Japanese | Arial Unicode.ttf | 5 | 5 / 5 | 24.04 / 34.17 / 38.33 | 529 / 637.4 / 665.4 |
+| Korean | Arial Unicode.ttf | 5 | 5 / 5 | 22.83 / 31.21 / 33.33 | 524 / 591.7 / 642.3 |
+| Greek | Arial Unicode.ttf | 4 | 4 / 4 | 22.58 / 33.21 / 41.63 | 519.5 / 615.7 / 691.2 |
+
+:::
 
 ## Grapheme clusters
 
-**Intl.Segmenter** was faster on **5 of 5** strings. Both engines split each string into grapheme clusters, including spaces. Only identical results qualify.
+**text-shaper** was faster on **5 of 5** strings. Both engines split each string into grapheme clusters, including spaces. Only identical results qualify.
 
 <BenchmarkComparison section="segmentation" />
 
@@ -52,11 +84,11 @@ Each batch contains 100 operations. Counts are text-shaper / Intl.Segmenter. A d
 
 | Text | Clusters | text-shaper (µs) | Intl.Segmenter (µs) |
 | --- | ---: | ---: | ---: |
-| Hello World | 11 / 11 | 1.424 / 1.605 / 1.685 | 1.144 / 1.748 / 2.138 |
-| café résumé naïve über | 22 / 22 | 2.04 / 2.35 / 3.611 | 1.441 / 2.38 / 2.697 |
-| 👨‍👩‍👧‍👦 👩‍💻 🏳️‍🌈 👨‍🦰 | 7 / 7 | 1.156 / 1.356 / 1.397 | 0.7658 / 1.815 / 2.189 |
-| नमस्ते दुनिया | 7 / 7 | 1.115 / 1.226 / 1.28 | 0.8629 / 1.691 / 1.792 |
-| مرحبا بالعالم | 13 / 13 | 1.099 / 1.206 / 1.268 | 0.8879 / 1.918 / 2.304 |
+| Hello World | 11 / 11 | 0.03709 / 0.1079 / 0.1308 | 1.221 / 3.677 / 5.258 |
+| café résumé naïve über | 22 / 22 | 0.2938 / 0.4754 / 0.5504 | 1.318 / 3.14 / 3.493 |
+| 👨‍👩‍👧‍👦 👩‍💻 🏳️‍🌈 👨‍🦰 | 7 / 7 | 0.1817 / 0.3262 / 0.3521 | 0.8033 / 2.522 / 2.723 |
+| नमस्ते दुनिया | 7 / 7 | 0.1429 / 0.1629 / 0.1792 | 0.7275 / 1.801 / 2.463 |
+| مرحبا بالعالم | 13 / 13 | 0.1629 / 0.1837 / 0.1983 | 1.123 / 1.901 / 2.042 |
 
 :::
 
@@ -70,16 +102,16 @@ These are separate operations on Noto Sans Regular. The cold sample shapes “He
 
 | Operation | Batch | Time (µs) |
 | --- | ---: | ---: |
-| First shape on a fresh font | 1 | 1828 / 2413 / 3699 |
-| Repeated shape on the same font | 100 | 1.851 / 2.377 / 2.574 |
-| Shape 8 UI labels | 20 | 8.148 / 8.858 / 9.506 |
-| 57 code points, default features | 30 | 9.101 / 9.64 / 10.09 |
-| 57 code points, kern and liga off | 30 | 7.089 / 7.567 / 7.858 |
-| Look up 10 cached outlines | 300 | 0.06458 / 0.1121 / 0.1135 |
-| Get SVG paths for 10 cached outlines | 100 | 0.105 / 0.1475 / 0.2217 |
-| opentype.js, create 10 paths at 72 px | 30 | 2.615 / 3.792 / 4.186 |
-| Shape and build SVG, 11 code points | 10 | 9.033 / 11.3 / 13.8 |
-| Shape and build SVG, 85 code points | 10 | 109 / 133.2 / 179.4 |
+| First shape on a fresh font | 1 | 33.63 / 41.79 / 46.04 |
+| Repeated shape on the same font | 100 | 1.128 / 1.455 / 1.71 |
+| Shape 8 UI labels | 20 | 6.588 / 7.621 / 8.848 |
+| 57 code points, default features | 30 | 4.304 / 4.678 / 5.765 |
+| 57 code points, kern and liga off | 30 | 3.004 / 3.271 / 3.529 |
+| Look up 10 cached outlines | 300 | 0.06236 / 0.1076 / 0.1081 |
+| Get SVG paths for 10 cached outlines | 100 | 0.1025 / 0.1412 / 0.2083 |
+| opentype.js, create 10 paths at 72 px | 30 | 2.403 / 3.625 / 3.811 |
+| Shape and build SVG, 11 code points | 10 | 7.904 / 9.325 / 12.01 |
+| Shape and build SVG, 85 code points | 10 | 102.5 / 130.9 / 172.5 |
 
 :::
 
@@ -93,16 +125,16 @@ One operation rasterizes A through E in Noto Sans Regular. Each batch has five o
 
 | Engine | Size | Mode | Time (µs) | Glyphs/s |
 | --- | ---: | --- | ---: | ---: |
-| text-shaper | 12 px | Gray | 13.21 / 17.63 / 31.99 | 378501 |
-| freetype2 | 12 px | Gray | 31.67 / 34 / 35.08 | 157878 |
-| text-shaper | 24 px | Gray | 17.48 / 18.51 / 21.16 | 286041 |
-| text-shaper | 24 px | Mono | 18.18 / 19.38 / 20.02 | 275028 |
-| text-shaper | 24 px | LCD | 19.62 / 21.25 / 22.79 | 254842 |
-| freetype2 | 24 px | Gray | 49.03 / 52.62 / 56.54 | 101978 |
-| text-shaper | 48 px | Gray | 30.72 / 32.63 / 33.05 | 162760 |
-| freetype2 | 48 px | Gray | 115.4 / 121.4 / 124.4 | 43328 |
-| text-shaper | 96 px | Gray | 60.32 / 64.13 / 66.77 | 82891 |
-| freetype2 | 96 px | Gray | 362.5 / 382.1 / 395.8 | 13793 |
+| text-shaper | 12 px | Gray | 12.32 / 18.44 / 19.93 | 405844 |
+| freetype2 | 12 px | Gray | 33.27 / 35.03 / 36.27 | 150286 |
+| text-shaper | 24 px | Gray | 17.42 / 18.26 / 18.77 | 287026 |
+| text-shaper | 24 px | Mono | 18.14 / 19.63 / 20.44 | 275634 |
+| text-shaper | 24 px | LCD | 19.9 / 21.48 / 23.48 | 251256 |
+| freetype2 | 24 px | Gray | 50.43 / 53.12 / 55.45 | 99147 |
+| text-shaper | 48 px | Gray | 31.22 / 33.04 / 33.76 | 160154 |
+| freetype2 | 48 px | Gray | 117.9 / 121.2 / 123 | 42409 |
+| text-shaper | 96 px | Gray | 61.17 / 65.38 / 71.42 | 81739 |
+| freetype2 | 96 px | Gray | 371.1 / 389.3 / 415.5 | 13473 |
 
 :::
 
@@ -110,18 +142,20 @@ One operation rasterizes A through E in Noto Sans Regular. Each batch has five o
 
 Paired bars show operations per second, calculated from the median time. The percentage shows how many more operations the faster engine completed per second. Small leads can change between runs. Each paragraph counts once, regardless of length.
 
-For text shaping, each operation creates a buffer, adds one trimmed paragraph, and shapes it with explicit script and direction. Both engines use the same font bytes and default features. The timer includes buffer setup and HarfBuzz buffer destruction. It excludes font loading and output comparison, including HarfBuzz JSON conversion. Batch size is 5 paragraphs.
+For paragraph shaping, each operation creates a buffer, adds one trimmed paragraph, and shapes it with explicit script and direction. Both engines use the same font bytes and default features. The timer includes buffer setup and HarfBuzz buffer destruction. It excludes font loading and output comparison, including HarfBuzz JSON conversion. Batch size is 5 paragraphs.
+
+For first use, each sample measures one word with a new font and buffer. The timer includes HarfBuzz blob, face, font and buffer creation and cleanup. It excludes disk access, engine startup and output checks.
 
 Times are **median / p95 / p99 in microseconds** per operation. Lower is faster. The median is the middle sample. At p95, 95% of samples took that long or less. Each sample is the average time per operation in a batch. These percentiles describe batch averages, so they can hide individual slow calls.
 
-- 2026-12-20 UTC · Apple M1 Pro · 16 GiB · darwin 27.2.0 arm64 · Bun 1.4.5
-- text-shaper 0.1.30 at `6cca7ff` · production build SHA-256 `62aff870a501f3173cf7b7fa6fb1be99bed5b7ad159903426721a16ace4d46b4`
+- 2026-12-23 UTC · Apple M1 Pro · 16 GiB · darwin 27.2.0 arm64 · Bun 1.5.0
+- text-shaper 0.1.30 at `a6fad7f` · production build SHA-256 `4c4562cc781025bce9078fb4e0a26f8bebf1651c881fdfa769f918eb267a3b79`
 - harfbuzzjs 0.4.13 (WebAssembly) · opentype.js 1.3.4 · freetype2 2.1.0 (native Node binding)
 - 3 rounds of 20 warm-up batches and 100 timed batches each. We pool the 300 samples and rotate the order of paired tests.
 
 ## Reproduce the measurements
 
-Use a checkout with the reference submodules, Bun, and the native freetype2 binding. The first seven paragraphs use the Noto Sans fonts and texts in `reference/rustybuzz/benches`. The remaining paragraphs use `bench/texts` and Arial Unicode.ttf. Set `BENCH_FONT_DIR` to the folder containing that file if it is outside the macOS Supplemental fonts directory.
+Use a checkout with the reference submodules, Bun, and the native freetype2 binding. The first seven languages use the Noto Sans fonts and texts in `reference/rustybuzz/benches`. The remaining languages use `bench/texts` and Arial Unicode.ttf. Set `BENCH_FONT_DIR` to the folder containing that file if it is outside the macOS Supplemental fonts directory.
 
 ```sh
 git submodule update --init --recursive

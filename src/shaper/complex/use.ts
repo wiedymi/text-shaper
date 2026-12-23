@@ -48,54 +48,52 @@ export enum UseCategory {
 	MPst = 40, // Medial post
 }
 
-/**
- * Check if a script uses USE
- */
+const useScripts = new Set([
+	"bali", // Balinese
+	"batk", // Batak
+	"brah", // Brahmi
+	"bugi", // Buginese
+	"buhd", // Buhid
+	"cakm", // Chakma
+	"cham", // Cham
+	"dupl", // Duployan
+	"egyp", // Egyptian Hieroglyphs
+	"gran", // Grantha
+	"hano", // Hanunoo
+	"java", // Javanese
+	"kthi", // Kaithi
+	"khar", // Kharoshthi
+	"khmr", // Khmer
+	"khoj", // Khojki
+	"lana", // Tai Tham
+	"lepc", // Lepcha
+	"limb", // Limbu
+	"mahj", // Mahajani
+	"modi", // Modi
+	"mtei", // Meetei Mayek
+	"mymr", // Myanmar
+	"newa", // Newa
+	"phlp", // Psalter Pahlavi
+	"rjng", // Rejang
+	"saur", // Saurashtra
+	"shrd", // Sharada
+	"sidd", // Siddham
+	"sind", // Sindhi (Khudawadi)
+	"sinh", // Sinhala
+	"sund", // Sundanese
+	"sylo", // Syloti Nagri
+	"tagb", // Tagbanwa
+	"takr", // Takri
+	"tale", // Tai Le
+	"talu", // New Tai Lue
+	"tavt", // Tai Viet
+	"tibt", // Tibetan
+	"tirh", // Tirhuta
+]);
+
+/** Check if a script uses the Universal Shaping Engine. */
 export function usesUSE(script: string): boolean {
-	// Scripts that use Universal Shaping Engine
-	const useScripts = [
-		"bali", // Balinese
-		"batk", // Batak
-		"brah", // Brahmi
-		"bugi", // Buginese
-		"buhd", // Buhid
-		"cakm", // Chakma
-		"cham", // Cham
-		"dupl", // Duployan
-		"egyp", // Egyptian Hieroglyphs
-		"gran", // Grantha
-		"hano", // Hanunoo
-		"java", // Javanese
-		"kthi", // Kaithi
-		"khar", // Kharoshthi
-		"khmr", // Khmer
-		"khoj", // Khojki
-		"lana", // Tai Tham
-		"lepc", // Lepcha
-		"limb", // Limbu
-		"mahj", // Mahajani
-		"modi", // Modi
-		"mtei", // Meetei Mayek
-		"mymr", // Myanmar
-		"newa", // Newa
-		"phlp", // Psalter Pahlavi
-		"rjng", // Rejang
-		"saur", // Saurashtra
-		"shrd", // Sharada
-		"sidd", // Siddham
-		"sind", // Sindhi (Khudawadi)
-		"sinh", // Sinhala
-		"sund", // Sundanese
-		"sylo", // Syloti Nagri
-		"tagb", // Tagbanwa
-		"takr", // Takri
-		"tale", // Tai Le
-		"talu", // New Tai Lue
-		"tavt", // Tai Viet
-		"tibt", // Tibetan
-		"tirh", // Tirhuta
-	];
-	return useScripts.includes(script);
+	return useScripts.has(script);
 }
 
 /**

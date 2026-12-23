@@ -636,3 +636,22 @@ describe("arabic shaper", () => {
 		});
 	});
 });
+
+test("joining actions and mask bits agree across transparent marks and boundaries", () => {
+	const marks = [0x064e, 0x0651, 0x08d3];
+	const letters = [0x0628, 0x0627, 0x0640, 0x0710, 0x20, 0x064e];
+	for (const before of letters) {
+		for (const middle of letters) {
+			for (const after of letters) {
+				const input = [before, ...marks, middle, ...marks, after];
+				const infos = input.map((cp) => ({ ...makeInfo(cp), mask: 0x1234ffff }));
+				const actions = analyzeJoining(infos);
+				expect(infos.every((info) => info.mask === 0x1234ffff)).toBe(true);
+				setupArabicMasks(infos);
+				expect(infos.map((info) => info.mask)).toEqual(
+					actions.map((action) => 0x1234fff0 | [0, 1, 2, 4, 8][action]!),
+				);
+			}
+		}
+	}
+});

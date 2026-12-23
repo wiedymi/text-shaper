@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Reader } from "../../../src/font/binary/reader.ts";
 import {
+	classIndex,
+	classStart,
 	parseClassDef,
 	parseClassDefAt,
 	EMPTY_CLASS_DEF,
@@ -308,4 +310,92 @@ describe("ClassDef", () => {
 			expect(() => parseClassDef(reader)).toThrow();
 		});
 	});
+});
+
+test("parsed class ranges preserve gaps and explicit zeroes after repeated reads", () => {
+	const bytes = createBuffer(
+		0, 2, 0, 2,
+		255, 248, 255, 250, 0, 0,
+		255, 253, 255, 255, 255, 255,
+	);
+	const table = parseClassDef(new Reader(bytes));
+	new Uint8Array(bytes).fill(0);
+	expect(classIndex(table, 1)).toBeNull();
+	for (let i = 0; i < 8; i++) {
+		expect(table.get(65527)).toBe(0);
+		expect(table.get(65530)).toBe(0);
+		expect(table.get(65532)).toBe(0);
+		expect(table.get(65535)).toBe(65535);
+		expect(table.get(65536)).toBe(0);
+	}
+	expect(classIndex(table, 1)).toBeInstanceOf(Uint16Array);
+	expect(table[classStart]).toBe(65528);
+	expect(table.glyphsInClass(0)).toEqual([65528, 65529, 65530]);
+	expect(table.glyphsInClass(65535)).toEqual([65533, 65534, 65535]);
+});
+
+test("long runs build bounded class indices and honor custom lookups", () => {
+	const dense = parseClassDef(new Reader(createBuffer(0, 2, 0, 1, 0, 4, 0, 8, 0, 7)));
+	const sparse = parseClassDef(new Reader(createBuffer(
+		0, 2, 0, 2, 0, 4, 0, 4, 0, 7, 255, 255, 255, 255, 0, 1,
+	)));
+	expect(classIndex(dense, 100)).toEqual(new Uint16Array(5).fill(7));
+	expect(classIndex(sparse, 65536)).toBeNull();
+	expect(sparse.get(65535)).toBe(1);
+	dense.get = () => 42;
+	expect(classIndex(dense, 100)).toBeNull();
+	expect(dense.get(6)).toBe(42);
+});
+
+test("frozen classes support repeated glyph reads and long runs", () => {
+	for (const length of [1, 100]) {
+		const table = parseClassDef(new Reader(createBuffer(
+			0, 2, 0, 2, 0, 4, 0, 5, 0, 7, 0, 7, 0, 8, 0, 9,
+		)));
+		Object.freeze(table);
+		const values = classIndex(table, length);
+		if (values) expect([...values]).toEqual([7, 7, 0, 9, 9]);
+		for (let i = 0; i < 20; i++) {
+			expect(table.get(4)).toBe(7);
+			expect(table.get(6)).toBe(0);
+			expect(table.get(8)).toBe(9);
+		}
+	}
+});
+
+for (const mode of ["indexed", "frozen", "sparse"] as const) {
+	test(`${mode} class definitions return class zero for non-integral glyph IDs`, () => {
+		const sparse = mode === "sparse";
+		const table = parseClassDef(
+			new Reader(
+				createBuffer(
+					0,
+					2,
+					0,
+					sparse ? 2 : 1,
+					0,
+					10,
+					0,
+					15,
+					0,
+					5,
+					...(sparse ? [0xff, 0xff, 0xff, 0xff, 0, 9] : []),
+				),
+			),
+		);
+		if (mode === "frozen") Object.freeze(table);
+		if (mode === "indexed") expect(classIndex(table, 64)).not.toBeNull();
+		for (const glyph of [12.5, NaN, Infinity, -Infinity])
+			expect(table.get(glyph)).toBe(0);
+		expect(table.get(10)).toBe(5);
+		expect(table.get(15)).toBe(5);
+	});
+}
+
+test("a fractional glyph cannot select a class as the dense index is built", () => {
+	const table = parseClassDef(
+		new Reader(createBuffer(0, 2, 0, 1, 0, 10, 0, 15, 0, 5)),
+	);
+	for (let i = 0; i < 32; i++) expect(table.get(10.5)).toBe(0);
+	expect(table.get(10)).toBe(5);
 });

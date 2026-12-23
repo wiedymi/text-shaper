@@ -904,3 +904,17 @@ describe("Font table access patterns", () => {
 		expect(() => font.cmap).not.toThrow();
 	});
 });
+
+test("font loaders reject short signatures and distinguish compressed formats", async () => {
+	for (let length = 0; length < 4; length++) {
+		const bytes = new ArrayBuffer(length);
+		expect(() => Font.load(bytes)).toThrow(RangeError);
+		await expect(Font.loadAsync(bytes)).rejects.toThrow(RangeError);
+	}
+
+	const woff = new Uint8Array([0x77, 0x4f, 0x46, 0x46]).buffer;
+	expect(() => Font.load(woff)).toThrow("WOFF format is not supported");
+	await expect(Font.loadAsync(woff)).rejects.toThrow("WOFF format is not supported");
+	const woff2 = new Uint8Array([0x77, 0x4f, 0x46, 0x32]).buffer;
+	expect(() => Font.load(woff2)).toThrow("WOFF2 requires async loading");
+});

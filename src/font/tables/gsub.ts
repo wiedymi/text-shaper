@@ -1,17 +1,27 @@
 import {
 	type Coverage,
+	parseCoverage,
 	parseCoverageAt,
 } from "../../layout/structures/coverage.ts";
+import type { FeatureVariations } from "../../layout/structures/feature-variations.ts";
 import {
 	type FeatureList,
-	LookupFlag,
-	parseFeatureList,
-	parseScriptList,
+	parseLayoutTable,
 	type ScriptList,
 } from "../../layout/structures/layout-common.ts";
-import { SetDigest } from "../../layout/structures/set-digest.ts";
+import {
+	LazyRows,
+	lazyRows as setRows,
+} from "../../layout/structures/lazy-rows.ts";
+import {
+	createLookup,
+	lastInput,
+	readLookup,
+	SubtableFormats,
+} from "../../layout/structures/lookup.ts";
+import type { SetDigest } from "../../layout/structures/set-digest.ts";
 import type { GlyphId, uint16 } from "../../types.ts";
-import type { Reader } from "../binary/reader.ts";
+import { type Reader, uint16At } from "../binary/reader.ts";
 import {
 	type ChainingContextSubstSubtable,
 	type ContextSubstSubtable,
@@ -82,6 +92,7 @@ export interface LigatureSubstLookup extends GsubLookup {
 }
 
 export interface LigatureSubstSubtable {
+	[setRows]?: LazyRows<LigatureSet>;
 	coverage: Coverage;
 	ligatureSets: LigatureSet[];
 }
@@ -97,6 +108,7 @@ export interface Ligature {
 
 /** Context substitution lookup (Type 5) */
 export interface ContextSubstLookup extends GsubLookup {
+	[lastInput]?: SetDigest;
 	type: GsubLookupType.Context;
 	subtables: ContextSubstSubtable[];
 }
@@ -133,6 +145,7 @@ export type AnyGsubLookup =
 /** GSUB table */
 export interface GsubTable {
 	version: { major: number; minor: number };
+	featureVariations?: FeatureVariations;
 	scriptList: ScriptList;
 	featureList: FeatureList;
 	lookups: AnyGsubLookup[];
@@ -142,171 +155,51 @@ export interface GsubTable {
 export type { SequenceLookupRecord } from "./gsub-contextual.ts";
 
 export function parseGsub(reader: Reader): GsubTable {
-	const majorVersion = reader.uint16();
-	const minorVersion = reader.uint16();
-
-	const scriptListOffset = reader.offset16();
-	const featureListOffset = reader.offset16();
-	const lookupListOffset = reader.offset16();
-
-	if (majorVersion === 1 && minorVersion >= 1) {
-		reader.offset32(); // featureVariationsOffset
-	}
-
-	const scriptList = parseScriptList(reader.sliceFrom(scriptListOffset));
-	const featureList = parseFeatureList(reader.sliceFrom(featureListOffset));
-
-	const lookupListReader = reader.sliceFrom(lookupListOffset);
-	const lookupCount = lookupListReader.uint16();
-	const lookupOffsets = lookupListReader.uint16Array(lookupCount);
-
-	const lookups: AnyGsubLookup[] = [];
-	for (let i = 0; i < lookupOffsets.length; i++) {
-		const lookupOffset = lookupOffsets[i]!;
-		const lookupReader = lookupListReader.sliceFrom(lookupOffset);
-		const lookup = parseGsubLookup(
-			lookupReader,
-			lookupListReader,
-			lookupOffset,
-		);
-		if (lookup) {
-			lookups.push(lookup);
-		}
-	}
-
-	return {
-		version: { major: majorVersion, minor: minorVersion },
-		scriptList,
-		featureList,
-		lookups,
-	};
+	return parseLayoutTable(reader, parseGsubLookup);
 }
 
-function parseGsubLookup(
-	reader: Reader,
-	_lookupListReader: Reader,
-	_lookupOffset: number,
-): AnyGsubLookup | null {
-	const lookupType = reader.uint16();
-	const lookupFlag = reader.uint16();
-	const subtableCount = reader.uint16();
-	const typedOffsets = reader.uint16Array(subtableCount);
-	const subtableOffsets = new Array(typedOffsets.length);
-	for (let i = 0; i < typedOffsets.length; i++)
-		subtableOffsets[i] = typedOffsets[i];
-
-	let markFilteringSet: uint16 | undefined;
-	if (lookupFlag & LookupFlag.UseMarkFilteringSet) {
-		markFilteringSet = reader.uint16();
-	}
-
-	const baseProps = { flag: lookupFlag, markFilteringSet };
-
-	// Helper to build digest from subtables with coverage
-	const buildDigest = (subtables: { coverage: Coverage }[]): SetDigest => {
-		const digest = new SetDigest();
-		for (let i = 0; i < subtables.length; i++) {
-			const st = subtables[i]!;
-			digest.addCoverage(st.coverage);
-		}
-		return digest;
-	};
-
-	switch (lookupType) {
-		case GsubLookupType.Single: {
-			const subtables = parseSingleSubst(reader, subtableOffsets);
-			return {
-				type: GsubLookupType.Single,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GsubLookupType.Multiple: {
-			const subtables = parseMultipleSubst(reader, subtableOffsets);
-			return {
-				type: GsubLookupType.Multiple,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GsubLookupType.Alternate: {
-			const subtables = parseAlternateSubst(reader, subtableOffsets);
-			return {
-				type: GsubLookupType.Alternate,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GsubLookupType.Ligature: {
-			const subtables = parseLigatureSubst(reader, subtableOffsets);
-			return {
-				type: GsubLookupType.Ligature,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GsubLookupType.Context: {
-			const subtables = parseContextSubst(reader, subtableOffsets);
-			// Context subtables may not have direct coverage - use empty digest
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				}
-			}
-			return {
-				type: GsubLookupType.Context,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		case GsubLookupType.ChainingContext: {
-			const subtables = parseChainingContextSubst(reader, subtableOffsets);
-			// Chaining context - use input coverage if available
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				} else if ("inputCoverages" in st && st.inputCoverages?.[0]) {
-					digest.addCoverage(st.inputCoverages[0]);
-				}
-			}
-			return {
-				type: GsubLookupType.ChainingContext,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		case GsubLookupType.Extension:
-			return parseExtensionLookup(reader, subtableOffsets, baseProps);
-
-		case GsubLookupType.ReverseChainingSingle: {
-			const subtables = parseReverseChainingSingleSubst(
+function parseGsubLookup(reader: Reader): AnyGsubLookup | null {
+	const header = readLookup(reader, GsubLookupType.Extension);
+	if (!header) return null;
+	const type = header.lookupType;
+	switch (type) {
+		case GsubLookupType.Single:
+			return createLookup(
 				reader,
-				subtableOffsets,
+				header,
+				type,
+				parseSingleSubst,
+				SubtableFormats.OneOrTwo,
 			);
-			return {
-				type: GsubLookupType.ReverseChainingSingle,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
+		case GsubLookupType.Multiple:
+			return createLookup(reader, header, type, parseMultipleSubst);
+		case GsubLookupType.Alternate:
+			return createLookup(reader, header, type, parseAlternateSubst);
+		case GsubLookupType.Ligature:
+			return createLookup(reader, header, type, parseLigatureSubst);
+		case GsubLookupType.Context:
+			return createLookup(
+				reader,
+				header,
+				type,
+				parseContextSubst,
+				SubtableFormats.Context,
+			);
+		case GsubLookupType.ChainingContext:
+			return createLookup(
+				reader,
+				header,
+				type,
+				parseChainingContextSubst,
+				SubtableFormats.Chaining,
+			);
+		case GsubLookupType.ReverseChainingSingle:
+			return createLookup(
+				reader,
+				header,
+				type,
+				parseReverseChainingSingleSubst,
+			);
 		default:
 			return null;
 	}
@@ -326,16 +219,15 @@ function parseSingleSubst(
 		if (format === 1) {
 			const coverageOffset = r.offset16();
 			const deltaGlyphId = r.int16();
-			const coverage = parseCoverageAt(r, coverageOffset);
+			r.seek(coverageOffset);
+			const coverage = parseCoverage(r);
 			subtables.push({ format: 1, coverage, deltaGlyphId });
 		} else if (format === 2) {
 			const coverageOffset = r.offset16();
 			const glyphCount = r.uint16();
-			const typedIds = r.uint16Array(glyphCount);
-			const substituteGlyphIds = new Array(typedIds.length);
-			for (let j = 0; j < typedIds.length; j++)
-				substituteGlyphIds[j] = typedIds[j];
-			const coverage = parseCoverageAt(r, coverageOffset);
+			const substituteGlyphIds = r.uint16List(glyphCount);
+			r.seek(coverageOffset);
+			const coverage = parseCoverage(r);
 			subtables.push({ format: 2, coverage, substituteGlyphIds });
 		}
 	}
@@ -343,76 +235,64 @@ function parseSingleSubst(
 	return subtables;
 }
 
+// Multiple and alternate substitution use the same offset list.
+function parseGlyphLists<T>(
+	reader: Reader,
+	offsets: number[],
+	make: (coverage: Coverage, lists: GlyphId[][]) => T,
+): T[] {
+	const subtables: T[] = [];
+	for (const offset of offsets) {
+		const r = reader.sliceFrom(offset);
+		if (r.uint16() !== 1) continue;
+		const coverageOffset = r.offset16();
+		const count = r.uint16();
+		const directory = r.offset;
+		r.ensureRemaining(count * 2);
+		r.seek(coverageOffset);
+		const coverage = parseCoverage(r);
+		const lists = new Array<GlyphId[]>(count);
+		for (let j = 0; j < count; j++) {
+			r.seek(r[uint16At](directory + 2 * j));
+			lists[j] = r.uint16List(r.uint16());
+		}
+		subtables.push(make(coverage, lists));
+	}
+	return subtables;
+}
+
 function parseMultipleSubst(
 	reader: Reader,
-	subtableOffsets: number[],
+	offsets: number[],
 ): MultipleSubstSubtable[] {
-	const subtables: MultipleSubstSubtable[] = [];
-
-	for (let i = 0; i < subtableOffsets.length; i++) {
-		const offset = subtableOffsets[i]!;
-		const r = reader.sliceFrom(offset);
-		const format = r.uint16();
-
-		if (format === 1) {
-			const coverageOffset = r.offset16();
-			const sequenceCount = r.uint16();
-			const sequenceOffsets = r.uint16Array(sequenceCount);
-
-			const coverage = parseCoverageAt(r, coverageOffset);
-			const sequences: GlyphId[][] = [];
-
-			for (let j = 0; j < sequenceOffsets.length; j++) {
-				const seqOffset = sequenceOffsets[j]!;
-				const seqReader = r.sliceFrom(seqOffset);
-				const glyphCount = seqReader.uint16();
-				const typedSeq = seqReader.uint16Array(glyphCount);
-				const seq = new Array(typedSeq.length);
-				for (let k = 0; k < typedSeq.length; k++) seq[k] = typedSeq[k];
-				sequences.push(seq);
-			}
-
-			subtables.push({ coverage, sequences });
-		}
-	}
-
-	return subtables;
+	return parseGlyphLists(reader, offsets, (coverage, sequences) => ({
+		coverage,
+		sequences,
+	}));
 }
 
 function parseAlternateSubst(
 	reader: Reader,
-	subtableOffsets: number[],
+	offsets: number[],
 ): AlternateSubstSubtable[] {
-	const subtables: AlternateSubstSubtable[] = [];
+	return parseGlyphLists(reader, offsets, (coverage, alternateSets) => ({
+		coverage,
+		alternateSets,
+	}));
+}
 
-	for (let i = 0; i < subtableOffsets.length; i++) {
-		const offset = subtableOffsets[i]!;
-		const r = reader.sliceFrom(offset);
-		const format = r.uint16();
+export function ligatureSetAt(table: LigatureSubstSubtable, index: number) {
+	const storage = table[setRows];
+	return storage
+		? (storage.rows[index] ?? storage.read(index))
+		: table.ligatureSets[index];
+}
 
-		if (format === 1) {
-			const coverageOffset = r.offset16();
-			const alternateSetCount = r.uint16();
-			const alternateSetOffsets = r.uint16Array(alternateSetCount);
-
-			const coverage = parseCoverageAt(r, coverageOffset);
-			const alternateSets: GlyphId[][] = [];
-
-			for (let j = 0; j < alternateSetOffsets.length; j++) {
-				const altOffset = alternateSetOffsets[j]!;
-				const altReader = r.sliceFrom(altOffset);
-				const glyphCount = altReader.uint16();
-				const typedAlts = altReader.uint16Array(glyphCount);
-				const alts = new Array(typedAlts.length);
-				for (let k = 0; k < typedAlts.length; k++) alts[k] = typedAlts[k];
-				alternateSets.push(alts);
-			}
-
-			subtables.push({ coverage, alternateSets });
-		}
-	}
-
-	return subtables;
+function readLigature(reader: Reader): Ligature {
+	const ligatureGlyph = reader.uint16();
+	const componentCount = reader.uint16();
+	const componentGlyphIds = reader.uint16List(componentCount - 1);
+	return { ligatureGlyph, componentGlyphIds };
 }
 
 function parseLigatureSubst(
@@ -429,34 +309,41 @@ function parseLigatureSubst(
 		if (format === 1) {
 			const coverageOffset = r.offset16();
 			const ligatureSetCount = r.uint16();
-			const ligatureSetOffsets = r.uint16Array(ligatureSetCount);
+			const directory = r.offset;
+			r.ensureRemaining(2 * ligatureSetCount);
 
-			const coverage = parseCoverageAt(r, coverageOffset);
-			const ligatureSets: LigatureSet[] = [];
-
-			for (let j = 0; j < ligatureSetOffsets.length; j++) {
-				const setOffset = ligatureSetOffsets[j]!;
-				const setReader = r.sliceFrom(setOffset);
-				const ligatureCount = setReader.uint16();
-				const ligatureOffsets = setReader.uint16Array(ligatureCount);
-
-				const ligatures: Ligature[] = [];
-				for (let k = 0; k < ligatureOffsets.length; k++) {
-					const ligOffset = ligatureOffsets[k]!;
-					const ligReader = setReader.sliceFrom(ligOffset);
-					const ligatureGlyph = ligReader.uint16();
-					const componentCount = ligReader.uint16();
-					const typedComps = ligReader.uint16Array(componentCount - 1);
-					const componentGlyphIds = new Array(typedComps.length);
-					for (let m = 0; m < typedComps.length; m++)
-						componentGlyphIds[m] = typedComps[m];
-					ligatures.push({ ligatureGlyph, componentGlyphIds });
-				}
-
-				ligatureSets.push({ ligatures });
-			}
-
-			subtables.push({ coverage, ligatureSets });
+			r.seek(coverageOffset);
+			const coverage = parseCoverage(r);
+			// Only the first glyph selects the set. Decode its alternatives in
+			// file order and keep the public array writable when requested.
+			const rows = new LazyRows(
+				new Array<LigatureSet>(ligatureSetCount),
+				(index) => {
+					const start = r[uint16At](directory + 2 * index);
+					r.seek(start);
+					const count = r.uint16();
+					r.ensureRemaining(2 * count);
+					const ligatures: Ligature[] = new Array(count);
+					for (let k = 0; k < count; k++) {
+						const offset = r[uint16At](start + 2 + k * 2);
+						r.seek(start + offset);
+						ligatures[k] = readLigature(r);
+					}
+					return { ligatures };
+				},
+			);
+			const subtable: LigatureSubstSubtable = {
+				coverage,
+				get ligatureSets() {
+					return this[setRows]!.all();
+				},
+				set ligatureSets(value: LigatureSet[]) {
+					this[setRows] = new LazyRows(value);
+				},
+			};
+			// Keep the decoder private when a caller copies the public array.
+			Object.defineProperty(subtable, setRows, { value: rows, writable: true });
+			subtables.push(subtable);
 		}
 	}
 
@@ -484,10 +371,7 @@ function parseReverseChainingSingleSubst(
 			const lookaheadCoverageOffsets = r.uint16Array(lookaheadCount);
 
 			const glyphCount = r.uint16();
-			const typedIds = r.uint16Array(glyphCount);
-			const substituteGlyphIds = new Array(typedIds.length);
-			for (let j = 0; j < typedIds.length; j++)
-				substituteGlyphIds[j] = typedIds[j];
+			const substituteGlyphIds = r.uint16List(glyphCount);
 
 			const coverage = parseCoverageAt(r, coverageOffset);
 
@@ -513,163 +397,6 @@ function parseReverseChainingSingleSubst(
 	}
 
 	return subtables;
-}
-
-function parseExtensionLookup(
-	reader: Reader,
-	subtableOffsets: number[],
-	baseProps: { flag: uint16; markFilteringSet?: uint16 },
-): AnyGsubLookup | null {
-	if (subtableOffsets.length === 0) return null;
-
-	// Parse all extension subtables
-	const extSubtables: Array<{ type: number; reader: Reader }> = [];
-
-	for (let i = 0; i < subtableOffsets.length; i++) {
-		const offset = subtableOffsets[i]!;
-		const extReader = reader.sliceFrom(offset);
-		const format = extReader.uint16();
-		if (format !== 1) continue;
-
-		const extensionLookupType = extReader.uint16();
-		const extensionOffset = extReader.uint32();
-
-		// extensionOffset is relative to start of extension subtable
-		extSubtables.push({
-			type: extensionLookupType,
-			reader: extReader.sliceFrom(extensionOffset),
-		});
-	}
-
-	if (extSubtables.length === 0) return null;
-
-	const actualType = extSubtables[0]?.type;
-	const _actualOffsets = extSubtables.map((_, _i) => 0); // All at offset 0 of their readers
-
-	// Helper to build digest from subtables with coverage
-	const buildDigest = (subtables: { coverage: Coverage }[]): SetDigest => {
-		const digest = new SetDigest();
-		for (let i = 0; i < subtables.length; i++) {
-			const st = subtables[i]!;
-			digest.addCoverage(st.coverage);
-		}
-		return digest;
-	};
-
-	// Create a combined reader for all subtables
-	switch (actualType) {
-		case GsubLookupType.Single: {
-			const subtables: SingleSubstSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseSingleSubst(ext.reader, [0]));
-			}
-			return {
-				type: GsubLookupType.Single,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GsubLookupType.Multiple: {
-			const subtables: MultipleSubstSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseMultipleSubst(ext.reader, [0]));
-			}
-			return {
-				type: GsubLookupType.Multiple,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GsubLookupType.Alternate: {
-			const subtables: AlternateSubstSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseAlternateSubst(ext.reader, [0]));
-			}
-			return {
-				type: GsubLookupType.Alternate,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GsubLookupType.Ligature: {
-			const subtables: LigatureSubstSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseLigatureSubst(ext.reader, [0]));
-			}
-			return {
-				type: GsubLookupType.Ligature,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GsubLookupType.Context: {
-			const subtables: ContextSubstSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseContextSubst(ext.reader, [0]));
-			}
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				}
-			}
-			return { type: GsubLookupType.Context, ...baseProps, subtables, digest };
-		}
-
-		case GsubLookupType.ChainingContext: {
-			const subtables: ChainingContextSubstSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseChainingContextSubst(ext.reader, [0]));
-			}
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				} else if ("inputCoverages" in st && st.inputCoverages?.[0]) {
-					digest.addCoverage(st.inputCoverages[0]);
-				}
-			}
-			return {
-				type: GsubLookupType.ChainingContext,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		case GsubLookupType.ReverseChainingSingle: {
-			const subtables: ReverseChainingSingleSubstSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseReverseChainingSingleSubst(ext.reader, [0]));
-			}
-			return {
-				type: GsubLookupType.ReverseChainingSingle,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		default:
-			return null;
-	}
 }
 
 // Utility functions for applying lookups
@@ -708,7 +435,7 @@ export function applyLigatureSubst(
 		const coverageIndex = subtable.coverage.get(firstGlyph);
 		if (coverageIndex === null) continue;
 
-		const ligatureSet = subtable.ligatureSets[coverageIndex];
+		const ligatureSet = ligatureSetAt(subtable, coverageIndex);
 		if (!ligatureSet) continue;
 
 		for (let j = 0; j < ligatureSet.ligatures.length; j++) {
@@ -755,7 +482,7 @@ export function applyLigatureSubstDirect(
 		const coverageIndex = subtable.coverage.get(firstGlyph);
 		if (coverageIndex === null) continue;
 
-		const ligatureSet = subtable.ligatureSets[coverageIndex];
+		const ligatureSet = ligatureSetAt(subtable, coverageIndex);
 		if (!ligatureSet) continue;
 
 		for (let j = 0; j < ligatureSet.ligatures.length; j++) {
@@ -787,5 +514,4 @@ export function applyLigatureSubstDirect(
 // Export internal functions for testing
 export const __testing = {
 	parseGsubLookup,
-	parseExtensionLookup,
 };

@@ -6,9 +6,13 @@ const props = defineProps<{ section: keyof typeof comparisons }>()
 const rows = computed(() => comparisons[props.section])
 const engines = computed(() => ({
 	ours: "text-shaper",
-	theirs: props.section === "shaping" ? "harfbuzzjs" : "Intl.Segmenter",
+	theirs: props.section === "segmentation" ? "Intl.Segmenter" : "harfbuzzjs",
 }))
-const unit = computed(() => props.section === "shaping" ? "paragraphs" : "strings")
+const unit = computed(() => ({
+	shaping: "paragraphs",
+	firstUse: "words with a fresh font",
+	segmentation: "strings",
+})[props.section])
 const filters = computed(() => {
 	const items = { all: "All", ...engines.value, tie: "Tied" }
 	return Object.entries(items).map(([key, label]) => ({
@@ -24,7 +28,7 @@ const format = new Intl.NumberFormat("en-US", { maximumSignificantDigits: 5 })
 </script>
 
 <template>
-	<section v-if="rows.length" class="comparison" :aria-label="section + ' speed comparisons'">
+	<section v-if="rows.length" class="comparison" :aria-label="section === 'firstUse' ? 'First use speed comparisons' : section + ' speed comparisons'">
 		<div class="controls">
 			<span class="caption">Filter by faster engine</span>
 			<div class="filters" role="group" aria-label="Filter by faster engine">
@@ -114,7 +118,7 @@ button:focus-visible { outline: 2px solid var(--vp-c-brand-1); outline-offset: 2
 }
 .line {
 	display: grid;
-	grid-template-columns: 108px minmax(0, 1fr) 86px;
+	grid-template-columns: 108px minmax(0, 1fr) 12ch;
 	gap: 10px;
 	align-items: center;
 	color: var(--ink);
@@ -126,7 +130,7 @@ button:focus-visible { outline: 2px solid var(--vp-c-brand-1); outline-offset: 2
 .track { background: var(--vp-c-bg-soft); }
 .bar { background: var(--bar); }
 @media (max-width: 600px) {
-	.line { grid-template-columns: 94px minmax(0, 1fr) 72px; gap: 6px; font-size: 12px; }
+	.line { grid-template-columns: 94px minmax(0, 1fr) 12ch; gap: 6px; font-size: 12px; }
 	.filters { gap: 4px; }
 	button { padding: 6px; font-size: 12px; gap: 4px; }
 	.caption { width: 100%; }

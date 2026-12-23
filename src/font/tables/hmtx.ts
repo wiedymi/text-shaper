@@ -13,6 +13,19 @@ export interface HmtxTable {
 	leftSideBearings: FWord[];
 }
 
+/** Each glyph has a signed bearing. Only the first count glyphs store widths. */
+export function checkedHmtxLength(
+	reader: Reader,
+	count: number,
+	numGlyphs: number,
+): number {
+	const length = 2 * (count + numGlyphs);
+	if (count > numGlyphs || length > reader.remaining) {
+		throw new RangeError("Invalid hmtx metric count or table length");
+	}
+	return length;
+}
+
 /**
  * Parse hmtx table.
  * @param reader - Reader positioned at hmtx table start
@@ -24,6 +37,7 @@ export function parseHmtx(
 	numberOfHMetrics: number,
 	numGlyphs: number,
 ): HmtxTable {
+	checkedHmtxLength(reader, numberOfHMetrics, numGlyphs);
 	// Read full metrics (advanceWidth + lsb)
 	const hMetrics: LongHorMetric[] = new Array(numberOfHMetrics);
 	for (let i = 0; i < numberOfHMetrics; i++) {

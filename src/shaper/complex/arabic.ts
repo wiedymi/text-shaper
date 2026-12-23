@@ -359,23 +359,7 @@ export function isArabic(cp: number): boolean {
  * Based on Unicode Arabic Shaping data
  */
 export function getJoiningType(cp: number): ArabicJoiningType {
-	// Fast path: Arabic block (0x0600-0x06FF) - use lookup table
-	if (cp >= 0x0600 && cp <= 0x06ff) {
-		return JOINING_TYPE_MAP[JOINING_TYPE_ARABIC_BLOCK[cp - 0x0600]!]!;
-	}
-
-	// Non-joining: below Arabic range
-	if (cp < ARABIC_START) return ArabicJoiningType.NonJoining;
-
-	// Syriac block (0x0700-0x074F) - limited support for left-joining
-	// SYRIAC LETTER ALAPH (0x0710) and similar are left-joining in Syriac
-	if (cp >= 0x0710 && cp <= 0x0712) return ArabicJoiningType.LeftJoining;
-
-	// Extended marks (0x08D3-0x08FF)
-	if (cp >= 0x08d3 && cp <= 0x08ff) return ArabicJoiningType.Transparent;
-
-	// Default: NonJoining
-	return ArabicJoiningType.NonJoining;
+	return JOINING_TYPE_MAP[getJoiningTypeNumeric(cp)]!;
 }
 
 // Numeric constants for fast joining type comparison (avoid string comparison)
@@ -405,6 +389,12 @@ function getJoiningTypeNumeric(cp: number): number {
 	// Extended marks (0x08D3-0x08FF)
 	if (cp >= 0x08d3 && cp <= 0x08ff) return JT_TRANSPARENT;
 
+	if (cp === 0x200d) return JT_JOIN_CAUSING;
+
+	// Phags-pa letters join on both sides except superfixed ra.
+	if (cp >= 0xa840 && cp <= 0xa871) return JT_DUAL_JOINING;
+	if (cp === 0xa872) return JT_LEFT_JOINING;
+
 	// Default: NonJoining
 	return JT_NON_JOINING;
 }
@@ -414,85 +404,85 @@ function getJoiningTypeNumeric(cp: number): number {
  * Returns the action to take for each glyph.
  */
 export function analyzeJoining(infos: GlyphInfo[]): JoiningAction[] {
+	const actions = new Array<JoiningAction>(infos.length).fill(
+		JoiningAction.None,
+	);
+	resolveJoining(infos, actions);
+	return actions;
+}
+
+// The shape plan uses the low four bits for isol, fina, medi and init.
+export enum ArabicFeatureMask {
+	Isol = 1,
+	Fina = 2,
+	Medi = 4,
+	Init = 8,
+}
+
+// Each join resolves the two adjacent letters. Transparent marks leave the
+// previous letter available, while a non-joining character breaks the connection.
+function resolveJoining(
+	infos: GlyphInfo[],
+	actions?: JoiningAction[],
+	shapeTatweel = false,
+): void {
+	let previous = -1;
+	let canJoinNext = false;
+	let joinedBefore = false;
 	const n = infos.length;
-	const actions: JoiningAction[] = new Array(n).fill(JoiningAction.None);
-
-	// Analyze each glyph based on neighbors (skipping transparent)
-	for (let i = 0; i < n; i++) {
+	// A non-joining prefix cannot affect the first letter.
+	let i = 0;
+	if (actions) {
+		while (i < n && infos[i]!.codepoint < ARABIC_START) i++;
+	} else {
+		while (i < n && infos[i]!.codepoint < ARABIC_START)
+			infos[i++]!.mask &= 0xfffffff0;
+	}
+	for (; i < n; i++) {
 		const info = infos[i]!;
-		const cp = info.codepoint ?? 0;
-		const type = getJoiningTypeNumeric(cp);
-
-		// Skip non-Arabic characters
-		if (type === JT_NON_JOINING || type === JT_TRANSPARENT) {
+		if (!actions) info.mask &= 0xfffffff0;
+		// Tatweel has the same Unicode joining type as ZWJ, but its visible
+		// glyph can have positional variants in OpenType fonts.
+		const type =
+			shapeTatweel && info.codepoint === 0x0640
+				? JT_DUAL_JOINING
+				: getJoiningTypeNumeric(info.codepoint);
+		if (type === JT_NON_JOINING) {
+			canJoinNext = false;
 			continue;
 		}
-
-		// Find previous non-transparent glyph
-		let prevType = JT_NON_JOINING;
-		for (let j = i - 1; j >= 0; j--) {
-			const prevInfo = infos[j]!;
-			const prevCp = prevInfo.codepoint ?? 0;
-			const jType = getJoiningTypeNumeric(prevCp);
-			if (jType !== JT_TRANSPARENT) {
-				prevType = jType;
-				break;
+		if (type === JT_TRANSPARENT) continue;
+		const joined =
+			canJoinNext &&
+			(type === JT_DUAL_JOINING ||
+				type === JT_RIGHT_JOINING ||
+				type === JT_JOIN_CAUSING);
+		if (joined && previous >= 0) {
+			if (actions)
+				actions[previous] = joinedBefore
+					? JoiningAction.Medi
+					: JoiningAction.Init;
+			else {
+				const prev = infos[previous]!;
+				prev.mask =
+					(prev.mask & 0xfffffff0) |
+					(joinedBefore ? ArabicFeatureMask.Medi : ArabicFeatureMask.Init);
 			}
 		}
-
-		// Find next non-transparent glyph
-		let nextType = JT_NON_JOINING;
-		for (let j = i + 1; j < n; j++) {
-			const nextInfo = infos[j]!;
-			const nextCp = nextInfo.codepoint ?? 0;
-			const jType = getJoiningTypeNumeric(nextCp);
-			if (jType !== JT_TRANSPARENT) {
-				nextType = jType;
-				break;
-			}
+		if (type !== JT_JOIN_CAUSING) {
+			if (actions)
+				actions[i] = joined ? JoiningAction.Fina : JoiningAction.Isol;
+			else
+				info.mask |= joined ? ArabicFeatureMask.Fina : ArabicFeatureMask.Isol;
 		}
-
-		// Determine if we join left/right
-		const joinsLeft =
-			prevType === JT_DUAL_JOINING ||
-			prevType === JT_LEFT_JOINING ||
-			prevType === JT_JOIN_CAUSING;
-
-		const joinsRight =
-			nextType === JT_DUAL_JOINING ||
-			nextType === JT_RIGHT_JOINING ||
-			nextType === JT_JOIN_CAUSING;
-
-		// Determine action based on joining type and context
-		if (type === JT_DUAL_JOINING) {
-			if (joinsLeft && joinsRight) {
-				actions[i] = JoiningAction.Medi;
-			} else if (joinsLeft) {
-				actions[i] = JoiningAction.Fina;
-			} else if (joinsRight) {
-				actions[i] = JoiningAction.Init;
-			} else {
-				actions[i] = JoiningAction.Isol;
-			}
-		} else if (type === JT_RIGHT_JOINING) {
-			// Right-joining can only join on the right (to previous glyph in RTL)
-			if (joinsLeft) {
-				actions[i] = JoiningAction.Fina;
-			} else {
-				actions[i] = JoiningAction.Isol;
-			}
-		} else if (type === JT_LEFT_JOINING) {
-			// Left-joining (rare)
-			if (joinsRight) {
-				actions[i] = JoiningAction.Init;
-			} else {
-				actions[i] = JoiningAction.Isol;
-			}
-		}
-		// JoinCausing - no form change, leave as None
+		// A joining control connects its neighbors but receives no letter form.
+		previous = type === JT_JOIN_CAUSING ? -1 : i;
+		canJoinNext =
+			type === JT_DUAL_JOINING ||
+			type === JT_LEFT_JOINING ||
+			type === JT_JOIN_CAUSING;
+		joinedBefore = joined;
 	}
-
-	return actions;
 }
 
 /**
@@ -531,93 +521,10 @@ export function getArabicFeatures(): string[] {
 	];
 }
 
-/**
- * Set the feature mask for each glyph based on joining analysis
- * Inlined for performance - avoids intermediate array allocation
- */
-export function setupArabicMasks(infos: GlyphInfo[]): void {
-	const n = infos.length;
-
-	// Feature tag bits:
-	// - bit 0: isol (0x1)
-	// - bit 1: fina (0x2)
-	// - bit 2: medi (0x4)
-	// - bit 3: init (0x8)
-	for (let i = 0; i < n; i++) {
-		const info = infos[i]!;
-		const cp = info.codepoint ?? 0;
-		const type = getJoiningTypeNumeric(cp);
-
-		// Glyph buffers start with every bit set. Transparent marks and
-		// non-joining characters must not receive positional letter forms.
-		info.mask &= 0xfffffff0;
-		// Skip non-Arabic characters
-		if (type === JT_NON_JOINING || type === JT_TRANSPARENT) {
-			continue;
-		}
-
-		// Find previous non-transparent glyph
-		let prevType = JT_NON_JOINING;
-		for (let j = i - 1; j >= 0; j--) {
-			const prevInfo = infos[j]!;
-			const prevCp = prevInfo.codepoint ?? 0;
-			const jType = getJoiningTypeNumeric(prevCp);
-			if (jType !== JT_TRANSPARENT) {
-				prevType = jType;
-				break;
-			}
-		}
-
-		// Find next non-transparent glyph
-		let nextType = JT_NON_JOINING;
-		for (let j = i + 1; j < n; j++) {
-			const nextInfo = infos[j]!;
-			const nextCp = nextInfo.codepoint ?? 0;
-			const jType = getJoiningTypeNumeric(nextCp);
-			if (jType !== JT_TRANSPARENT) {
-				nextType = jType;
-				break;
-			}
-		}
-
-		// Determine if we join left/right
-		const joinsLeft =
-			prevType === JT_DUAL_JOINING ||
-			prevType === JT_LEFT_JOINING ||
-			prevType === JT_JOIN_CAUSING;
-
-		const joinsRight =
-			nextType === JT_DUAL_JOINING ||
-			nextType === JT_RIGHT_JOINING ||
-			nextType === JT_JOIN_CAUSING;
-
-		// Determine action and set mask based on joining type and context
-		let mask = 0;
-		if (type === JT_DUAL_JOINING) {
-			if (joinsLeft && joinsRight) {
-				mask = 0x4; // medi
-			} else if (joinsLeft) {
-				mask = 0x2; // fina
-			} else if (joinsRight) {
-				mask = 0x8; // init
-			} else {
-				mask = 0x1; // isol
-			}
-		} else if (type === JT_RIGHT_JOINING) {
-			if (joinsLeft) {
-				mask = 0x2; // fina
-			} else {
-				mask = 0x1; // isol
-			}
-		} else if (type === JT_LEFT_JOINING) {
-			if (joinsRight) {
-				mask = 0x8; // init
-			} else {
-				mask = 0x1; // isol
-			}
-		}
-		// JoinCausing - no form change, mask stays 0
-
-		info.mask |= mask;
-	}
+/** Apply joining forms without allocating an intermediate actions array. */
+export function setupArabicMasks(
+	infos: GlyphInfo[],
+	shapeTatweel = false,
+): void {
+	resolveJoining(infos, undefined, shapeTatweel);
 }

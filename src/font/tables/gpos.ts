@@ -10,21 +10,23 @@ import {
 	type DeviceOrVariationIndex,
 	parseDeviceAt,
 } from "../../layout/structures/device.ts";
+import type { FeatureVariations } from "../../layout/structures/feature-variations.ts";
 import {
 	type FeatureList,
-	LookupFlag,
-	parseFeatureList,
-	parseScriptList,
+	parseLayoutTable,
 	type ScriptList,
 } from "../../layout/structures/layout-common.ts";
-import { SetDigest } from "../../layout/structures/set-digest.ts";
+import {
+	createLookup,
+	readLookup,
+	SubtableFormats,
+} from "../../layout/structures/lookup.ts";
+import type { SetDigest } from "../../layout/structures/set-digest.ts";
 import type { GlyphId, GlyphPosition, int16, uint16 } from "../../types.ts";
-import type { Reader } from "../binary/reader.ts";
+import { Reader } from "../binary/reader.ts";
 import {
 	type ChainingContextPosLookup,
-	type ChainingContextPosSubtable,
 	type ContextPosLookup,
-	type ContextPosSubtable,
 	parseChainingContextPos,
 	parseContextPos,
 } from "./gpos-contextual.ts";
@@ -107,7 +109,19 @@ export interface PairPosLookup extends GposLookup {
 
 export type PairPosSubtable = PairPosFormat1 | PairPosFormat2;
 
+const packedPairs = Symbol("packedPairs");
+// Keep the original layout even if a caller edits the public format flags.
+interface PackedPairs {
+	// A sealed table cannot replace the accessor with its decoded array.
+	rows?: PairSet[];
+	offsets: Uint16Array;
+	data: DataView;
+	stride: number;
+	format1: number;
+	format2: number;
+}
 export interface PairPosFormat1 {
+	[packedPairs]?: PackedPairs;
 	format: 1;
 	coverage: Coverage;
 	valueFormat1: uint16;
@@ -125,7 +139,9 @@ export interface PairValueRecord {
 	value2: ValueRecord;
 }
 
+export const classAdvances = Symbol("classAdvances");
 export interface PairPosFormat2 {
+	[classAdvances]?: Int16Array;
 	format: 2;
 	coverage: Coverage;
 	valueFormat1: uint16;
@@ -184,6 +200,7 @@ export type AnyGposLookup =
 /** GPOS table */
 export interface GposTable {
 	version: { major: number; minor: number };
+	featureVariations?: FeatureVariations;
 	scriptList: ScriptList;
 	featureList: FeatureList;
 	lookups: AnyGposLookup[];
@@ -193,186 +210,54 @@ export interface GposTable {
 export type { Anchor, MarkArray } from "./gpos-mark.ts";
 
 export function parseGpos(reader: Reader): GposTable {
-	const majorVersion = reader.uint16();
-	const minorVersion = reader.uint16();
-
-	const scriptListOffset = reader.offset16();
-	const featureListOffset = reader.offset16();
-	const lookupListOffset = reader.offset16();
-
-	if (majorVersion === 1 && minorVersion >= 1) {
-		reader.offset32(); // featureVariationsOffset
-	}
-
-	const scriptList = parseScriptList(reader.sliceFrom(scriptListOffset));
-	const featureList = parseFeatureList(reader.sliceFrom(featureListOffset));
-
-	const lookupListReader = reader.sliceFrom(lookupListOffset);
-	const lookupCount = lookupListReader.uint16();
-	const lookupOffsets = lookupListReader.uint16Array(lookupCount);
-
-	const lookups: AnyGposLookup[] = [];
-	for (let i = 0; i < lookupOffsets.length; i++) {
-		const lookupOffset = lookupOffsets[i]!;
-		const lookupReader = lookupListReader.sliceFrom(lookupOffset);
-		const lookup = parseGposLookup(lookupReader);
-		if (lookup) {
-			lookups.push(lookup);
-		}
-	}
-
-	return {
-		version: { major: majorVersion, minor: minorVersion },
-		scriptList,
-		featureList,
-		lookups,
-	};
+	return parseLayoutTable(reader, parseGposLookup);
 }
 
 function parseGposLookup(reader: Reader): AnyGposLookup | null {
-	const lookupType = reader.uint16();
-	const lookupFlag = reader.uint16();
-	const subtableCount = reader.uint16();
-	const typedOffsets = reader.uint16Array(subtableCount);
-	const subtableOffsets = new Array(typedOffsets.length);
-	for (let i = 0; i < typedOffsets.length; i++)
-		subtableOffsets[i] = typedOffsets[i];
-
-	let markFilteringSet: uint16 | undefined;
-	if (lookupFlag & LookupFlag.UseMarkFilteringSet) {
-		markFilteringSet = reader.uint16();
-	}
-
-	const baseProps = { flag: lookupFlag, markFilteringSet };
-
-	// Helper to build digest from subtables with coverage
-	const buildDigest = (subtables: { coverage: Coverage }[]): SetDigest => {
-		const digest = new SetDigest();
-		for (let i = 0; i < subtables.length; i++) {
-			const st = subtables[i]!;
-			digest.addCoverage(st.coverage);
-		}
-		return digest;
-	};
-
-	// Helper for mark lookups (need markCoverage)
-	const buildMarkDigest = (
-		subtables: { markCoverage: Coverage }[],
-	): SetDigest => {
-		const digest = new SetDigest();
-		for (let i = 0; i < subtables.length; i++) {
-			const st = subtables[i]!;
-			digest.addCoverage(st.markCoverage);
-		}
-		return digest;
-	};
-
-	switch (lookupType) {
-		case GposLookupType.Single: {
-			const subtables = parseSinglePos(reader, subtableOffsets);
-			return {
-				type: GposLookupType.Single,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.Pair: {
-			const subtables = parsePairPos(reader, subtableOffsets);
-			return {
-				type: GposLookupType.Pair,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.Cursive: {
-			const subtables = parseCursivePos(reader, subtableOffsets);
-			return {
-				type: GposLookupType.Cursive,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToBase: {
-			const subtables = parseMarkBasePos(reader, subtableOffsets);
-			return {
-				type: GposLookupType.MarkToBase,
-				...baseProps,
-				subtables,
-				digest: buildMarkDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToLigature: {
-			const subtables = parseMarkLigaturePos(reader, subtableOffsets);
-			return {
-				type: GposLookupType.MarkToLigature,
-				...baseProps,
-				subtables,
-				digest: buildMarkDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToMark: {
-			const subtables = parseMarkMarkPos(reader, subtableOffsets);
-			// MarkMark uses mark1Coverage for the first mark
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				digest.addCoverage(st.mark1Coverage);
-			}
-			return {
-				type: GposLookupType.MarkToMark,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		case GposLookupType.Context: {
-			const subtables = parseContextPos(reader, subtableOffsets);
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				}
-			}
-			return {
-				type: GposLookupType.Context,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		case GposLookupType.ChainingContext: {
-			const subtables = parseChainingContextPos(reader, subtableOffsets);
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				} else if ("inputCoverages" in st && st.inputCoverages?.[0]) {
-					digest.addCoverage(st.inputCoverages[0]);
-				}
-			}
-			return {
-				type: GposLookupType.ChainingContext,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		case GposLookupType.Extension:
-			return parseExtensionLookup(reader, subtableOffsets, baseProps);
-
+	const header = readLookup(reader, GposLookupType.Extension);
+	if (!header) return null;
+	const type = header.lookupType;
+	switch (type) {
+		case GposLookupType.Single:
+			return createLookup(
+				reader,
+				header,
+				type,
+				parseSinglePos,
+				SubtableFormats.OneOrTwo,
+			);
+		case GposLookupType.Pair:
+			return createLookup(
+				reader,
+				header,
+				type,
+				parsePairPos,
+				SubtableFormats.OneOrTwo,
+			);
+		case GposLookupType.Cursive:
+			return createLookup(reader, header, type, parseCursivePos);
+		case GposLookupType.MarkToBase:
+			return createLookup(reader, header, type, parseMarkBasePos);
+		case GposLookupType.MarkToLigature:
+			return createLookup(reader, header, type, parseMarkLigaturePos);
+		case GposLookupType.MarkToMark:
+			return createLookup(reader, header, type, parseMarkMarkPos);
+		case GposLookupType.Context:
+			return createLookup(
+				reader,
+				header,
+				type,
+				parseContextPos,
+				SubtableFormats.Context,
+			);
+		case GposLookupType.ChainingContext:
+			return createLookup(
+				reader,
+				header,
+				type,
+				parseChainingContextPos,
+				SubtableFormats.Chaining,
+			);
 		default:
 			return null;
 	}
@@ -383,6 +268,8 @@ function parseValueRecord(
 	valueFormat: uint16,
 	subtableReader?: Reader,
 ): ValueRecord {
+	if (!valueFormat) return {};
+	if (valueFormat === ValueFormat.XAdvance) return { xAdvance: reader.int16() };
 	const record: ValueRecord = {};
 
 	if (valueFormat & ValueFormat.XPlacement) record.xPlacement = reader.int16();
@@ -416,6 +303,13 @@ function parseValueRecord(
 	return record;
 }
 
+// Each of the eight defined ValueFormat bits adds one 16-bit field.
+function valueRecordSize(format: number): number {
+	let size = 0;
+	for (let fields = format & 0xff; fields; fields &= fields - 1) size += 2;
+	return size;
+}
+
 function parseSinglePos(
 	reader: Reader,
 	subtableOffsets: number[],
@@ -424,25 +318,26 @@ function parseSinglePos(
 
 	for (let i = 0; i < subtableOffsets.length; i++) {
 		const offset = subtableOffsets[i]!;
-		const subtableReader = reader.sliceFrom(offset);
 		const r = reader.sliceFrom(offset);
 		const format = r.uint16();
 
 		if (format === 1) {
 			const coverageOffset = r.offset16();
 			const valueFormat = r.uint16();
-			const value = parseValueRecord(r, valueFormat, subtableReader);
-			const coverage = parseCoverageAt(subtableReader, coverageOffset);
+			r.ensureRemaining(valueRecordSize(valueFormat));
+			const value = parseValueRecord(r, valueFormat);
+			const coverage = parseCoverageAt(r, coverageOffset);
 			subtables.push({ format: 1, coverage, valueFormat, value });
 		} else if (format === 2) {
 			const coverageOffset = r.offset16();
 			const valueFormat = r.uint16();
 			const valueCount = r.uint16();
-			const values: ValueRecord[] = [];
+			r.ensureRemaining(valueCount * valueRecordSize(valueFormat));
+			const values: ValueRecord[] = new Array(valueCount);
 			for (let j = 0; j < valueCount; j++) {
-				values.push(parseValueRecord(r, valueFormat, subtableReader));
+				values[j] = parseValueRecord(r, valueFormat);
 			}
-			const coverage = parseCoverageAt(subtableReader, coverageOffset);
+			const coverage = parseCoverageAt(r, coverageOffset);
 			subtables.push({ format: 2, coverage, valueFormat, values });
 		}
 	}
@@ -458,57 +353,151 @@ function parsePairPos(
 
 	for (let i = 0; i < subtableOffsets.length; i++) {
 		const offset = subtableOffsets[i]!;
-		const subtableReader = reader.sliceFrom(offset);
 		const r = reader.sliceFrom(offset);
 		const format = r.uint16();
 
 		if (format === 1) {
-			subtables.push(parsePairPosFormat1(r, subtableReader));
+			subtables.push(parsePairPosFormat1(r));
 		} else if (format === 2) {
-			subtables.push(parsePairPosFormat2(r, subtableReader));
+			subtables.push(parsePairPosFormat2(r));
 		}
 	}
 
 	return subtables;
 }
 
-function parsePairPosFormat1(
-	reader: Reader,
-	subtableReader: Reader,
-): PairPosFormat1 {
+function parsePairPosFormat1(reader: Reader): PairPosFormat1 {
 	const coverageOffset = reader.offset16();
 	const valueFormat1 = reader.uint16();
 	const valueFormat2 = reader.uint16();
 	const pairSetCount = reader.uint16();
+	reader.ensureRemaining(2 * pairSetCount);
 	const pairSetOffsets = reader.uint16Array(pairSetCount);
 
-	const coverage = parseCoverageAt(subtableReader, coverageOffset);
-	const pairSets: PairSet[] = [];
-
-	for (let i = 0; i < pairSetOffsets.length; i++) {
-		const pairSetOffset = pairSetOffsets[i]!;
-		const pairSetReader = subtableReader.sliceFrom(pairSetOffset);
-		const r = subtableReader.sliceFrom(pairSetOffset);
-		const pairValueCount = r.uint16();
-		const pairValueRecords: PairValueRecord[] = [];
-
-		for (let j = 0; j < pairValueCount; j++) {
-			const secondGlyph = r.uint16();
-			const value1 = parseValueRecord(r, valueFormat1, pairSetReader);
-			const value2 = parseValueRecord(r, valueFormat2, pairSetReader);
-			pairValueRecords.push({ secondGlyph, value1, value2 });
+	const coverage = parseCoverageAt(reader, coverageOffset);
+	// The low four bits store inline adjustments. Keep one bounded snapshot
+	// for these rows, including shared, unordered and unaligned rows.
+	// Device offsets still need the original pair set as their origin.
+	if (((valueFormat1 | valueFormat2) & ~0xf) === 0) {
+		const stride =
+			2 + valueRecordSize(valueFormat1) + valueRecordSize(valueFormat2);
+		let start = pairSetOffsets[0] ?? 0;
+		let end = 0;
+		for (let i = 0; i < pairSetOffsets.length; i++) {
+			const offset = pairSetOffsets[i]!;
+			start = Math.min(start, offset);
+			reader.seek(offset);
+			const size = reader.uint16() * stride;
+			reader.ensureRemaining(size);
+			end = Math.max(end, reader.offset + size);
 		}
-
-		pairSets.push({ pairValueRecords });
+		// Rebase the private offsets so both shaping and editable rows can
+		// use the same snapshot without retaining the prefix before the rows.
+		for (let i = 0; i < pairSetOffsets.length; i++) pairSetOffsets[i]! -= start;
+		reader.seek(start);
+		const data = new DataView(reader.uint8Array(end - start).buffer);
+		const packed = {
+			offsets: pairSetOffsets,
+			data,
+			stride,
+			format1: valueFormat1,
+			format2: valueFormat2,
+		};
+		const table = {
+			format: 1 as const,
+			coverage,
+			valueFormat1,
+			valueFormat2,
+			[packedPairs]: packed,
+		};
+		return Object.defineProperty(
+			table,
+			"pairSets",
+			pairDescriptor,
+		) as PairPosFormat1;
 	}
-
+	const pairSets = readPairSets(
+		reader,
+		pairSetOffsets,
+		valueFormat1,
+		valueFormat2,
+	);
 	return { format: 1, coverage, valueFormat1, valueFormat2, pairSets };
 }
 
-function parsePairPosFormat2(
+// Share the accessor across tables. Public edits take precedence over
+// the compact data, including when the table itself is read-only.
+const pairDescriptor = {
+	configurable: true,
+	enumerable: true,
+	get(this: PairPosFormat1) {
+		const packed = this[packedPairs]!;
+		if (packed.rows) return packed.rows;
+		const rows = readPairSets(
+			new Reader(packed.data),
+			packed.offsets,
+			packed.format1,
+			packed.format2,
+		);
+		if (Object.isSealed(this)) packed.rows = rows;
+		else this.pairSets = rows;
+		return rows;
+	},
+	set(this: PairPosFormat1, value: PairSet[]) {
+		if (Object.isSealed(this)) {
+			if (Object.isFrozen(this))
+				throw new TypeError("Frozen pair positioning table");
+			this[packedPairs]!.rows = value;
+			return;
+		}
+		this[packedPairs] = undefined;
+		Object.defineProperty(this, "pairSets", {
+			value,
+			enumerable: true,
+			configurable: true,
+			writable: true,
+		});
+	},
+};
+
+function readPairSets(
 	reader: Reader,
-	subtableReader: Reader,
-): PairPosFormat2 {
+	pairSetOffsets: Uint16Array,
+	valueFormat1: uint16,
+	valueFormat2: uint16,
+) {
+	const stride =
+		2 + valueRecordSize(valueFormat1) + valueRecordSize(valueFormat2);
+	const pairSets: PairSet[] = new Array(pairSetOffsets.length);
+	for (let i = 0; i < pairSetOffsets.length; i++) {
+		const pairSetOffset = pairSetOffsets[i]!;
+		// Device offsets are relative to the pair set, regardless of the cursor.
+		const r = reader.sliceFrom(pairSetOffset);
+		r.ensureRemaining(2);
+		const pairValueCount = r.uint16();
+		r.ensureRemaining(pairValueCount * stride);
+		const pairValueRecords: PairValueRecord[] = new Array(pairValueCount);
+
+		for (let j = 0; j < pairValueCount; j++) {
+			const secondGlyph = r.uint16();
+			pairValueRecords[j] = {
+				secondGlyph,
+				value1: parseValueRecord(r, valueFormat1),
+				value2: parseValueRecord(r, valueFormat2),
+			};
+		}
+
+		pairSets[i] = { pairValueRecords };
+	}
+
+	return pairSets;
+}
+
+// A pair with no value fields still matches and suppresses later subtables.
+// Its dimensions are independent of the byte length of the font.
+const emptyAdvances = new Int16Array(0);
+
+function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 	const coverageOffset = reader.offset16();
 	const valueFormat1 = reader.uint16();
 	const valueFormat2 = reader.uint16();
@@ -516,24 +505,15 @@ function parsePairPosFormat2(
 	const classDef2Offset = reader.offset16();
 	const class1Count = reader.uint16();
 	const class2Count = reader.uint16();
+	const stride = valueRecordSize(valueFormat1) + valueRecordSize(valueFormat2);
+	reader.ensureRemaining(class1Count * class2Count * stride);
 
-	const coverage = parseCoverageAt(subtableReader, coverageOffset);
-	const classDef1 = parseClassDefAt(subtableReader, classDef1Offset);
-	const classDef2 = parseClassDefAt(subtableReader, classDef2Offset);
+	const coverage = parseCoverageAt(reader, coverageOffset);
+	const classDef1 = parseClassDefAt(reader, classDef1Offset);
+	const classDef2 = parseClassDefAt(reader, classDef2Offset);
 
-	const class1Records: Class1Record[] = [];
-	for (let i = 0; i < class1Count; i++) {
-		const class2Records: Class2Record[] = [];
-		for (let j = 0; j < class2Count; j++) {
-			const value1 = parseValueRecord(reader, valueFormat1, subtableReader);
-			const value2 = parseValueRecord(reader, valueFormat2, subtableReader);
-			class2Records.push({ value1, value2 });
-		}
-		class1Records.push({ class2Records });
-	}
-
-	return {
-		format: 2,
+	const table = {
+		format: 2 as const,
 		coverage,
 		valueFormat1,
 		valueFormat2,
@@ -541,194 +521,81 @@ function parsePairPosFormat2(
 		classDef2,
 		class1Count,
 		class2Count,
-		class1Records,
 	};
+	// The common kerning matrix needs only two bytes per cell. Switch to
+	// writable records on first public access so later edits stay visible.
+	if (!stride || (valueFormat1 === ValueFormat.XAdvance && !valueFormat2)) {
+		let advances: Int16Array | undefined = stride
+			? reader.int16Array(class1Count * class2Count)
+			: emptyAdvances;
+		let rows: Class1Record[] | undefined;
+		return {
+			...table,
+			get [classAdvances]() {
+				return advances;
+			},
+			get class1Records() {
+				const matrix = advances;
+				if (matrix) {
+					rows =
+						matrix === emptyAdvances
+							? emptyClassRows(class1Count, class2Count)
+							: readClassRows(class1Count, class2Count, (index) => ({
+									value1: { xAdvance: matrix[index]! },
+									value2: {},
+								}));
+					advances = undefined;
+				}
+				return rows!;
+			},
+			set class1Records(value: Class1Record[]) {
+				if (Object.isFrozen(this))
+					throw new TypeError("Frozen pair positioning table");
+				advances = undefined;
+				rows = value;
+			},
+		};
+	}
+	const class1Records = readClassRows(class1Count, class2Count, () => ({
+		value1: parseValueRecord(reader, valueFormat1),
+		value2: parseValueRecord(reader, valueFormat2),
+	}));
+	return { ...table, class1Records };
 }
 
-function parseExtensionLookup(
-	reader: Reader,
-	subtableOffsets: number[],
-	baseProps: { flag: uint16; markFilteringSet?: uint16 },
-): AnyGposLookup | null {
-	if (subtableOffsets.length === 0) return null;
+// Even a tiny table can declare 65,535 rows of 65,535 empty cells.
+// Create independent writable cells only for explicitly requested rows.
+function emptyClassRows(rows: number, columns: number): Class1Record[] {
+	return Array.from({ length: rows }, () => {
+		let cells: Class2Record[] | undefined;
+		return {
+			get class2Records() {
+				cells ??= Array.from({ length: columns }, () => ({
+					value1: {},
+					value2: {},
+				}));
+				return cells;
+			},
+			set class2Records(value: Class2Record[]) {
+				cells = value;
+			},
+		};
+	});
+}
 
-	const extSubtables: Array<{ type: number; reader: Reader }> = [];
-
-	for (let i = 0; i < subtableOffsets.length; i++) {
-		const offset = subtableOffsets[i]!;
-		const extReader = reader.sliceFrom(offset);
-		const format = extReader.uint16();
-		if (format !== 1) continue;
-
-		const extensionLookupType = extReader.uint16();
-		const extensionOffset = extReader.uint32();
-
-		// extensionOffset is relative to start of extension subtable
-		extSubtables.push({
-			type: extensionLookupType,
-			reader: extReader.sliceFrom(extensionOffset),
-		});
+function readClassRows(
+	rows: number,
+	columns: number,
+	read: (index: number) => Class2Record,
+) {
+	const class1Records: Class1Record[] = new Array(rows);
+	let index = 0;
+	for (let i = 0; i < rows; i++) {
+		const class2Records: Class2Record[] = new Array(columns);
+		for (let j = 0; j < columns; j++) class2Records[j] = read(index++);
+		class1Records[i] = { class2Records };
 	}
-
-	if (extSubtables.length === 0) return null;
-
-	const actualType = extSubtables[0]?.type;
-
-	// Helper to build digest from subtables with coverage
-	const buildDigest = (subtables: { coverage: Coverage }[]): SetDigest => {
-		const digest = new SetDigest();
-		for (let i = 0; i < subtables.length; i++) {
-			const st = subtables[i]!;
-			digest.addCoverage(st.coverage);
-		}
-		return digest;
-	};
-
-	// Helper for mark lookups (need markCoverage)
-	const buildMarkDigest = (
-		subtables: { markCoverage: Coverage }[],
-	): SetDigest => {
-		const digest = new SetDigest();
-		for (let i = 0; i < subtables.length; i++) {
-			const st = subtables[i]!;
-			digest.addCoverage(st.markCoverage);
-		}
-		return digest;
-	};
-
-	switch (actualType) {
-		case GposLookupType.Single: {
-			const subtables: SinglePosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseSinglePos(ext.reader, [0]));
-			}
-			return {
-				type: GposLookupType.Single,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.Pair: {
-			const subtables: PairPosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parsePairPos(ext.reader, [0]));
-			}
-			return {
-				type: GposLookupType.Pair,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.Cursive: {
-			const subtables: CursivePosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseCursivePos(ext.reader, [0]));
-			}
-			return {
-				type: GposLookupType.Cursive,
-				...baseProps,
-				subtables,
-				digest: buildDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToBase: {
-			const subtables: MarkBasePosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseMarkBasePos(ext.reader, [0]));
-			}
-			return {
-				type: GposLookupType.MarkToBase,
-				...baseProps,
-				subtables,
-				digest: buildMarkDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToLigature: {
-			const subtables: MarkLigaturePosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseMarkLigaturePos(ext.reader, [0]));
-			}
-			return {
-				type: GposLookupType.MarkToLigature,
-				...baseProps,
-				subtables,
-				digest: buildMarkDigest(subtables),
-			};
-		}
-
-		case GposLookupType.MarkToMark: {
-			const subtables: MarkMarkPosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseMarkMarkPos(ext.reader, [0]));
-			}
-			// MarkMark uses mark1Coverage for the first mark
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				digest.addCoverage(st.mark1Coverage);
-			}
-			return {
-				type: GposLookupType.MarkToMark,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		case GposLookupType.Context: {
-			const subtables: ContextPosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseContextPos(ext.reader, [0]));
-			}
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				}
-			}
-			return { type: GposLookupType.Context, ...baseProps, subtables, digest };
-		}
-
-		case GposLookupType.ChainingContext: {
-			const subtables: ChainingContextPosSubtable[] = [];
-			for (let i = 0; i < extSubtables.length; i++) {
-				const ext = extSubtables[i]!;
-				subtables.push(...parseChainingContextPos(ext.reader, [0]));
-			}
-			const digest = new SetDigest();
-			for (let i = 0; i < subtables.length; i++) {
-				const st = subtables[i]!;
-				if ("coverage" in st && st.coverage) {
-					digest.addCoverage(st.coverage);
-				} else if ("inputCoverages" in st && st.inputCoverages?.[0]) {
-					digest.addCoverage(st.inputCoverages[0]);
-				}
-			}
-			return {
-				type: GposLookupType.ChainingContext,
-				...baseProps,
-				subtables,
-				digest,
-			};
-		}
-
-		default:
-			return null;
-	}
+	return class1Records;
 }
 
 // Utility functions
@@ -762,52 +629,129 @@ function findPairValueRecord(
 	return null;
 }
 
+// Zero is a matching exception and must suppress any class adjustment.
+export function explicitPair(
+	table: PairPosFormat1,
+	index: number,
+	second: GlyphId,
+): number | PairValueRecord | undefined {
+	const packed = table[packedPairs];
+	if (!packed || packed.rows) {
+		const set = table.pairSets[index];
+		return set
+			? (findPairValueRecord(set.pairValueRecords, second) ?? undefined)
+			: undefined;
+	}
+	const offset = packedOffset(packed, index, second);
+	if (offset < 0) return;
+	if (packed.format1 === ValueFormat.XAdvance && !packed.format2)
+		return packed.data.getInt16(offset);
+	// Skip the pair count and second glyph ID to recover the matched row index.
+	const mid = (offset - packed.offsets[index]! - 4) / packed.stride;
+	return table.pairSets[index]!.pairValueRecords[mid];
+}
+
+// Byte offset of the first value record, or -1 when this pair is absent.
+function packedOffset(
+	packed: PackedPairs,
+	index: number,
+	second: GlyphId,
+): number {
+	const start = packed.offsets[index];
+	if (start === undefined) return -1;
+	const data = packed.data;
+	let low = 0,
+		high = data.getUint16(start) - 1;
+	while (low <= high) {
+		const mid = (low + high) >>> 1;
+		const offset = start + 2 + mid * packed.stride;
+		const glyph = data.getUint16(offset);
+		if (glyph < second) low = mid + 1;
+		else if (glyph > second) high = mid - 1;
+		else return offset + 2;
+	}
+	return -1;
+}
+
+// Inline fields are signed 16-bit values in bit order. Return the start
+// of the next record so a second glyph may have a different layout.
+function adjustPacked(
+	position: GlyphPosition,
+	data: DataView,
+	offset: number,
+	format: number,
+): number {
+	if (format & ValueFormat.XPlacement) {
+		position.xOffset += data.getInt16(offset);
+		offset += 2;
+	}
+	if (format & ValueFormat.YPlacement) {
+		position.yOffset += data.getInt16(offset);
+		offset += 2;
+	}
+	if (format & ValueFormat.XAdvance) {
+		position.xAdvance += data.getInt16(offset);
+		offset += 2;
+	}
+	if (format & ValueFormat.YAdvance) {
+		position.yAdvance += data.getInt16(offset);
+		offset += 2;
+	}
+	return offset;
+}
+
+// A zero adjustment still matches and stops the search for another subtable.
+function classPair(
+	table: PairPosFormat2,
+	first: GlyphId,
+	second: GlyphId,
+): number | Class2Record | undefined {
+	const row = table.classDef1.get(first);
+	const col = table.classDef2.get(second);
+	const matrix = table[classAdvances];
+	if (!matrix) return table.class1Records[row]?.class2Records[col];
+	if (row >= table.class1Count || col >= table.class2Count) return;
+	return matrix === emptyAdvances ? 0 : matrix[row * table.class2Count + col];
+}
+
 export function getKerning(
 	lookup: PairPosLookup,
 	firstGlyph: GlyphId,
 	secondGlyph: GlyphId,
 ): { xAdvance1: number; xAdvance2: number } | null {
-	for (let i = 0; i < lookup.subtables.length; i++) {
-		const subtable = lookup.subtables[i]!;
+	const subtables = lookup.subtables;
+	for (let i = 0; i < subtables.length; i++) {
+		const subtable = subtables[i]!;
 		const coverageIndex = subtable.coverage.get(firstGlyph);
 		if (coverageIndex === null) continue;
 
-		if (subtable.format === 1) {
-			const pairSet = subtable.pairSets[coverageIndex];
-			if (!pairSet) continue;
-
-			// Binary search for secondGlyph (records are sorted)
-			const record = findPairValueRecord(pairSet.pairValueRecords, secondGlyph);
-			if (record) {
-				return {
-					xAdvance1: record.value1.xAdvance ?? 0,
-					xAdvance2: record.value2.xAdvance ?? 0,
-				};
-			}
-		} else if (subtable.format === 2) {
-			const class1 = subtable.classDef1.get(firstGlyph);
-			// Early bounds check before array access
-			const class1Records = subtable.class1Records;
-			if (class1 >= class1Records.length) continue;
-
-			const class1Record = class1Records[class1]!;
-			const class2 = subtable.classDef2.get(secondGlyph);
-			const class2Records = class1Record.class2Records;
-			if (class2 >= class2Records.length) continue;
-
-			const class2Record = class2Records[class2]!;
-
-			return {
-				xAdvance1: class2Record.value1.xAdvance ?? 0,
-				xAdvance2: class2Record.value2.xAdvance ?? 0,
-			};
-		}
+		const record =
+			subtable.format === 1
+				? explicitPair(subtable, coverageIndex, secondGlyph)
+				: classPair(subtable, firstGlyph, secondGlyph);
+		if (record === undefined) continue;
+		if (typeof record === "number") return { xAdvance1: record, xAdvance2: 0 };
+		return {
+			xAdvance1: record.value1.xAdvance ?? 0,
+			xAdvance2: record.value2.xAdvance ?? 0,
+		};
 	}
 
 	return null;
 }
 
-function adjustPosition(position: GlyphPosition, value: ValueRecord): void {
+export type VariationDelta = (index: DeviceOrVariationIndex) => number;
+export function adjustPosition(
+	position: GlyphPosition,
+	value: ValueRecord,
+	delta?: VariationDelta,
+): void {
+	if (delta) {
+		if (value.xPlaDevice) position.xOffset += delta(value.xPlaDevice);
+		if (value.yPlaDevice) position.yOffset += delta(value.yPlaDevice);
+		if (value.xAdvDevice) position.xAdvance += delta(value.xAdvDevice);
+		if (value.yAdvDevice) position.yAdvance += delta(value.yAdvDevice);
+	}
 	if (value.xPlacement) position.xOffset += value.xPlacement;
 	if (value.yPlacement) position.yOffset += value.yPlacement;
 	if (value.xAdvance) position.xAdvance += value.xAdvance;
@@ -825,37 +769,55 @@ export function applyKerningDirect(
 	pos1: GlyphPosition,
 	pos2: GlyphPosition,
 ): boolean {
-	for (let i = 0; i < lookup.subtables.length; i++) {
-		const subtable = lookup.subtables[i]!;
+	return applyPairSubtables(
+		lookup.subtables,
+		firstGlyph,
+		secondGlyph,
+		pos1,
+		pos2,
+	);
+}
+
+// Resolve lazy subtables once per lookup, outside the glyph loop.
+export function applyPairSubtables(
+	subtables: PairPosSubtable[],
+	firstGlyph: GlyphId,
+	secondGlyph: GlyphId,
+	pos1: GlyphPosition,
+	pos2: GlyphPosition,
+	delta?: VariationDelta,
+): boolean {
+	for (let i = 0; i < subtables.length; i++) {
+		const subtable = subtables[i]!;
 		const coverageIndex = subtable.coverage.get(firstGlyph);
 		if (coverageIndex === null) continue;
 
 		if (subtable.format === 1) {
-			const pairSet = subtable.pairSets[coverageIndex];
-			if (!pairSet) continue;
-
-			const record = findPairValueRecord(pairSet.pairValueRecords, secondGlyph);
-			if (record) {
-				adjustPosition(pos1, record.value1);
-				adjustPosition(pos2, record.value2);
+			const packed = subtable[packedPairs];
+			if (packed && !packed.rows) {
+				const offset = packedOffset(packed, coverageIndex, secondGlyph);
+				if (offset < 0) continue;
+				if (packed.format1 === ValueFormat.XAdvance && !packed.format2)
+					pos1.xAdvance += packed.data.getInt16(offset);
+				else {
+					const next = adjustPacked(pos1, packed.data, offset, packed.format1);
+					if (packed.format2)
+						adjustPacked(pos2, packed.data, next, packed.format2);
+				}
 				return true;
 			}
-		} else if (subtable.format === 2) {
-			const class1 = subtable.classDef1.get(firstGlyph);
-			// Early bounds check before array access
-			const class1Records = subtable.class1Records;
-			if (class1 >= class1Records.length) continue;
-
-			const class1Record = class1Records[class1]!;
-			const class2 = subtable.classDef2.get(secondGlyph);
-			const class2Records = class1Record.class2Records;
-			if (class2 >= class2Records.length) continue;
-
-			const class2Record = class2Records[class2]!;
-			adjustPosition(pos1, class2Record.value1);
-			adjustPosition(pos2, class2Record.value2);
-			return true;
 		}
+		const record =
+			subtable.format === 1
+				? explicitPair(subtable, coverageIndex, secondGlyph)
+				: classPair(subtable, firstGlyph, secondGlyph);
+		if (record === undefined) continue;
+		if (typeof record === "number") pos1.xAdvance += record;
+		else {
+			adjustPosition(pos1, record.value1, delta);
+			adjustPosition(pos2, record.value2, delta);
+		}
+		return true;
 	}
 
 	return false;
@@ -864,7 +826,6 @@ export function applyKerningDirect(
 // Export internal functions for testing
 export const __testing = {
 	parseGposLookup,
-	parseExtensionLookup,
 	parseSinglePos,
 	parsePairPos,
 	parseValueRecord,

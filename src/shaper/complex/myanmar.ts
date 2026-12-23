@@ -1,4 +1,4 @@
-import type { GlyphInfo } from "../../types.ts";
+import { ClusterLevel, type GlyphInfo } from "../../types.ts";
 
 /**
  * Myanmar shaper
@@ -139,148 +139,189 @@ export function isMyanmar(cp: number): boolean {
  * Setup Myanmar masks for feature application
  */
 export function setupMyanmarMasks(infos: GlyphInfo[]): void {
-	let i = 0;
-
-	while (i < infos.length) {
+	let inSyllable = false;
+	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
-		if (!info) {
-			i++;
+		if (!info) continue;
+		const cp = info.codepoint;
+		const category = getMyanmarCategory(cp);
+		if (!inSyllable || category === MyanmarCategory.Other) {
+			inSyllable = category !== MyanmarCategory.Other;
 			continue;
 		}
-		const cat = getMyanmarCategory(info.codepoint);
-
-		if (cat === MyanmarCategory.Other) {
-			i++;
-			continue;
+		switch (category) {
+			case MyanmarCategory.Asat: {
+				info.mask |= MyanmarFeatureMask.blwf;
+				const next = infos[i + 1];
+				if (
+					next &&
+					getMyanmarCategory(next.codepoint) === MyanmarCategory.Consonant
+				) {
+					next.mask |= MyanmarFeatureMask.blwf;
+					i++;
+				}
+				break;
+			}
+			case MyanmarCategory.Medial:
+				if (cp === 0x103b || cp === 0x103c)
+					info.mask |= MyanmarFeatureMask.pref;
+				else if (cp === 0x103d || cp === 0x103e)
+					info.mask |= MyanmarFeatureMask.blwf;
+				break;
+			case MyanmarCategory.DependentVowel:
+				if (cp === 0x1031) info.mask |= MyanmarFeatureMask.pref;
+				else if (cp === 0x102d || cp === 0x102e || cp === 0x1032)
+					info.mask |= MyanmarFeatureMask.abvs;
+				else if (cp === 0x102f || cp === 0x1030)
+					info.mask |= MyanmarFeatureMask.blws;
+				else info.mask |= MyanmarFeatureMask.psts;
+				break;
+			case MyanmarCategory.Anusvara:
+			case MyanmarCategory.Sign:
+				info.mask |= MyanmarFeatureMask.abvs;
+				break;
 		}
-
-		// Find syllable extent
-		let _base = -1;
-		let hasAsat = false;
-
-		if (cat === MyanmarCategory.Consonant) {
-			_base = i;
-		}
-
-		let j = i + 1;
-		while (j < infos.length) {
-			const nextInfo = infos[j];
-			if (!nextInfo) {
-				j++;
-				continue;
-			}
-			const nextCat = getMyanmarCategory(nextInfo.codepoint);
-
-			if (nextCat === MyanmarCategory.Other) break;
-
-			// Asat (killer) marks a stacked consonant
-			if (nextCat === MyanmarCategory.Asat) {
-				hasAsat = true;
-				nextInfo.mask |= MyanmarFeatureMask.blwf;
-
-				// Check for following consonant (stacking)
-				if (j + 1 < infos.length) {
-					const afterAsat = infos[j + 1];
-					if (
-						afterAsat &&
-						getMyanmarCategory(afterAsat.codepoint) ===
-							MyanmarCategory.Consonant
-					) {
-						afterAsat.mask |= MyanmarFeatureMask.blwf;
-						j += 2;
-						continue;
-					}
-				}
-			}
-
-			// Medials
-			if (nextCat === MyanmarCategory.Medial) {
-				const cp = nextInfo.codepoint;
-				// ျ (ya) - pre-base
-				if (cp === 0x103b) {
-					nextInfo.mask |= MyanmarFeatureMask.pref;
-				}
-				// ြ (ra) - pre-base
-				else if (cp === 0x103c) {
-					nextInfo.mask |= MyanmarFeatureMask.pref;
-				}
-				// ွ (wa) - below-base
-				else if (cp === 0x103d) {
-					nextInfo.mask |= MyanmarFeatureMask.blwf;
-				}
-				// ှ (ha) - below-base
-				else if (cp === 0x103e) {
-					nextInfo.mask |= MyanmarFeatureMask.blwf;
-				}
-			}
-
-			// Dependent vowels
-			if (nextCat === MyanmarCategory.DependentVowel) {
-				const cp = nextInfo.codepoint;
-				// Pre-base vowels: ေ
-				if (cp === 0x1031) {
-					nextInfo.mask |= MyanmarFeatureMask.pref;
-				}
-				// Above-base vowels
-				else if (cp === 0x102d || cp === 0x102e || cp === 0x1032) {
-					nextInfo.mask |= MyanmarFeatureMask.abvs;
-				}
-				// Below-base vowels
-				else if (cp === 0x102f || cp === 0x1030) {
-					nextInfo.mask |= MyanmarFeatureMask.blws;
-				}
-				// Post-base vowels
-				else {
-					nextInfo.mask |= MyanmarFeatureMask.psts;
-				}
-			}
-
-			// Signs above
-			if (
-				nextCat === MyanmarCategory.Anusvara ||
-				nextCat === MyanmarCategory.Sign
-			) {
-				nextInfo.mask |= MyanmarFeatureMask.abvs;
-			}
-
-			// New syllable on consonant without asat
-			if (nextCat === MyanmarCategory.Consonant && !hasAsat) {
-				// Check if previous was asat
-				if (j > 0) {
-					const prevInfo = infos[j - 1];
-					if (prevInfo) {
-						const prevCat = getMyanmarCategory(prevInfo.codepoint);
-						if (prevCat !== MyanmarCategory.Asat) {
-							break;
-						}
-					}
-				}
-			}
-
-			hasAsat = false;
-			j++;
-		}
-
-		i = j;
 	}
+}
+
+function isKinziStart(cp: number): boolean {
+	return cp === 0x1004 || cp === 0x101b || cp === 0x105a;
+}
+
+function isMyanmarBase(cp: number): boolean {
+	if (cp === 0x25cc) return true;
+	const category = getMyanmarCategory(cp);
+	return (
+		category === MyanmarCategory.Consonant ||
+		category === MyanmarCategory.IndependentVowel
+	);
+}
+
+function isMyanmarPlaceholder(cp: number): boolean {
+	return (
+		(cp >= 0x30 && cp <= 0x39) ||
+		(cp >= 0x1040 && cp <= 0x104b) ||
+		cp === 0x104e ||
+		cp === 0x2d ||
+		cp === 0xa0 ||
+		(cp >= 0x2010 && cp <= 0x2014)
+	);
+}
+
+function isKinzi(codepoints: number[], start: number): boolean {
+	return (
+		isKinziStart(codepoints[start] ?? 0) && codepoints[start - 1] !== 0x1039
+	);
+}
+
+// Within the main vowel group, repeated signs of the same kind are valid.
+enum VowelOrder {
+	Other,
+	Pre,
+	Above,
+	Below,
+	Anusvara,
+	Dot,
+}
+function vowelOrder(cp: number): VowelOrder {
+	if (cp === 0x1031) return VowelOrder.Pre;
+	if (cp === 0x102d || cp === 0x102e || (cp >= 0x1033 && cp <= 0x1035))
+		return VowelOrder.Above;
+	if (cp === 0x102f || cp === 0x1030) return VowelOrder.Below;
+	if (cp === 0x1032 || cp === 0x1036) return VowelOrder.Anusvara;
+	if (cp === 0x1037) return VowelOrder.Dot;
+	return VowelOrder.Other;
+}
+
+/** Return the source index for a missing base, or -1 for a valid continuation. */
+export function myanmarBaseIndex(codepoints: number[], i: number): number {
+	const previous = codepoints[i - 1] ?? 0;
+	const cp = codepoints[i] ?? 0;
+	if (previous === 0x1039) {
+		if (codepoints[i - 2] === 0x103a && isKinzi(codepoints, i - 3))
+			return isMyanmarBase(cp) || isMyanmarPlaceholder(cp) ? -1 : i - 3;
+		return cp >= 0x102b && cp <= 0x103e ? i : -1;
+	}
+	if (cp < 0x102b || cp > 0x103e) return -1;
+	if (!isMyanmar(previous))
+		return previous === 0x25cc ||
+			isMyanmarPlaceholder(previous) ||
+			(previous >= 0xfe00 && previous <= 0xfe0f)
+			? -1
+			: i;
+	if (previous === 0x104c || previous === 0x104d || previous === 0x104f)
+		return i;
+	// Asat can close a medial group, a post-base vowel or a dot below.
+	// Each permits a different continuation.
+	if (previous === 0x103a) {
+		const before = codepoints[i - 2];
+		if (before === 0x1037 && cp !== 0x1038 && cp !== 0x102b && cp !== 0x102c)
+			return i;
+		if (cp >= 0x103b || cp === 0x1031 || cp === 0x102f || cp === 0x1030) {
+			let j = i - 2;
+			while (codepoints[j] === 0x103a) j--;
+			if (codepoints[j] === 0x102b || codepoints[j] === 0x102c) return i;
+		}
+		// A post-base vowel can include medial Ha followed by multiple
+		// Asats. Without the vowel the medial takes only one Asat.
+		if (
+			before === 0x103e &&
+			cp === 0x103a &&
+			(codepoints[i - 3] === 0x102b || codepoints[i - 3] === 0x102c)
+		)
+			return -1;
+		if ((before === 0x103d || before === 0x103e) && cp >= 0x103a) return i;
+		if (before === 0x103b && (cp === 0x103a || cp === 0x103b)) return i;
+	}
+	if (previous < 0x102b || previous > 0x103e) return -1;
+	if (cp === 0x1039)
+		return previous === 0x103a && isKinzi(codepoints, i - 2) ? -1 : i;
+	if (cp === 0x103a)
+		return previous === 0x103c ||
+			previous === 0x1038 ||
+			(previous >= 0x102d && previous <= 0x1036)
+			? i
+			: -1;
+	// Medials occur in Ya, Ra, Wa, Ha order. Ha can also follow a post vowel.
+	if (cp >= 0x103b) {
+		if (previous === 0x103a) return -1;
+		if (previous >= 0x103b) return previous >= cp ? i : -1;
+		return cp === 0x103e && previous <= 0x102c ? -1 : i;
+	}
+	if (previous === 0x1038) return cp === 0x1038 ? -1 : i;
+	const order = vowelOrder(cp);
+	if (!order) return -1;
+	if (previous <= 0x102c)
+		return order === VowelOrder.Pre || order === VowelOrder.Below ? i : -1;
+	// Above vowels and medial Ha can extend a post vowel group.
+	if (order === VowelOrder.Pre || order === VowelOrder.Below) {
+		let j = i - 1;
+		while (j > 0 && vowelOrder(codepoints[j]!) === VowelOrder.Above) j--;
+		if (codepoints[j] === 0x103a) j--;
+		if (codepoints[j] === 0x103e) j--;
+		if (codepoints[j] === 0x102b || codepoints[j] === 0x102c) return i;
+	}
+	const last = vowelOrder(previous);
+	return order < last || (order === VowelOrder.Dot && last === order) ? i : -1;
 }
 
 /**
  * Reorder Myanmar pre-base vowels and medials
  * ေ and ြ should visually appear before the base consonant
  */
-export function reorderMyanmar(infos: GlyphInfo[]): void {
+export function reorderMyanmar(
+	infos: GlyphInfo[],
+	clusterLevel = ClusterLevel.MonotoneGraphemes,
+): void {
+	const preBase: GlyphInfo[] = [];
 	let i = 0;
 
 	while (i < infos.length) {
 		const info = infos[i];
-		if (!info) {
-			i++;
-			continue;
-		}
-		const cat = getMyanmarCategory(info.codepoint);
-
-		if (cat !== MyanmarCategory.Consonant) {
+		if (
+			!info ||
+			(!isMyanmarBase(info.codepoint) && !isMyanmarPlaceholder(info.codepoint))
+		) {
 			i++;
 			continue;
 		}
@@ -288,19 +329,22 @@ export function reorderMyanmar(infos: GlyphInfo[]): void {
 		let j = i + 1;
 		// Kinzi (nga + asat + virama) follows the base in visual order.
 		if (
-			(info.codepoint === 0x1004 ||
-				info.codepoint === 0x101b ||
-				info.codepoint === 0x105a) &&
+			isKinziStart(info.codepoint) &&
 			infos[i + 1]?.codepoint === 0x103a &&
 			infos[i + 2]?.codepoint === 0x1039 &&
-			infos[i + 3] &&
-			getMyanmarCategory(infos[i + 3]!.codepoint) === MyanmarCategory.Consonant
+			(isMyanmarBase(infos[i + 3]?.codepoint ?? 0) ||
+				isMyanmarPlaceholder(infos[i + 3]?.codepoint ?? 0))
 		) {
+			// The moved virama ends the kinzi. It cannot start a below-base
+			// substitution with a consonant from the following syllable.
+			infos[i + 2]!.mask &= ~MyanmarFeatureMask.blwf;
 			const consonant = infos[i + 3]!;
 			const cluster = consonant.cluster;
 			for (
 				let k = i + 3;
-				k < infos.length && infos[k]!.cluster === cluster;
+				clusterLevel !== ClusterLevel.Characters &&
+				k < infos.length &&
+				infos[k]!.cluster === cluster;
 				k++
 			)
 				infos[k]!.cluster = info.cluster;
@@ -308,60 +352,100 @@ export function reorderMyanmar(infos: GlyphInfo[]): void {
 			infos[i] = consonant;
 			j += 3;
 		}
-		// Found base consonant
-		const base = i;
-		const preBase: GlyphInfo[] = [];
-
-		// Collect pre-base elements that follow base
-		while (j < infos.length) {
-			const jInfo = infos[j];
-			if (!jInfo) {
-				j++;
-				continue;
-			}
-			const jCat = getMyanmarCategory(jInfo.codepoint);
-
-			// Above-base anusvara precedes below-base vowels.
-			if (
-				jInfo.codepoint === 0x1036 &&
-				j > base + 1 &&
-				(infos[j - 1]!.codepoint === 0x102f ||
-					infos[j - 1]!.codepoint === 0x1030)
-			) {
-				infos[j] = infos[j - 1]!;
-				infos[j - 1] = jInfo;
-			}
-			// Pre-base vowel (ေ)
-			if (jInfo.codepoint === 0x1031) {
-				preBase.unshift(jInfo);
-				infos.splice(j, 1);
-				continue;
-			}
-
-			// Pre-base medial (ြ ra)
-			if (jInfo.codepoint === 0x103c) {
-				preBase.push(jInfo);
-				infos.splice(j, 1);
-				continue;
-			}
-
-			// Stop at next syllable
-			if (
-				jCat === MyanmarCategory.Consonant ||
-				jCat === MyanmarCategory.Other
-			) {
-				break;
-			}
-
-			j++;
+		// A subjoined consonant belongs to the same base. A pre-base vowel
+		// following the stack must move in front of the entire stack.
+		while (
+			infos[j]?.codepoint === 0x1039 &&
+			infos[j + 1]?.codepoint !== 0x25cc &&
+			isMyanmarBase(infos[j + 1]?.codepoint ?? 0)
+		) {
+			j += 2;
+		}
+		const stacked = j > i + 1;
+		let lastMoved = i;
+		// Compact only this syllable. Splicing each vowel out of the run would
+		// repeatedly move every subsequent syllable in the paragraph.
+		let write = j;
+		let belowStart = j;
+		for (; j < infos.length; j++) {
+			const glyph = infos[j];
+			if (glyph) {
+				const cp = glyph.codepoint;
+				if (cp === 0x1031 || cp === 0x103c) {
+					lastMoved = j;
+					preBase.push(glyph);
+					continue;
+				}
+				const category = getMyanmarCategory(cp);
+				if (
+					category === MyanmarCategory.Consonant ||
+					category === MyanmarCategory.IndependentVowel ||
+					isMyanmarPlaceholder(cp) ||
+					category === MyanmarCategory.Other
+				)
+					break;
+				// Rotate adjacent groups once. Both signs above the base
+				// precede the full group of below-base vowels.
+				if (cp !== 0x102f && cp !== 0x1030) {
+					if ((cp === 0x1032 || cp === 0x1036) && belowStart < write) {
+						const start = belowStart;
+						const cluster = infos[start]!.cluster;
+						const saved = preBase.length;
+						do {
+							preBase.push(infos[j++]!);
+						} while (
+							infos[j]?.codepoint === 0x1032 ||
+							infos[j]?.codepoint === 0x1036
+						);
+						const count = preBase.length - saved;
+						infos.copyWithin(start + count, start, write);
+						for (let k = 0; k < count; k++)
+							infos[start + k] = preBase[saved + k]!;
+						preBase.length = saved;
+						write += count;
+						if (clusterLevel === ClusterLevel.MonotoneCharacters) {
+							for (let k = start; k < write; k++) infos[k]!.cluster = cluster;
+						}
+						belowStart = write;
+						j--;
+						continue;
+					}
+					belowStart = write + 1;
+				}
+			} else belowStart = write + 1;
+			if (write !== j) infos[write] = glyph!;
+			write++;
 		}
 
-		// Insert pre-base elements before base
-		if (preBase.length > 0) {
-			infos.splice(base, 0, ...preBase);
-			i += preBase.length;
+		if (preBase.length) {
+			infos.copyWithin(i + preBase.length, i, write);
+			// Vowels go first in reverse order. Medial ra keeps input order.
+			let left = i,
+				right = i + preBase.length - 1;
+			for (let k = preBase.length - 1; k >= 0; k--) {
+				const glyph = preBase[k]!;
+				if (glyph.codepoint === 0x1031) infos[left++] = glyph;
+				else infos[right--] = glyph;
+			}
+			// Merge only the crossed span. Preserve later character clusters.
+			if (
+				clusterLevel === ClusterLevel.MonotoneCharacters ||
+				(stacked && clusterLevel === ClusterLevel.MonotoneGraphemes)
+			) {
+				let end =
+					clusterLevel === ClusterLevel.MonotoneCharacters ? lastMoved + 1 : j;
+				if (clusterLevel === ClusterLevel.MonotoneGraphemes) {
+					const tail = infos[end - 1]!.cluster;
+					if (tail !== info.cluster)
+						while (end < infos.length && infos[end]!.cluster === tail) end++;
+				}
+				for (let k = i; k < end; k++) {
+					const glyph = infos[k];
+					if (glyph) glyph.cluster = info.cluster;
+				}
+			}
+			preBase.length = 0;
 		}
-
-		i++;
+		i = j;
 	}
 }

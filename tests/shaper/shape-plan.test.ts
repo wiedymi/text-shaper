@@ -1,7 +1,9 @@
 import { describe, expect, test, beforeAll } from "bun:test";
+import { ArabicFeatureMask } from "../../src/shaper/complex/arabic.ts";
 import { Font } from "../../src/font/font.ts";
 import {
 	createShapePlan,
+	JoinerPolicy,
 	getOrCreateShapePlan,
 	type ShapeFeature,
 } from "../../src/shaper/shape-plan.ts";
@@ -120,6 +122,47 @@ describe("shape plan", () => {
 
 			expect(plan.script).toBe(tag("zzzz"));
 			expect(plan.direction).toBe("ltr");
+		});
+
+		test("shared lookups combine forms and preserve unconditional features", () => {
+			const script = {
+				defaultLangSys: {
+					requiredFeatureIndex: 0,
+					featureIndices: [1, 2, 3, 4],
+				},
+				langSysRecords: [],
+			};
+			const record = (name: string, lookupListIndices: number[]) => ({
+				featureTag: tag(name),
+				feature: { lookupListIndices },
+			});
+			const gsub = {
+				scriptList: { scripts: [{ scriptTag: tag("arab"), script }] },
+				featureList: {
+					features: [
+						record("isol", [2]),
+						record("init", [2, 0, 1]),
+						record("medi", [0, 1]),
+						record("liga", [1, 2]),
+						record("mark", [1]),
+					],
+				},
+				lookups: [{}, {}, {}],
+			};
+			const plan = createShapePlan(
+				{ gsub, gpos: null } as unknown as Font,
+				"arab",
+				null,
+				"rtl",
+			);
+			expect(plan.gsubLookups.map(({ lookup, ...entry }) => entry)).toEqual([
+				{
+					index: 0,
+					featureMask: ArabicFeatureMask.Init | ArabicFeatureMask.Medi,
+				},
+				{ index: 1, joinerPolicy: JoinerPolicy.Block },
+				{ index: 2, joinerPolicy: JoinerPolicy.Skip },
+			]);
 		});
 
 		test("includes nested lookup indices in the GSUB lookup map", () => {
@@ -288,10 +331,18 @@ describe("shape plan", () => {
 			const plan1 = getOrCreateShapePlan(font, "latn", null, "ltr");
 			const plan2 = getOrCreateShapePlan(font, "latn", "", "ltr");
 
-			// null creates fast path: "latn||ltr||"
-			// "" creates slow path: "latn||ltr||"
-			// So they should actually be the same due to how the key is generated
+			// Both forms select the default language system.
 			expect(plan1).toBe(plan2);
+		});
+
+		test("default script plans keep direction, language and variations separate", () => {
+			const plain = getOrCreateShapePlan(font, "deva", null, "ltr");
+			const rtl = getOrCreateShapePlan(font, "deva", null, "rtl");
+			expect(rtl).not.toBe(plain);
+			expect(getOrCreateShapePlan(font, "deva", "", "rtl", [], [])).toBe(rtl);
+			expect(getOrCreateShapePlan(font, "deva", "HIN ", "ltr")).not.toBe(plain);
+			expect(getOrCreateShapePlan(font, "deva", null, "ltr", [], [0])).not.toBe(plain);
+			expect(getOrCreateShapePlan(font, "deva", null, "ltr", [feature("liga", false)])).not.toBe(plain);
 		});
 
 		test("handles cache key with empty user features array", () => {
@@ -1047,4 +1098,46 @@ describe("shape plan", () => {
 			expect(indices.size).toBe(plan.gposLookups.length);
 		});
 	});
+});
+
+test("language plans stay distinct when a single cached plan becomes a map", () => {
+	const font = { gsub: null, gpos: null } as Font;
+	const get = (
+		script: string,
+		language: string | null,
+		direction: "ltr" | "rtl" = "ltr",
+	) => getOrCreateShapePlan(font, script, language, direction);
+	const first = get("latn", "ENG ");
+	expect(get("latn", "ENG ")).toBe(first);
+	expect(() => get("latn", "TOO LONG")).toThrow();
+	expect(get("latn", "ENG ")).toBe(first);
+
+	const plans = [
+		first,
+		get("latn", "ENG ", "rtl"),
+		get("latn", "ENG"),
+		get("latn", null),
+		get("latn", null, "rtl"),
+		get("latn", "|"),
+		get("+a:b", "-|,"),
+		get("+a:b", "-|,", "rtl"),
+		get("lat", "nENG"),
+		getOrCreateShapePlan(font, "latn", "ENG ", "ltr", [feature("kern", false)]),
+	];
+	expect(new Set(plans).size).toBe(plans.length);
+	expect(get("latn", "ENG ")).toBe(first);
+	expect(get("latn", "")).toBe(plans[3]!);
+	expect(get("+a:b", "-|,", "rtl")).toBe(plans[7]!);
+});
+
+test("reading the first plan does not change eviction order after promotion", () => {
+	const font = { gsub: null, gpos: null } as Font;
+	const get = (i: number) =>
+		getOrCreateShapePlan(font, "latn", String(i), "ltr");
+	const plans = Array.from({ length: 64 }, (_, i) => get(i));
+	expect(get(0)).toBe(plans[0]!);
+	get(64);
+	expect(get(1)).toBe(plans[1]!);
+	expect(get(0)).not.toBe(plans[0]!);
+	expect(get(1)).not.toBe(plans[1]!);
 });

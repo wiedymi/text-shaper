@@ -1,11 +1,37 @@
 import { describe, expect, test } from "bun:test";
-import { Reader } from "../../../src/font/binary/reader.ts";
+import { Reader, uint16At, uint32At } from "../../../src/font/binary/reader.ts";
 
 function createBuffer(...bytes: number[]): ArrayBuffer {
 	return new Uint8Array(bytes).buffer;
 }
 
 describe("Reader", () => {
+	test("absolute reads honor nested view bounds and preserve position", () => {
+		const view = new DataView(new ArrayBuffer(12), 1, 10);
+		view.setUint32(2, 0x12345678);
+		const reader = new Reader(view, 2, 4);
+		reader.seek(1);
+		expect(reader[uint32At](0)).toBe(0x12345678);
+		expect(reader[uint16At](2)).toBe(0x5678);
+		for (const offset of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+			expect(() => reader[uint16At](offset)).toThrow(RangeError);
+			expect(() => reader[uint32At](offset)).toThrow(RangeError);
+		}
+		expect(() => reader[uint16At](3)).toThrow("need 2 bytes, have 1");
+		expect(() => reader[uint32At](1)).toThrow("need 4 bytes, have 3");
+		expect(() => reader[uint32At](0x100000000)).toThrow();
+		expect(reader.offset).toBe(1);
+	});
+
+	test("absolute reads retain offsets beyond 16 bits", () => {
+		const view = new DataView(new ArrayBuffer(0x10005));
+		view.setUint32(0x10001, 0xfffe8001);
+		const reader = new Reader(view);
+		expect(reader[uint32At](0x10001)).toBe(0xfffe8001);
+		expect(reader[uint16At](0x10003)).toBe(0x8001);
+		expect(() => reader[uint16At](0x10004)).toThrow();
+	});
+
 	describe("constructor", () => {
 		test("creates reader from ArrayBuffer", () => {
 			const buffer = createBuffer(0x00, 0x01, 0x02, 0x03);
@@ -305,4 +331,183 @@ describe("Reader", () => {
 			expect(reader.offset).toBe(3);
 		});
 	});
+});
+
+test("slice offsets are relative to a nonzero DataView, including raw bytes", () => {
+	const bytes = new Uint8Array([0xaa, 0xbb, 0xcc, 0, 2, 0, 3, 0xdd, 0xee]);
+	const reader = new Reader(new DataView(bytes.buffer, 2, 5), 1);
+	expect(reader.uint16()).toBe(2);
+	const nested = reader.sliceFrom(1).slice(1, 2);
+	expect(nested.uint16()).toBe(3);
+	expect([...reader.bytes(2)]).toEqual([0, 3]);
+	expect(reader.remaining).toBe(0);
+});
+
+test("raw bytes cannot cross the end of a font table", () => {
+	const reader = new Reader(createBuffer(1, 2, 3, 4), 1, 2);
+	expect(() => reader.bytes(3)).toThrow();
+	expect(reader.offset).toBe(0);
+});
+
+test("numeric arrays check their entire span before consuming a table", () => {
+	for (const method of [
+		"uint8Array",
+		"uint16Array",
+		"int16Array",
+		"uint32Array",
+	] as const) {
+		const reader = new Reader(createBuffer(0, 1, 2, 3, 4, 5, 6, 7), 1, 3);
+		const count =
+			method === "uint8Array" ? 4 : method === "uint32Array" ? 1 : 2;
+		expect(() => reader[method](count)).toThrow();
+		expect(reader.offset).toBe(0);
+	}
+});
+
+test("invalid counts leave unaligned reads intact", () => {
+	const reader = new Reader(createBuffer(0, 0x80, 0, 0x7f, 0xff), 1);
+	for (const count of [-1, 0.5, NaN, Infinity]) {
+		expect(() => reader.uint16Array(count)).toThrow();
+		expect(reader.offset).toBe(0);
+	}
+	expect(reader.int16Array(2)).toEqual(new Int16Array([-32768, 32767]));
+	expect(reader.remaining).toBe(0);
+});
+
+test("scalar reads stop at the end of a nested table without advancing", () => {
+	const bytes = createBuffer(0, 1, 2, 3, 4, 5, 6, 7);
+	for (const [method, width] of [
+		["uint8", 1],
+		["int8", 1],
+		["uint16", 2],
+		["int16", 2],
+		["uint24", 3],
+		["uint32", 4],
+		["int32", 4],
+	] as const) {
+		const reader = new Reader(new DataView(bytes, 1)).slice(1, width - 1);
+		expect(() => reader[method]()).toThrow();
+		expect(reader.offset).toBe(0);
+	}
+});
+
+test("nested slices cannot escape the parent and failed probes restore position", () => {
+	const reader = new Reader(createBuffer(1, 2, 3, 4, 5, 6), 1, 3);
+	expect(() => reader.slice(1, 3).uint24()).toThrow();
+	expect(() => reader.sliceFrom(-1).uint8()).toThrow();
+	expect(() =>
+		reader.peek(() => {
+			reader.uint16();
+			return reader.uint16();
+		}),
+	).toThrow();
+	expect(reader.offset).toBe(0);
+	expect(() => reader.readAt(2, (r) => r.uint16())).toThrow();
+	expect(reader.offset).toBe(0);
+	expect(() => reader.readAt(-1, (r) => r.uint16Array(1))).toThrow();
+	expect(reader.offset).toBe(0);
+});
+
+test("signed and unsigned arrays agree with big-endian reads at odd offsets", () => {
+	const bytes = createBuffer(
+		7,
+		0xff,
+		0xff,
+		0xff,
+		0xff,
+		0x80,
+		0,
+		0,
+		0,
+		0x7f,
+		0xff,
+		0xff,
+		0xff,
+	);
+	const reader = new Reader(new DataView(bytes, 1));
+	expect([...reader.uint32Array(3)]).toEqual([
+		0xffffffff, 0x80000000, 0x7fffffff,
+	]);
+	reader.seek(0);
+	expect(reader.int32()).toBe(-1);
+	expect(reader.int32()).toBe(-2147483648);
+	expect(reader.uint32()).toBe(2147483647);
+	reader.seek(0);
+	expect([...reader.int16Array(6)]).toEqual([-1, -1, -32768, 0, 32767, -1]);
+});
+
+test("list reads check bounds and preserve all unsigned values", () => {
+	const r = new Reader(createBuffer(7, 0, 1, 0x80, 0, 0xff, 0xff), 1, 6);
+	expect(() => r.uint16List(4)).toThrow();
+	expect(r.uint16List(3)).toEqual([1, 32768, 65535]);
+	expect(r.remaining).toBe(0);
+});
+
+test("word arrays preserve signed bits, tails and slice boundaries", () => {
+	const bytes = new Uint8Array(2 * 129 + 5);
+	const data = new DataView(bytes.buffer, 1);
+	for (let i = 0; i < 129; i++) {
+		data.setUint16(2 + 2 * i, [0, 0xffff, 0x8000, 0x7fff, 0x1234, 0xfedc, 1, 0x8888][i % 8]!);
+	}
+	for (const count of [0, 1, 2, 7, 8, 9, 15, 16, 31, 63, 64, 65, 127, 128, 129]) {
+		for (const signed of [true, false]) {
+			const reader = new Reader(data, 2, count * 2);
+			const read = (n: number) => signed ? reader.int16Array(n) : reader.uint16Array(n);
+			expect(() => read(count + 1)).toThrow();
+			expect(reader.offset).toBe(0);
+			const values = read(count);
+			expect(values).toBeInstanceOf(signed ? Int16Array : Uint16Array);
+			expect([...values]).toEqual(Array.from({ length: count }, (_, i) =>
+				signed ? data.getInt16(2 + i * 2) : data.getUint16(2 + i * 2),
+			));
+			expect(reader.remaining).toBe(0);
+		}
+	}
+});
+
+test("explicit table lengths stay fixed when a font buffer grows", () => {
+	const bytes = new ArrayBuffer(4, { maxByteLength: 12 });
+	const view = new DataView(bytes, 1);
+	const root = new Reader(view);
+	const table = root.slice(1, 2);
+	const tail = table.sliceFrom(1);
+	const empty = new Reader(bytes, 4, 0);
+	bytes.resize(12);
+	new Uint8Array(bytes)[4] = 99;
+	expect(root.length).toBe(11);
+	expect(table.length).toBe(2);
+	expect(tail.length).toBe(1);
+	expect(() => empty.uint8()).toThrow();
+	expect(() => table.uint24()).toThrow();
+	expect(() => table.slice(1, 2)).toThrow();
+	expect(() => tail.uint16Array(1)).toThrow();
+	expect(() => tail.bytes(2)).toThrow();
+	expect(tail.offset).toBe(0);
+	expect(root.readAt(3, (r) => r.uint8())).toBe(99);
+});
+
+test("a truncated table can be read again after its buffer regrows", () => {
+	const bytes = new ArrayBuffer(8, { maxByteLength: 12 });
+	const table = new Reader(bytes, 2, 4);
+	const nested = table.sliceFrom(1);
+	bytes.resize(5);
+	expect(() => nested.uint8()).toThrow();
+	expect(nested.offset).toBe(0);
+	bytes.resize(10);
+	expect(nested.length).toBe(3);
+	expect(nested.uint24()).toBe(0);
+	expect(() => nested.uint8()).toThrow();
+});
+
+test("byte snapshots copy only the requested range of a nested view", () => {
+	const bytes = new Uint8Array([9, 8, 7, 6, 5, 4, 3]);
+	const reader = new Reader(new DataView(bytes.buffer, 1, 5)).slice(1, 3);
+	reader.skip(1);
+	const copy = reader.uint8Array(2);
+	expect(copy.buffer.byteLength).toBe(2);
+	expect(reader.remaining).toBe(0);
+	bytes[3] = 10;
+	expect([...copy]).toEqual([6, 5]);
+	copy[1] = 11;
+	expect(bytes[4]).toBe(5);
 });

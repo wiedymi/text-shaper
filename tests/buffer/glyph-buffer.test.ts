@@ -736,3 +736,67 @@ describe("GlyphBuffer", () => {
 		});
 	});
 });
+
+describe("deferred deletion across buffer edits", () => {
+	function sample() {
+		const buffer = new GlyphBuffer();
+		buffer.initFromInfos([1, 2, 3, 4].map((id) => createInfo(id, id - 1)));
+		for (let i = 0; i < buffer.length; i++) buffer.setAdvance(i, 10 * (i + 1));
+		return buffer;
+	}
+
+	test("removing a range moves later markers and clears removed ones", () => {
+		const buffer = sample();
+		buffer.markDeleted(1);
+		buffer.markDeleted(3);
+		buffer.removeRange(0, 2);
+		expect(buffer.isDeleted(1)).toBe(true);
+		buffer.removeRange(1, 2);
+		expect(buffer.hasPendingDeletions()).toBe(false);
+		buffer.compact();
+		expect(buffer.infos.map((g) => g.glyphId)).toEqual([3]);
+	});
+
+	test("removing a prefix preserves the identity of a later deleted glyph", () => {
+		const buffer = sample();
+		buffer.markDeleted(2);
+		buffer.removeRange(0, 1);
+		buffer.compact();
+		expect(buffer.infos.map((g) => g.glyphId)).toEqual([2, 4]);
+		expect(buffer.positions.map((p) => p.xAdvance)).toEqual([20, 40]);
+	});
+
+	test("both reversals keep markers aligned with glyphs and positions", () => {
+		const buffer = sample();
+		buffer.markDeleted(0);
+		buffer.reverseRange(0, 3);
+		expect(buffer.isDeleted(2)).toBe(true);
+		buffer.reverse();
+		expect(buffer.isDeleted(1)).toBe(true);
+		buffer.compact();
+		expect(buffer.infos.map((g) => g.glyphId)).toEqual([4, 2, 3]);
+		expect(buffer.positions.map((p) => p.xAdvance)).toEqual([40, 20, 30]);
+	});
+
+	test("reinitializing from infos drops old deletion markers", () => {
+		const buffer = sample();
+		buffer.markDeleted(0);
+		buffer.initFromInfos([createInfo(5, 0)]);
+		buffer.compact();
+		expect(buffer.infos[0]?.glyphId).toBe(5);
+	});
+
+	test("invalid indices do not queue a deletion", () => {
+		const buffer = sample();
+		for (const index of [-1, 0.5, 4, NaN, Infinity]) buffer.markDeleted(index);
+		expect(buffer.hasPendingDeletions()).toBe(false);
+	});
+
+	test("marker positions follow splice when inserting before the last glyph", () => {
+		const buffer = sample();
+		buffer.markDeleted(1);
+		buffer.insertGlyph(-1, createInfo(5, 4), createPosition(50));
+		buffer.compact();
+		expect(buffer.infos.map((g) => g.glyphId)).toEqual([1, 3, 5, 4]);
+	});
+});

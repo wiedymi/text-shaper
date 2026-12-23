@@ -2,9 +2,14 @@ import {
 	type ClassDef,
 	parseClassDefAt,
 } from "../../layout/structures/class-def.ts";
+import {
+	type Coverage,
+	parseCoverage,
+} from "../../layout/structures/coverage.ts";
 import type { GlyphId, uint16 } from "../../types.ts";
 import { GlyphClass } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
+import { type ItemVariationStore, parseItemVariationStore } from "./hvar.ts";
 
 /** Attach point for a glyph */
 export interface AttachPoint {
@@ -16,8 +21,12 @@ export interface LigatureCaret {
 	caretValues: number[];
 }
 
+/** Internal access to a parsed filter for the duration of one lookup. */
+export const markSetCoverage = Symbol("markSetCoverage");
+
 /** Mark glyph sets */
 export interface MarkGlyphSets {
+	[markSetCoverage]?(index: number): Coverage | undefined;
 	/** Check if glyph is in mark set */
 	has(setIndex: number, glyphId: GlyphId): boolean;
 }
@@ -40,6 +49,8 @@ export interface GdefTable {
 
 	/** Mark glyph sets (version 1.2+) */
 	markGlyphSets: MarkGlyphSets | null;
+	/** Shared variation data for GPOS value records (version 1.3+). */
+	readonly itemVariationStore?: ItemVariationStore | null;
 }
 
 export function parseGdef(reader: Reader): GdefTable {
@@ -56,40 +67,75 @@ export function parseGdef(reader: Reader): GdefTable {
 		markGlyphSetsDefOffset = reader.offset16();
 	}
 
+	const storeOffset =
+		majorVersion === 1 && minorVersion >= 3 && reader.hasRemaining(4)
+			? reader.offset32()
+			: 0;
+
 	// Parse glyph class definitions
 	const glyphClassDef = parseClassDefAt(reader, glyphClassDefOffset);
 
-	// Parse attachment list (optional)
-	let attachList: Map<GlyphId, AttachPoint> | null = null;
-	if (attachListOffset !== 0) {
-		attachList = parseAttachList(reader.sliceFrom(attachListOffset));
-	}
-
-	// Parse ligature caret list (optional)
-	let ligCaretList: Map<GlyphId, LigatureCaret> | null = null;
-	if (ligCaretListOffset !== 0) {
-		ligCaretList = parseLigCaretList(reader.sliceFrom(ligCaretListOffset));
-	}
+	// Shaping uses glyph classes. Editors can request attachment points and
+	// caret positions separately without decoding both lists on every load.
+	let attachList: GdefTable["attachList"] | undefined;
+	let ligCaretList: GdefTable["ligCaretList"] | undefined;
 
 	// Parse mark attachment class definitions
 	const markAttachClassDef = parseClassDefAt(reader, markAttachClassDefOffset);
 
-	// Parse mark glyph sets (version 1.2+)
-	let markGlyphSets: MarkGlyphSets | null = null;
-	if (markGlyphSetsDefOffset !== 0) {
-		markGlyphSets = parseMarkGlyphSets(
-			reader.sliceFrom(markGlyphSetsDefOffset),
-		);
-	}
+	// A font may define many mark sets even if no active lookup filters marks.
+	// Keep the public field writable and only retain a successfully parsed table.
+	const markGlyphSets = markGlyphSetsDefOffset
+		? deferredMarkSets(reader, markGlyphSetsDefOffset)
+		: null;
 
-	return {
+	const table: GdefTable = {
 		version: { major: majorVersion, minor: minorVersion },
 		glyphClassDef,
-		attachList,
-		ligCaretList,
+		get attachList() {
+			if (attachList === undefined)
+				attachList = attachListOffset
+					? parseAttachList(reader.sliceFrom(attachListOffset))
+					: null;
+			return attachList;
+		},
+		set attachList(value) {
+			attachList = value;
+		},
+		get ligCaretList() {
+			if (ligCaretList === undefined)
+				ligCaretList = ligCaretListOffset
+					? parseLigCaretList(reader.sliceFrom(ligCaretListOffset))
+					: null;
+			return ligCaretList;
+		},
+		set ligCaretList(value) {
+			ligCaretList = value;
+		},
 		markAttachClassDef,
 		markGlyphSets,
 	};
+	if (storeOffset >= 18 && storeOffset + 8 <= reader.length) {
+		let store: ItemVariationStore | null | undefined;
+		Object.defineProperty(table, "itemVariationStore", {
+			get() {
+				if (store === undefined) {
+					try {
+						const data = reader.sliceFrom(storeOffset);
+						store =
+							data.peek(() => data.uint16()) === 1
+								? parseItemVariationStore(data)
+								: null;
+					} catch {
+						// Ignore malformed optional deltas and retain the base positioning.
+						store = null;
+					}
+				}
+				return store;
+			},
+		});
+	}
+	return table;
 }
 
 export function parseAttachList(reader: Reader): Map<GlyphId, AttachPoint> {
@@ -205,44 +251,47 @@ export function parseLigCaretList(reader: Reader): Map<GlyphId, LigatureCaret> {
 	return result;
 }
 
-export function parseMarkGlyphSets(reader: Reader): MarkGlyphSets {
+function deferredMarkSets(reader: Reader, offset: number): MarkGlyphSets {
+	let sets: (Coverage | undefined)[] | undefined;
+	function coverage(index: number) {
+		sets ??= readMarkSets(reader.sliceFrom(offset));
+		return sets[index];
+	}
+	function has(index: number, id: GlyphId) {
+		return coverage(index)?.covers(id) ?? false;
+	}
+	return {
+		has,
+		[markSetCoverage](index) {
+			// A caller can override membership on a parsed font.
+			return this.has === has ? coverage(index) : undefined;
+		},
+	};
+}
+
+function readMarkSets(reader: Reader) {
 	const _format = reader.uint16();
 	const markSetCount = reader.uint16();
 
-	// Read coverage offsets
-	const coverageOffsets = reader.uint32Array(markSetCount);
-
-	// Parse each mark set coverage
-	const markSets: Set<GlyphId>[] = [];
-	for (let i = 0; i < coverageOffsets.length; i++) {
-		const offset = coverageOffsets[i]!;
-		const coverageReader = reader.sliceFrom(offset);
-		const coverageFormat = coverageReader.uint16();
-
-		const glyphSet = new Set<GlyphId>();
-		if (coverageFormat === 1) {
-			const count = coverageReader.uint16();
-			for (let j = 0; j < count; j++) {
-				glyphSet.add(coverageReader.uint16());
-			}
-		} else if (coverageFormat === 2) {
-			const rangeCount = coverageReader.uint16();
-			for (let j = 0; j < rangeCount; j++) {
-				const start = coverageReader.uint16();
-				const end = coverageReader.uint16();
-				coverageReader.skip(2);
-				for (let g = start; g <= end; g++) {
-					glyphSet.add(g);
-				}
-			}
-		}
-		markSets.push(glyphSet);
+	// Keep long ranges compact. In particular, do not expand a single
+	// coverage range into up to 65,536 hash set entries.
+	reader.ensureRemaining(markSetCount * 4);
+	const markSets = new Array<Coverage | undefined>(markSetCount);
+	for (let i = 0; i < markSetCount; i++) {
+		const table = reader.sliceFrom(reader.uint32());
+		table.ensureRemaining(2);
+		const format = table.peek(() => table.uint16());
+		if (format === 1 || format === 2) markSets[i] = parseCoverage(table);
 	}
 
+	return markSets;
+}
+
+export function parseMarkGlyphSets(reader: Reader): MarkGlyphSets {
+	const markSets = readMarkSets(reader);
 	return {
 		has(setIndex: number, glyphId: GlyphId): boolean {
-			const set = markSets[setIndex];
-			return set ? set.has(glyphId) : false;
+			return markSets[setIndex]?.covers(glyphId) ?? false;
 		},
 	};
 }

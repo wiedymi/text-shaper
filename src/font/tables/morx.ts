@@ -301,12 +301,54 @@ function parseContextualSubtable(
 	};
 }
 
+// A state table gives offsets, not counts. Regions can occur in any
+// order. Each one ends at the next higher offset or the subtable end.
+function stateRegions(reader: Reader, ...offsets: number[]) {
+	return (start: number) => {
+		let end = reader.length;
+		for (const offset of offsets)
+			if (offset > start && offset < end) end = offset;
+		return reader.slice(Math.min(start, end), Math.max(0, end - start));
+	};
+}
+
+// Read complete rows only. An invalid index must never select data in
+// a neighboring region. Repeated indices share a decoded entry.
+function readStates<T>(
+	states: Reader,
+	entries: Reader,
+	classes: number,
+	stride: number,
+	read: (r: Reader) => T,
+	fallback: T,
+): T[][] {
+	const rows: T[][] = [];
+	const cache: T[] = [];
+	while (classes > 0 && states.hasRemaining(2 * classes)) {
+		const row: T[] = new Array(classes);
+		for (let i = 0; i < classes; i++) {
+			const index = states.uint16();
+			const offset = index * stride;
+			if (offset + stride > entries.length) {
+				row[i] = fallback;
+				continue;
+			}
+			if (!cache[index]) {
+				entries.seek(offset);
+				cache[index] = read(entries);
+			}
+			row[i] = cache[index]!;
+		}
+		rows.push(row);
+	}
+	return rows;
+}
+
 function parseLigatureSubtable(
 	reader: Reader,
 	coverage: MorxCoverage,
 	subFeatureFlags: uint32,
 ): MorxLigatureSubtable {
-	const stateTableOffset = reader.offset;
 	const nClasses = reader.uint32();
 	const classTableOffset = reader.offset32();
 	const stateArrayOffset = reader.offset32();
@@ -315,75 +357,27 @@ function parseLigatureSubtable(
 	const componentsOffset = reader.offset32();
 	const ligaturesOffset = reader.offset32();
 
-	// The header gives no element counts; each region runs to the nearest
-	// following region (they are not guaranteed to be emitted in order), or
-	// to the end of the subtable.
-	const tableLength = reader.length - stateTableOffset;
-	const regionEnd = (start: number): number => {
-		let end = tableLength;
-		for (const offset of [
-			classTableOffset,
-			stateArrayOffset,
-			entryTableOffset,
-			ligatureActionsOffset,
-			componentsOffset,
-			ligaturesOffset,
-		]) {
-			if (offset > start && offset < end) end = offset;
-		}
-		return end;
-	};
-	const regionReader = (start: number): Reader => {
-		const boundedStart = Math.min(start, tableLength);
-		const boundedEnd = Math.max(
-			boundedStart,
-			Math.min(regionEnd(start), tableLength),
-		);
-		return reader.slice(
-			stateTableOffset + boundedStart,
-			boundedEnd - boundedStart,
-		);
-	};
-
-	// Format 0 has no embedded count, so the class lookup must not be allowed
-	// to consume the adjacent state, entry, or action regions.
+	const regionReader = stateRegions(
+		reader,
+		classTableOffset,
+		stateArrayOffset,
+		entryTableOffset,
+		ligatureActionsOffset,
+		componentsOffset,
+		ligaturesOffset,
+	);
 	const classTable = parseClassTable(regionReader(classTableOffset));
-
-	// State array: rows of nClasses uint16 entry indices
-	const stateArrayReader = regionReader(stateArrayOffset);
-	const stateCount =
-		nClasses > 0 ? Math.floor(stateArrayReader.length / (2 * nClasses)) : 0;
-	const rawStates: number[][] = [];
-	let maxEntryIndex = -1;
-	for (let s = 0; s < stateCount; s++) {
-		const row: number[] = new Array(nClasses);
-		for (let c = 0; c < nClasses; c++) {
-			const entryIndex = stateArrayReader.uint16();
-			row[c] = entryIndex;
-			if (entryIndex > maxEntryIndex) maxEntryIndex = entryIndex;
-		}
-		rawStates.push(row);
-	}
-
-	// Entry table: {newState, flags, ligActionIndex}, sized by the highest
-	// entry index the state array references
-	const entryReader = regionReader(entryTableOffset);
-	const entries: LigatureEntry[] = [];
-	for (let e = 0; e <= maxEntryIndex && entryReader.hasRemaining(6); e++) {
-		entries.push({
-			newState: entryReader.uint16(),
-			flags: entryReader.uint16(),
-			ligActionIndex: entryReader.uint16(),
-		});
-	}
-
-	const fallbackEntry: LigatureEntry = {
-		newState: 0,
-		flags: 0,
-		ligActionIndex: 0,
-	};
-	const stateArray: LigatureEntry[][] = rawStates.map((row) =>
-		row.map((entryIndex) => entries[entryIndex] ?? fallbackEntry),
+	const stateArray = readStates<LigatureEntry>(
+		regionReader(stateArrayOffset),
+		regionReader(entryTableOffset),
+		nClasses,
+		6,
+		(r) => ({
+			newState: r.uint16(),
+			flags: r.uint16(),
+			ligActionIndex: r.uint16(),
+		}),
+		{ newState: 0, flags: 0, ligActionIndex: 0 },
 	);
 
 	const ligatureActions: uint32[] = [];
@@ -424,47 +418,26 @@ function parseRearrangementSubtable(
 	coverage: MorxCoverage,
 	subFeatureFlags: uint32,
 ): MorxRearrangementSubtable {
-	const stateTableOffset = reader.offset;
 	const nClasses = reader.uint32();
 	const classTableOffset = reader.offset32();
 	const stateArrayOffset = reader.offset32();
 	const entryTableOffset = reader.offset32();
 
-	// Parse class table
-	const classTable = parseClassTable(
-		reader.sliceFrom(stateTableOffset + classTableOffset),
+	const regionReader = stateRegions(
+		reader,
+		classTableOffset,
+		stateArrayOffset,
+		entryTableOffset,
 	);
-
-	// Parse state array
-	const stateArrayReader = reader.sliceFrom(
-		stateTableOffset + stateArrayOffset,
+	const classTable = parseClassTable(regionReader(classTableOffset));
+	const stateArray = readStates<RearrangementEntry>(
+		regionReader(stateArrayOffset),
+		regionReader(entryTableOffset),
+		nClasses,
+		4,
+		(r) => ({ newState: r.uint16(), flags: r.uint16() }),
+		{ newState: 0, flags: 0 },
 	);
-	const entryReader = reader.sliceFrom(stateTableOffset + entryTableOffset);
-
-	// Parse entries (each entry is 4 bytes: newState uint16, flags uint16)
-	const entries: RearrangementEntry[] = [];
-	const entryCount = 256; // Reasonable max
-	for (let i = 0; i < entryCount; i++) {
-		entries.push({
-			newState: entryReader.uint16(),
-			flags: entryReader.uint16(),
-		});
-	}
-
-	// Build state array
-	const stateArray: RearrangementEntry[][] = [];
-	const stateCount = Math.min(
-		256,
-		Math.ceil((entryTableOffset - stateArrayOffset) / (nClasses * 2)),
-	);
-	for (let s = 0; s < stateCount; s++) {
-		const row: RearrangementEntry[] = [];
-		for (let c = 0; c < nClasses; c++) {
-			const entryIndex = stateArrayReader.uint16();
-			row.push(entries[entryIndex] ?? { newState: 0, flags: 0 });
-		}
-		stateArray.push(row);
-	}
 
 	return {
 		type: MorxSubtableType.Rearrangement,
@@ -483,70 +456,42 @@ function parseInsertionSubtable(
 	coverage: MorxCoverage,
 	subFeatureFlags: uint32,
 ): MorxInsertionSubtable {
-	const stateTableOffset = reader.offset;
 	const nClasses = reader.uint32();
 	const classTableOffset = reader.offset32();
 	const stateArrayOffset = reader.offset32();
 	const entryTableOffset = reader.offset32();
 	const insertionActionOffset = reader.offset32();
 
-	// Parse class table
-	const classTable = parseClassTable(
-		reader.sliceFrom(stateTableOffset + classTableOffset),
+	const regionReader = stateRegions(
+		reader,
+		classTableOffset,
+		stateArrayOffset,
+		entryTableOffset,
+		insertionActionOffset,
 	);
-
-	// Parse insertion glyphs array
-	const insertionReader = reader.sliceFrom(
-		stateTableOffset + insertionActionOffset,
+	const classTable = parseClassTable(regionReader(classTableOffset));
+	const stateArray = readStates<InsertionEntry>(
+		regionReader(stateArrayOffset),
+		regionReader(entryTableOffset),
+		nClasses,
+		8,
+		(r) => ({
+			newState: r.uint16(),
+			flags: r.uint16(),
+			currentInsertIndex: r.uint16(),
+			markedInsertIndex: r.uint16(),
+		}),
+		{
+			newState: 0,
+			flags: 0,
+			currentInsertIndex: 0xffff,
+			markedInsertIndex: 0xffff,
+		},
 	);
+	const insertionReader = regionReader(insertionActionOffset);
 	const insertionGlyphs: GlyphId[] = [];
-	// Read a reasonable number of insertion glyphs
-	const maxInsertionGlyphs = 1024;
-	for (let i = 0; i < maxInsertionGlyphs; i++) {
-		try {
-			insertionGlyphs.push(insertionReader.uint16());
-		} catch {
-			break;
-		}
-	}
-
-	// Parse entries
-	const entryReader = reader.sliceFrom(stateTableOffset + entryTableOffset);
-	const entries: InsertionEntry[] = [];
-	const entryCount = 256;
-	for (let i = 0; i < entryCount; i++) {
-		entries.push({
-			newState: entryReader.uint16(),
-			flags: entryReader.uint16(),
-			currentInsertIndex: entryReader.uint16(),
-			markedInsertIndex: entryReader.uint16(),
-		});
-	}
-
-	// Build state array
-	const stateArrayReader = reader.sliceFrom(
-		stateTableOffset + stateArrayOffset,
-	);
-	const stateArray: InsertionEntry[][] = [];
-	const stateCount = Math.min(
-		256,
-		Math.ceil((entryTableOffset - stateArrayOffset) / (nClasses * 2)),
-	);
-	for (let s = 0; s < stateCount; s++) {
-		const row: InsertionEntry[] = [];
-		for (let c = 0; c < nClasses; c++) {
-			const entryIndex = stateArrayReader.uint16();
-			row.push(
-				entries[entryIndex] ?? {
-					newState: 0,
-					flags: 0,
-					currentInsertIndex: 0xffff,
-					markedInsertIndex: 0xffff,
-				},
-			);
-		}
-		stateArray.push(row);
-	}
+	while (insertionReader.hasRemaining(2))
+		insertionGlyphs.push(insertionReader.uint16());
 
 	return {
 		type: MorxSubtableType.Insertion,

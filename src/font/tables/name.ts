@@ -76,49 +76,26 @@ export function parseName(reader: Reader): NameTable {
 	const count = reader.uint16();
 	const stringOffset = reader.uint16();
 
+	// Validate the complete record list before decoding any string.
+	if (count * 12 > reader.remaining)
+		throw new RangeError("Read outside font table");
 	const records: NameRecord[] = [];
 
-	// Parse name records
-	const recordData: Array<{
-		platformId: uint16;
-		encodingId: uint16;
-		languageId: uint16;
-		nameId: uint16;
-		length: uint16;
-		offset: uint16;
-	}> = [];
-
 	for (let i = 0; i < count; i++) {
-		recordData.push({
-			platformId: reader.uint16(),
-			encodingId: reader.uint16(),
-			languageId: reader.uint16(),
-			nameId: reader.uint16(),
-			length: reader.uint16(),
-			offset: reader.uint16(),
-		});
-	}
-
-	// Decode strings
-	for (let i = 0; i < recordData.length; i++) {
-		const rd = recordData[i]!;
-		const strReader = reader.sliceFrom(stringOffset + rd.offset);
+		const platformId = reader.uint16();
+		const encodingId = reader.uint16();
+		const languageId = reader.uint16();
+		const nameId = reader.uint16();
+		const length = reader.uint16();
+		const offset = reader.uint16();
 		const value = decodeNameString(
-			strReader,
-			rd.length,
-			rd.platformId,
-			rd.encodingId,
+			reader.sliceFrom(stringOffset + offset),
+			length,
+			platformId,
+			encodingId,
 		);
-
-		if (value !== null) {
-			records.push({
-				platformId: rd.platformId,
-				encodingId: rd.encodingId,
-				languageId: rd.languageId,
-				nameId: rd.nameId,
-				value,
-			});
-		}
+		if (value !== null)
+			records.push({ platformId, encodingId, languageId, nameId, value });
 	}
 
 	return { format, records };
@@ -137,13 +114,9 @@ function decodeNameString(
 		(platformId === PlatformId.Windows &&
 			(encodingId === 1 || encodingId === 10))
 	) {
-		// UTF-16BE
-		const chars: string[] = [];
-		for (let i = 0; i < length; i += 2) {
-			const code = reader.uint16();
-			chars.push(String.fromCharCode(code));
-		}
-		return chars.join("");
+		// A partial code unit must not borrow the next string's first byte.
+		if (length & 1) return null;
+		return reader.utf16be(length);
 	}
 
 	// Macintosh Roman (basic ASCII-compatible)

@@ -19,12 +19,17 @@ export function compareSpeed(ours: number, theirs: number) {
 	return { rates, winner, lead } as const;
 }
 
-export const comparisons = {
-	shaping: data.shaping.flatMap((row) =>
+function shapingRows(rows: typeof data.shaping | typeof data.firstUse) {
+	return rows.flatMap((row) =>
 		row.status === "match" && row.theirs && !row.missing.length
 			? [{ label: row.name, ...compareSpeed(row.ours.p50, row.theirs.p50) }]
 			: [],
-	),
+	);
+}
+
+export const comparisons = {
+	shaping: shapingRows(data.shaping),
+	firstUse: shapingRows(data.firstUse),
 	segmentation: data.segmentation.flatMap((row) =>
 		row.theirs && row.count === row.referenceCount
 			? [{ label: row.text, ...compareSpeed(row.ours.p50, row.theirs.p50) }]

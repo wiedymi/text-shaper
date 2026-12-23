@@ -4,12 +4,17 @@ import { GlyphBuffer } from "../../src/buffer/glyph-buffer.ts";
 import { UnicodeBuffer } from "../../src/buffer/unicode-buffer.ts";
 import { Font } from "../../src/font/font.ts";
 import type { CmapTable } from "../../src/font/tables/cmap.ts";
-import { releaseBuffer, shape } from "../../src/shaper/shaper.ts";
+import { releaseBuffer, shape, shapeInto } from "../../src/shaper/shaper.ts";
 import {
 	applyVariationSelectors,
 	hideVariationSelectors,
 } from "../../src/shaper/variation-selectors.ts";
-import type { GlyphInfo, GlyphPosition } from "../../src/types.ts";
+import {
+	BufferFlags,
+	ClusterLevel,
+	type GlyphInfo,
+	type GlyphPosition,
+} from "../../src/types.ts";
 
 const INTER_PATH = "tests/fixtures/Inter-Regular.woff2";
 const ARIAL_PATH = "/System/Library/Fonts/Supplemental/Arial.ttf";
@@ -105,6 +110,56 @@ describe("variation selectors and positioning", () => {
 
 	beforeAll(async () => {
 		font = await Font.fromFile(INTER_PATH);
+	});
+
+	test("leading selectors have no base and take no space in fresh or reused runs", () => {
+		const reused = new GlyphBuffer();
+		const space = font.glyphId(0x20);
+		for (const text of ["\ufe0f", "\u{e0100}A", "\ufe0f\ufe00A\ufe0f", "A"]) {
+			const input = new UnicodeBuffer().addStr(text, 7);
+			const fresh = shape(font, input);
+			shapeInto(font, input, reused);
+			expect(reused.infos).toEqual(fresh.infos);
+			expect(reused.positions).toEqual(fresh.positions);
+			const base = input.codepoints.indexOf(0x41);
+			const leading = base < 0 ? input.length : base;
+			expect(fresh.length).toBe(leading + Number(base >= 0));
+			for (let i = 0; i < leading; i++) {
+				expect(fresh.infos[i]!.glyphId).toBe(space);
+				expect(fresh.infos[i]!.cluster).toBe(7);
+				expect(fresh.positions[i]!.xAdvance).toBe(0);
+			}
+			if (base >= 0) {
+				expect(fresh.infos[base]!.cluster).toBe(7 + base);
+				expect(fresh.positions[base]!.xAdvance).toBe(
+					font.advanceWidth(font.glyphId(0x41)),
+				);
+			}
+		}
+	});
+
+	test("leading selectors respect character clusters and ignorable flags", () => {
+		const input = new UnicodeBuffer()
+			.addStr("\ufe00\ufe0fA")
+			.setClusterLevel(ClusterLevel.Characters);
+		expect(shape(font, input).clusters()).toEqual([0, 1, 2]);
+		input.setFlags(BufferFlags.RemoveDefaultIgnorables);
+		expect(shape(font, input).clusters()).toEqual([2]);
+		input.setFlags(BufferFlags.PreserveDefaultIgnorables);
+		expect(shape(font, input).glyphIds()).toEqual(
+			input.codepoints.map((cp) => font.glyphId(cp)),
+		);
+	});
+
+	test("reused runs honor custom glyph mappings after a cached run", async () => {
+		const other = await Font.fromFile(INTER_PATH);
+		const input = new UnicodeBuffer().addStr("AB".repeat(12));
+		const out = new GlyphBuffer();
+		shapeInto(other, input, out);
+		const mapped = other.glyphId(0x43);
+		other.glyphId = () => mapped;
+		shapeInto(other, input, out);
+		expect(out.glyphIds()).toEqual(Array(input.length).fill(mapped));
 	});
 
 	test("a selector does not interrupt adjacent pair positioning", () => {

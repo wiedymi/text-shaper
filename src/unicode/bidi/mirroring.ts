@@ -4,31 +4,54 @@
  */
 
 import data from "./mirroring.gen.ts";
-import { parseCharacterMap } from "./parse-character-map.ts";
+import { forEachCharacterPair } from "./parse-character-map.ts";
 
-let mirrorMap: Map<string, string> | null = null;
+// The generated pairs are all in the BMP. Give each populated block
+// of 64 characters a page and share the zero page for all empty blocks.
+const pageShift = 6;
+const pageSize = 1 << pageShift;
+let mirrors: ReturnType<typeof buildMirrors> | undefined;
 
-function parse(): void {
-	if (!mirrorMap) {
-		const { map, reverseMap } = parseCharacterMap(data, true);
-		// Combine both maps into one
-		if (reverseMap) {
-			reverseMap.forEach((value, key) => {
-				map.set(key, value);
-			});
-		}
-		mirrorMap = map;
+function buildMirrors() {
+	const pages = new Uint16Array(0x10000 >>> pageShift);
+	let pageCount = 1;
+	const pairs: number[] = [];
+	forEachCharacterPair(data, (a, b) => {
+		if (!pages[a >>> pageShift]) pages[a >>> pageShift] = pageCount++;
+		if (!pages[b >>> pageShift]) pages[b >>> pageShift] = pageCount++;
+		pairs.push(a, b);
+	});
+	const values = new Uint16Array(pageCount * pageSize);
+	function index(cp: number): number {
+		return (pages[cp >>> pageShift]! << pageShift) | (cp & (pageSize - 1));
 	}
+	for (let i = 0; i < pairs.length; i += 2) {
+		const a = pairs[i]!,
+			b = pairs[i + 1]!;
+		values[index(a)] = b;
+		values[index(b)] = a;
+	}
+	return function lookup(cp: number): number {
+		if ((cp & 0xffff) !== cp) {
+			// Validate out-of-range and fractional input as String.fromCodePoint does.
+			String.fromCodePoint(cp);
+			return cp;
+		}
+		return values[index(cp)]! || cp;
+	};
 }
 
-/**
- * Get the mirrored version of a character for BiDi display
- * @param char Character to mirror
- * @returns Mirrored character, or null if character has no mirror
- */
+export function mirrorLookup() {
+	mirrors ??= buildMirrors();
+	return mirrors;
+}
+
+/** Get the mirror of a single character, or null when none exists. */
 export function getMirroredCharacter(char: string): string | null {
-	parse();
-	return mirrorMap?.get(char) || null;
+	if (char?.length !== 1) return null;
+	const cp = char.charCodeAt(0);
+	const mirror = mirrorLookup()(cp);
+	return mirror === cp ? null : String.fromCharCode(mirror);
 }
 
 /**

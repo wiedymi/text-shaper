@@ -893,6 +893,7 @@ export {
 // Shaper
 export {
 	type FontLike,
+	MarkRounding,
 	type ShapeOptions,
 	shape,
 	shapeInto,
@@ -962,6 +963,9 @@ export {
 	GraphemeBreakProperty,
 	getGraphemeBreakProperty,
 	getWordBreakProperty,
+	findUnicodeWordBoundaries,
+	splitUnicodeWords,
+	getUnicodeWordBreakProperty,
 	splitGraphemes,
 	splitWords,
 	WordBreakProperty,

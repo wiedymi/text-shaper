@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { Reader } from "../../../src/font/binary/reader.ts";
 import { parseCoverage } from "../../../src/layout/structures/coverage.ts";
-import { SetDigest, createLookupDigest } from "../../../src/layout/structures/set-digest.ts";
+import { SetDigest, addCoverageRange, createLookupDigest } from "../../../src/layout/structures/set-digest.ts";
 
 function createBuffer(...bytes: number[]): ArrayBuffer {
 	return new Uint8Array(bytes).buffer;
@@ -465,4 +465,22 @@ describe("SetDigest edge cases", () => {
 		expect(digest.mayHave(5)).toBe(true);
 		expect(digest.mayHave(1000)).toBe(true);
 	});
+});
+
+test("coverage intervals match individual additions across mask and slot boundaries", () => {
+	for (const wide of [false, true]) {
+		for (const start of [0, 1, 15, 31, 32, 511, 1023, 16383, 65535]) {
+			for (const length of [1, 4, 5, 31, 32, 33, 512, 1000, 1023, 1024, 1025, 65536]) {
+				const last = Math.min(start + length - 1, 65535);
+				const actual = new SetDigest(wide);
+				const expected = new SetDigest(wide);
+				actual.add(42);
+				expected.add(42);
+				actual[addCoverageRange](start, last);
+				for (let g = start; g <= last; g++) expected.add(g);
+				expect(actual.getMasks()).toEqual(expected.getMasks());
+				expect(actual.glyphSlots).toEqual(expected.glyphSlots);
+			}
+		}
+	}
 });

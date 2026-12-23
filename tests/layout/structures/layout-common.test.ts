@@ -5,15 +5,168 @@ import {
 	LookupFlag,
 	parseScriptList,
 	parseFeatureList,
+	parseFeature,
+	parseLookupHeader,
+	parseLookupRecords,
 	parseLookupHeaders,
 	findScript,
 	findLangSys,
 	getFeature,
+	parseLayoutTable,
+	selectedFeature,
+	preferredScript,
 } from "../../../src/layout/structures/layout-common.ts";
 
 function createBuffer(...bytes: number[]): ArrayBuffer {
 	return new Uint8Array(bytes).buffer;
 }
+
+test("script priority preserves the first duplicate in file order", () => {
+	const scripts = [4, 3, 3, 2, 1].map((scriptTag) => ({
+		scriptTag,
+		script: { defaultLangSys: null, langSysRecords: [] },
+	}));
+	const list = { scripts };
+	expect(preferredScript(list, 1, 2, 3, 4)).toBe(scripts[4]!.script);
+	expect(preferredScript(list, 9, 2, 3, 4)).toBe(scripts[3]!.script);
+	expect(preferredScript(list, 9, undefined, 3, 4)).toBe(scripts[1]!.script);
+	expect(preferredScript(list, 9, 8, 7, 4)).toBe(scripts[0]!.script);
+	expect(findScript(list, 9)).toBeNull();
+});
+
+test("a better script wins without decoding an earlier broken fallback", () => {
+	// Empty feature and lookup lists at 10. Script list at 12.
+	const reader = new Reader(createBuffer(
+		0, 1, 0, 0, 0, 12, 0, 10, 0, 10, 0, 0,
+		0, 2, 0, 0, 0, 3, 255, 255, 0, 0, 0, 2, 0, 14,
+		0, 0, 0, 0,
+	));
+	const list = parseLayoutTable(reader, () => null).scriptList;
+	const first = preferredScript(list, 1, 2, 3, 4);
+	expect(first).toEqual({ defaultLangSys: null, langSysRecords: [] });
+	expect(findScript(list, 2)).toBe(first);
+	expect(() => preferredScript(list, 1, undefined, 3, 4)).toThrow();
+});
+
+function oneFeature(count: number) {
+	// Empty script and lookup lists at 10. Feature list at 12.
+	const reader = new Reader(createBuffer(
+		0, 1, 0, 0, 0, 10, 0, 12, 0, 10, 0, 0,
+		0, 1, 0x6c, 0x69, 0x67, 0x61, 0, 8,
+		0, 0, 0, count, 0, 7,
+	));
+	return parseLayoutTable(reader, () => null).featureList;
+}
+
+test("a disabled feature can be enabled later and retains public edits", () => {
+	const list = oneFeature(1);
+	const enabled = new Set<number>();
+	expect(selectedFeature(list, 0, enabled)).toBeNull();
+	enabled.add(0x6c696761);
+	const record = selectedFeature(list, 0, enabled)!;
+	expect(record.feature.lookupListIndices).toEqual([7]);
+	expect(getFeature(list, 0)).toBe(record);
+	record.featureTag = 0x6d61726b;
+	expect(selectedFeature(list, 0, enabled)).toBeNull();
+	enabled.add(record.featureTag);
+	expect(selectedFeature(list, 0, enabled)).toBe(record);
+	expect(list.features[0]).toBe(record);
+	expect(selectedFeature(list, 0, enabled)).toBe(record);
+});
+
+test("disabled features still validate the entire list of lookup indices", () => {
+	const list = oneFeature(2);
+	expect(() => selectedFeature(list, 0, new Set())).toThrow("need 4 bytes, have 2");
+	expect(() => getFeature(list, 0)).toThrow("need 4 bytes, have 2");
+});
+
+test("a partial feature header leaves the reader at its start", () => {
+	const reader = new Reader(createBuffer(0, 0xff, 0xfe, 0, 0), 1, 3);
+	expect(() => parseFeature(reader)).toThrow();
+	expect(reader.offset).toBe(0);
+});
+
+test("unaligned layout records keep high bits in both fields", () => {
+	const data = createBuffer(
+		0,
+		0xff, 0xfe, 0, 1, 0x80, 1, // Feature and lookup index
+		0x80, 0, 0xff, 0x10, 0, 1, 0xff, 0xfe, 0x80, 2, // Lookup and mark filter
+		0xff, 0xff, 0x80, 1, 0x80, 0, 0xff, 0xff, // Sequence lookups
+	);
+	const reader = new Reader(data, 1);
+	expect(parseFeature(reader)).toEqual({
+		featureParamsOffset: 65534,
+		lookupListIndices: [32769],
+	});
+	expect(parseLookupHeader(reader)).toEqual({
+		lookupType: 32768,
+		lookupFlag: 0xff10,
+		subtableOffsets: [65534],
+		markFilteringSet: 32770,
+	});
+	expect(parseLookupRecords(reader, 2)).toEqual([
+		{ sequenceIndex: 65535, lookupListIndex: 32769 },
+		{ sequenceIndex: 32768, lookupListIndex: 65535 },
+	]);
+	expect(reader.remaining).toBe(0);
+	const short = new Reader(data, 17, 7);
+	expect(() => parseLookupRecords(short, 2)).toThrow();
+	expect(short.offset).toBe(0);
+});
+
+test("a reserved language word cannot affect the required feature index", () => {
+	const data = createBuffer(
+		0, 1, 0x44, 0x46, 0x4c, 0x54, 0, 8,
+		0, 4, 0, 0,
+		0xff, 0xff, 0x80, 1, 0, 1, 0xff, 0xfe,
+	);
+	const table = parseScriptList(new Reader(data));
+	expect(table.scripts[0]?.script.defaultLangSys).toEqual({
+		requiredFeatureIndex: 32769,
+		featureIndices: [65534],
+	});
+});
+
+test("script and language records can point backwards in an unaligned list", () => {
+	// The second script starts at 14. The first starts at 24 and names
+	// two languages whose feature lists occur in the opposite order.
+	const data = createBuffer(
+		0xff, 0, 2,
+		0, 0, 0, 1, 0, 24,
+		0, 0, 0, 2, 0, 14,
+		0, 4, 0, 0, 0, 0, 0, 9, 0, 0,
+		0, 0, 0, 2,
+		0, 0, 0, 3, 0, 24,
+		0, 0, 0, 4, 0, 16,
+		0, 0, 0, 8, 0, 1, 0, 5,
+		0, 0, 0, 7, 0, 1, 0, 6,
+	);
+	const reader = new Reader(data, 1);
+	const { scripts } = parseScriptList(reader);
+	expect(reader.offset).toBe(14);
+	expect(scripts[0]?.script.langSysRecords.map(r => r.langSys.featureIndices)).toEqual([[6], [5]]);
+	expect(scripts[1]?.script.defaultLangSys?.requiredFeatureIndex).toBe(9);
+	const short = new Reader(data, 1, data.byteLength - 2);
+	expect(() => parseScriptList(short)).toThrow();
+	expect(short.offset).toBe(8);
+});
+
+test("feature records keep the list cursor independent of nested reads", () => {
+	const data = createBuffer(
+		0xff, 0, 2,
+		0, 0, 0, 1, 0, 20,
+		0, 0, 0, 2, 0, 14,
+		0, 0, 0, 1, 0, 3,
+		0, 0, 0, 1, 0, 4,
+	);
+	const reader = new Reader(data, 1);
+	const { features } = parseFeatureList(reader);
+	expect(features.map(r => r.feature.lookupListIndices)).toEqual([[4], [3]]);
+	expect(reader.offset).toBe(14);
+	const short = new Reader(data, 1, data.byteLength - 2);
+	expect(() => parseFeatureList(short)).toThrow();
+	expect(short.offset).toBe(8);
+});
 
 describe("LookupFlag constants", () => {
 	test("defines all required flags", () => {
@@ -724,4 +877,14 @@ describe("getFeature", () => {
 
 		expect(result).toBeNull();
 	});
+});
+
+test("lookup offsets must fit in the owning table", () => {
+	const bytes = createBuffer(0, 1, 0, 4, 0, 1, 0, 0, 0, 2, 0, 12, 0, 18);
+	expect(() => parseLookupHeaders(new Reader(bytes, 0, 12))).toThrow();
+});
+
+test("the optional mark filtering set must stay inside the lookup", () => {
+	const bytes = createBuffer(0, 1, 0, 4, 0, 1, 0, 16, 0, 0, 0, 3);
+	expect(() => parseLookupHeaders(new Reader(bytes, 0, 10))).toThrow();
 });

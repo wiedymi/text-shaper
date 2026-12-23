@@ -2,7 +2,7 @@ import { comparisons } from "../docs/.vitepress/components/benchmark-data.ts";
 import data from "../docs/.vitepress/data/benchmarks.json";
 import { ADDITIONAL_SCRIPTS, SCRIPTS } from "../bench/workloads.ts";
 
-const { meta, shaping, costs, raster, segmentation } = data;
+const { meta, shaping, firstUse, costs, raster, segmentation } = data;
 const { rounds, warmup, samples } = meta.sampling;
 const matches = shaping.filter((row) => row.status === "match");
 const excluded = shaping.filter((row) => row.status !== "match");
@@ -26,34 +26,53 @@ function timing(time: (typeof shaping)[number]["ours"] | undefined) {
 }
 
 const required = [...SCRIPTS, ...ADDITIONAL_SCRIPTS];
-if (
-	shaping.length !== required.length ||
-	!required.every((config) =>
-		shaping.some(
-			(row) =>
-				row.id === config.textDir &&
-				row.font === config.font &&
-				row.script === config.script &&
-				row.direction === config.direction &&
-				row.length > 0 &&
-				row.glyphs > 0 &&
-				row.referenceGlyphs > 0 &&
-				(row.status === "match"
-					? row.glyphs === row.referenceGlyphs &&
-						!row.missing.length &&
-						row.theirs
-					: !row.theirs &&
-						(row.status !== "missing glyph" ||
-							(row.glyphs === row.referenceGlyphs && row.missing.length > 0))),
-		),
+for (const [rows, fresh] of [
+	[shaping, false],
+	[firstUse, true],
+] as const) {
+	if (
+		rows.length !== required.length ||
+		!required.every((config) =>
+			rows.some(
+				(row) =>
+					row.id === config.textDir &&
+					row.name === config.name &&
+					row.file ===
+						(fresh
+							? "word_1.txt"
+							: config.texts.find((file) =>
+									file.startsWith("paragraph_long"),
+								)) &&
+					row.batch === (fresh ? 1 : 5) &&
+					row.font === config.font &&
+					row.script === config.script &&
+					row.direction === config.direction &&
+					row.length > 0 &&
+					row.glyphs > 0 &&
+					row.referenceGlyphs > 0 &&
+					(row.status === "match"
+						? row.glyphs === row.referenceGlyphs &&
+							!row.missing.length &&
+							row.theirs
+						: !row.theirs &&
+							(row.status !== "missing glyph" ||
+								(row.glyphs === row.referenceGlyphs &&
+									row.missing.length > 0))),
+			),
+		)
 	)
-)
-	throw new Error("Missing or inconsistent shaping results");
+		throw new Error("Missing or inconsistent shaping results");
+}
+const firstUseExcluded = firstUse.filter((row) => row.status !== "match");
 
 function speedSummary(section: keyof typeof comparisons) {
 	const rows = comparisons[section];
-	const shaping = section === "shaping";
-	const unit = shaping ? "paragraphs" : "strings";
+	const shaping = section !== "segmentation";
+	const unit = {
+		shaping: "paragraphs",
+		firstUse: "words",
+		segmentation: "strings",
+	}[section];
 	if (!rows.length) return "No inputs qualified for speed comparisons.";
 	const engines = [
 		{ name: "text-shaper", wins: rows.filter((row) => row.winner === "ours") },
@@ -88,7 +107,7 @@ const page = `# Benchmarks
 
 ## Text shaping
 
-${speedSummary("shaping")}
+${speedSummary("shaping")} Both engines reuse a loaded font for these paragraphs. [First use](#first-use) includes font loading.
 
 <BenchmarkComparison section="shaping" />
 
@@ -115,6 +134,24 @@ ${excluded.map((r) => `| ${r.name} | ${r.length} | ${r.glyphs} / ${r.referenceGl
 `
 		: ""
 }
+## First use
+
+${speedSummary("firstUse")} Each operation loads a fresh font from memory and shapes one word.
+
+**Font choice matters.** The first ${SCRIPTS.length} words each use a different Noto Sans font. The other ${ADDITIONAL_SCRIPTS.length} words all use Arial Unicode. Each word counts once, so one font can account for several wins.
+
+<BenchmarkComparison section="firstUse" />
+
+${comparisons.firstUse.length} of ${firstUse.length} words matched on all six glyph fields with full font coverage.${firstUseExcluded.length ? ` Excluded from speed comparisons — ${firstUseExcluded.map((row) => `${row.name} (${row.status})`).join(", ")}.` : ""}
+
+::: details First-use timings by font (median / p95 / p99)
+
+| Language | Font | Code points | Glyphs | text-shaper (µs) | harfbuzzjs (µs) |
+| --- | --- | ---: | ---: | ---: | ---: |
+${firstUse.map((r) => `| ${r.name} | ${r.font} | ${r.length} | ${r.glyphs} / ${r.referenceGlyphs} | ${timing(r.ours)} | ${r.theirs ? timing(r.theirs) : "—"} |`).join("\n")}
+
+:::
+
 ## Grapheme clusters
 
 ${speedSummary("segmentation")} Both engines split each string into grapheme clusters, including spaces. Only identical results qualify.
@@ -163,7 +200,9 @@ ${raster.map((r) => `| ${r.library} | ${r.size} px | ${r.mode} | ${timing(r.time
 
 Paired bars show operations per second, calculated from the median time. The percentage shows how many more operations the faster engine completed per second. Small leads can change between runs. Each paragraph counts once, regardless of length.
 
-For text shaping, each operation creates a buffer, adds one trimmed paragraph, and shapes it with explicit script and direction. Both engines use the same font bytes and default features. The timer includes buffer setup and HarfBuzz buffer destruction. It excludes font loading and output comparison, including HarfBuzz JSON conversion. Batch size is ${shaping[0].batch} paragraphs.
+For paragraph shaping, each operation creates a buffer, adds one trimmed paragraph, and shapes it with explicit script and direction. Both engines use the same font bytes and default features. The timer includes buffer setup and HarfBuzz buffer destruction. It excludes font loading and output comparison, including HarfBuzz JSON conversion. Batch size is ${shaping[0].batch} paragraphs.
+
+For first use, each sample measures one word with a new font and buffer. The timer includes HarfBuzz blob, face, font and buffer creation and cleanup. It excludes disk access, engine startup and output checks.
 
 Times are **median / p95 / p99 in microseconds** per operation. Lower is faster. The median is the middle sample. At p95, 95% of samples took that long or less. Each sample is the average time per operation in a batch. These percentiles describe batch averages, so they can hide individual slow calls.
 
@@ -174,7 +213,7 @@ Times are **median / p95 / p99 in microseconds** per operation. Lower is faster.
 
 ## Reproduce the measurements
 
-Use a checkout with the reference submodules, Bun, and the native freetype2 binding. The first seven paragraphs use the Noto Sans fonts and texts in \`reference/rustybuzz/benches\`. The remaining paragraphs use \`bench/texts\` and Arial Unicode.ttf. Set \`BENCH_FONT_DIR\` to the folder containing that file if it is outside the macOS Supplemental fonts directory.
+Use a checkout with the reference submodules, Bun, and the native freetype2 binding. The first seven languages use the Noto Sans fonts and texts in \`reference/rustybuzz/benches\`. The remaining languages use \`bench/texts\` and Arial Unicode.ttf. Set \`BENCH_FONT_DIR\` to the folder containing that file if it is outside the macOS Supplemental fonts directory.
 
 \`\`\`sh
 git submodule update --init --recursive

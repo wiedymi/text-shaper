@@ -30,14 +30,11 @@ export class GlyphBuffer {
 	/** Glyph position array */
 	positions: GlyphPosition[] = [];
 
-	/** Component that preceded a mark skipped by a ligature lookup. */
+	/** Zero-based component for a skipped mark, or -1 for a ligature acting as a mark. */
 	ligatureComponents?: Map<GlyphInfo, number>;
 
 	/** Deleted glyph markers for deferred removal */
 	private _deleted: Uint8Array | null = null;
-
-	/** Count of deleted glyphs pending compaction */
-	private _deletedCount = 0;
 
 	/** Pre-allocated info pool for reuse */
 	private _infoPool: GlyphInfo[] = [];
@@ -60,7 +57,6 @@ export class GlyphBuffer {
 		this.infos.length = 0;
 		this.positions.length = 0;
 		this._deleted = null;
-		this._deletedCount = 0;
 	}
 
 	/** Initialize from codepoints, reusing pooled objects when possible */
@@ -109,7 +105,6 @@ export class GlyphBuffer {
 		}
 
 		this._deleted = null;
-		this._deletedCount = 0;
 	}
 
 	/**
@@ -160,11 +155,11 @@ export class GlyphBuffer {
 		}
 
 		this._deleted = null;
-		this._deletedCount = 0;
 	}
 
 	/** Initialize from glyph infos (positions zeroed) */
 	initFromInfos(infos: GlyphInfo[]): void {
+		this._deleted = null;
 		this.infos = infos;
 		// Pre-allocate positions array with exact size (avoid map allocation overhead)
 		const len = infos.length;
@@ -205,18 +200,14 @@ export class GlyphBuffer {
 	insertGlyph(index: number, info: GlyphInfo, position: GlyphPosition): void {
 		this.infos.splice(index, 0, info);
 		this.positions.splice(index, 0, position);
-		// Expand deleted array if needed
-		if (this._deleted) {
-			const newDeleted = new Uint8Array(this.infos.length);
-			// Copy old values, shifting indices after insertion point
-			for (let i = 0; i < index; i++) {
-				newDeleted[i] = this._deleted[i];
-			}
-			newDeleted[index] = 0; // New glyph is not deleted
-			for (let i = index; i < this._deleted.length; i++) {
-				newDeleted[i + 1] = this._deleted[i];
-			}
-			this._deleted = newDeleted;
+		const deleted = this._deleted;
+		if (deleted) {
+			// subarray normalizes negative and out-of-range indices like splice.
+			const prefix = deleted.subarray(0, index);
+			const next = new Uint8Array(this.infos.length);
+			next.set(prefix);
+			next.set(deleted.subarray(prefix.length), prefix.length + 1);
+			this._deleted = next;
 		}
 	}
 
@@ -225,9 +216,13 @@ export class GlyphBuffer {
 		const count = end - start;
 		this.infos.splice(start, count);
 		this.positions.splice(start, count);
-		// Shrink deleted array if exists
-		if (this._deleted && this._deleted.length > this.infos.length) {
-			this._deleted = this._deleted.slice(0, this.infos.length);
+		const deleted = this._deleted;
+		if (deleted && deleted.length > this.infos.length) {
+			const removed = deleted.length - this.infos.length;
+			const offset = deleted.subarray(0, start).length;
+			deleted.copyWithin(offset, offset + removed);
+			const remaining = deleted.subarray(0, this.infos.length);
+			this._deleted = remaining.includes(1) ? remaining : null;
 		}
 	}
 
@@ -236,13 +231,10 @@ export class GlyphBuffer {
 	 * multiple deletions - call compact() once at end of GSUB phase.
 	 */
 	markDeleted(index: number): void {
-		if (!this._deleted) {
-			this._deleted = new Uint8Array(this.infos.length);
-		}
-		if (!this._deleted[index]) {
-			this._deleted[index] = 1;
-			this._deletedCount++;
-		}
+		if (!Number.isInteger(index) || index < 0 || index >= this.infos.length)
+			return;
+		this._deleted ??= new Uint8Array(this.infos.length);
+		this._deleted[index] = 1;
 	}
 
 	/** Check if a glyph is marked for deletion */
@@ -252,7 +244,7 @@ export class GlyphBuffer {
 
 	/** Returns true if there are pending deletions */
 	hasPendingDeletions(): boolean {
-		return this._deletedCount > 0;
+		return this._deleted !== null;
 	}
 
 	/**
@@ -260,23 +252,22 @@ export class GlyphBuffer {
 	 * Call this after GSUB phase.
 	 */
 	compact(): void {
-		if (this._deletedCount === 0 || !this._deleted) return;
-
-		let writeIdx = 0;
-		for (let readIdx = 0; readIdx < this.infos.length; readIdx++) {
-			if (!this._deleted[readIdx]) {
-				if (writeIdx !== readIdx) {
-					this.infos[writeIdx] = this.infos[readIdx];
-					this.positions[writeIdx] = this.positions[readIdx];
-				}
-				writeIdx++;
-			}
+		const deleted = this._deleted;
+		if (!deleted) return;
+		// Everything before the first deletion is already in place.
+		let writeIdx = deleted.indexOf(1);
+		// Fresh shaping runs compact glyphs before allocating positions.
+		const positions = this.positions;
+		const hasPositions = positions.length > 0;
+		for (let readIdx = writeIdx + 1; readIdx < this.infos.length; readIdx++) {
+			if (deleted[readIdx]) continue;
+			this.infos[writeIdx] = this.infos[readIdx];
+			if (hasPositions) positions[writeIdx] = positions[readIdx];
+			writeIdx++;
 		}
-
 		this.infos.length = writeIdx;
-		this.positions.length = writeIdx;
+		if (hasPositions) positions.length = writeIdx;
 		this._deleted = null;
-		this._deletedCount = 0;
 	}
 
 	/** Merge clusters from start to end (inclusive) */
@@ -296,6 +287,7 @@ export class GlyphBuffer {
 	reverse(): void {
 		this.infos.reverse();
 		this.positions.reverse();
+		this._deleted?.reverse();
 	}
 
 	/** Reverse range [start, end) */
@@ -316,6 +308,11 @@ export class GlyphBuffer {
 			if (!tmpPos || !tmpPosJ) break;
 			this.positions[i] = tmpPosJ;
 			this.positions[j] = tmpPos;
+			if (this._deleted) {
+				const mark = this._deleted[i]!;
+				this._deleted[i] = this._deleted[j]!;
+				this._deleted[j] = mark;
+			}
 
 			i++;
 			j--;
