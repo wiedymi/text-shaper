@@ -571,7 +571,7 @@ export function findWordBoundaries(codepoints: number[]): WordBoundaries {
 
 function simpleAscii(text: string) {
 	// CRLF is the only multi-code-point grapheme made entirely of ASCII.
-	return !/[^\\x00-\\x7f]/.test(text) && !text.includes("\\r\\n");
+	return !/[\x80-\uffff]/.test(text) && !text.includes("\r\n");
 }
 
 /**
@@ -612,31 +612,12 @@ function wordSegments(
 		codepoints.push(char.codePointAt(0) ?? 0);
 	}
 
-	const { boundaries, properties } = findBoundaries(codepoints);
+	const { boundaries } = findBoundaries(codepoints);
 	const words: string[] = [];
-
-	for (let i = 0; i < boundaries.length - 1; i++) {
-		const start = boundaries[i]!;
-		const end = boundaries[i + 1]!;
-
-		// Skip whitespace-only segments
-		let hasContent = false;
-		for (let j = start; j < end; j++) {
-			const prop = properties[j];
-			if (
-				prop !== WordBreakProperty.WSegSpace &&
-				prop !== WordBreakProperty.CR &&
-				prop !== WordBreakProperty.LF &&
-				prop !== WordBreakProperty.Newline
-			) {
-				hasContent = true;
-				break;
-			}
-		}
-
-		if (hasContent) {
-			words.push(chars.slice(start, end).join(""));
-		}
+	for (let i = 1; i < boundaries.length; i++) {
+		const segment = chars.slice(boundaries[i - 1], boundaries[i]).join("");
+		// Word-break classes do not include every Unicode whitespace character.
+		if (/\P{White_Space}/u.test(segment)) words.push(segment);
 	}
 
 	return words;
