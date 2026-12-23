@@ -118,7 +118,7 @@ button:focus-visible { outline: 2px solid var(--vp-c-brand-1); outline-offset: 2
 }
 .line {
 	display: grid;
-	grid-template-columns: 108px minmax(0, 1fr) 86px;
+	grid-template-columns: 108px minmax(0, 1fr) 12ch;
 	gap: 10px;
 	align-items: center;
 	color: var(--ink);
@@ -130,7 +130,7 @@ button:focus-visible { outline: 2px solid var(--vp-c-brand-1); outline-offset: 2
 .track { background: var(--vp-c-bg-soft); }
 .bar { background: var(--bar); }
 @media (max-width: 600px) {
-	.line { grid-template-columns: 94px minmax(0, 1fr) 72px; gap: 6px; font-size: 12px; }
+	.line { grid-template-columns: 94px minmax(0, 1fr) 12ch; gap: 6px; font-size: 12px; }
 	.filters { gap: 4px; }
 	button { padding: 6px; font-size: 12px; gap: 4px; }
 	.caption { width: 100%; }
