@@ -408,8 +408,23 @@ type CachedPath = {
 	path: GlyphPath | null;
 	origin: ReturnType<typeof glyphOrigin>;
 };
+// Cached paths own command arrays, which can retain raster coverage data.
+// Bound both caches across glyphs and sizes while the font stays live.
+const MAX_PATHS = 1024;
 const pathCache = new WeakMap<Font, Map<GlyphId, CachedPath>>();
 const sizedPathCache = new WeakMap<Font, Map<string, CachedPath>>();
+
+function storePath<K>(
+	cache: Map<K, CachedPath>,
+	key: K,
+	entry: CachedPath,
+): void {
+	if (cache.size >= MAX_PATHS && !cache.has(key)) {
+		const oldest = cache.keys().next();
+		if (!oldest.done) cache.delete(oldest.value);
+	}
+	cache.set(key, entry);
+}
 
 function isCurrent(font: Font, { origin }: CachedPath): boolean {
 	return !origin || font.leftSideBearing(origin.id) === origin.bearing;
@@ -427,7 +442,7 @@ export function getGlyphPath(font: Font, glyphId: GlyphId): GlyphPath | null {
 
 	const result = font.getGlyphContoursAndBounds(glyphId);
 	if (!result) {
-		fontCache.set(glyphId, { path: null, origin: null });
+		storePath(fontCache, glyphId, { path: null, origin: null });
 		return null;
 	}
 
@@ -439,7 +454,7 @@ export function getGlyphPath(font: Font, glyphId: GlyphId): GlyphPath | null {
 	const outline: GlyphPath = { commands, bounds: result.bounds };
 	const origin = glyphOrigin(font, glyphId);
 	const path = origin?.x ? translateOutline(outline, -origin.x, 0) : outline;
-	fontCache.set(glyphId, { path, origin });
+	storePath(fontCache, glyphId, { path, origin });
 	return path;
 }
 
@@ -509,7 +524,7 @@ export function getGlyphPathAtSize(
 	const origin = glyphOrigin(font, glyphId);
 	const contours = scaledContours(font, glyphId, scale16, origin);
 	if (!contours) {
-		fontCache.set(key, { path: null, origin });
+		storePath(fontCache, key, { path: null, origin });
 		return null;
 	}
 
@@ -538,7 +553,7 @@ export function getGlyphPathAtSize(
 					yMax: maxY / 64,
 				};
 	const path: GlyphPath = { commands, bounds };
-	fontCache.set(key, { path, origin });
+	storePath(fontCache, key, { path, origin });
 	return path;
 }
 

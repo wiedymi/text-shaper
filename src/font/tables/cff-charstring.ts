@@ -1,6 +1,7 @@
 import type { GlyphId } from "../../types.ts";
 import {
 	type CffTable,
+	cffFont,
 	cffPrivateDicts,
 	type FDDict,
 	seacGlyphId,
@@ -126,9 +127,6 @@ function readWidth(state: CharStringState, hasOperand: boolean): void {
 		state.width = hasOperand ? stackShift(state) : null;
 }
 
-// Keep head lazy while making the font's em available to direct CID lookups.
-export const cffFont = new WeakMap<CffTable, { readonly unitsPerEm: number }>();
-
 /** Execute a CFF charstring and return contours in font units. */
 export function executeCffCharString(
 	cff: CffTable,
@@ -159,11 +157,12 @@ export function executeCffCharString(
 		}
 	}
 
-	const matrix = cff.topDicts[fontIndex]?.fontMatrix;
+	const top = cff.topDicts[fontIndex];
+	const matrix = top?.fontMatrix;
 	// A CID Font DICT maps into the Top DICT's glyph space, or into the
 	// em square if the Top DICT leaves its matrix out.
 	if (fd?.fontMatrix) {
-		const scale = matrix ? 1 : 1 / (cffFont.get(cff)?.unitsPerEm ?? 1000);
+		const scale = matrix ? 1 : 1 / (cffFont.get(top)?.unitsPerEm ?? 1000);
 		transformContours(contours, fd.fontMatrix, scale);
 	}
 	if (matrix) {

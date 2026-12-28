@@ -9,9 +9,8 @@ import {
 	parseCbdt,
 	parseCblc,
 } from "./tables/cbdt.ts";
-import { type CffTable, parseCff } from "./tables/cff.ts";
+import { type CffTable, cffFont, parseCff } from "./tables/cff.ts";
 import {
-	cffFont,
 	executeCff2CharString,
 	executeCffCharString,
 } from "./tables/cff-charstring.ts";
@@ -396,7 +395,9 @@ export class Font {
 	getTableReader(tag: Tag): Reader | null {
 		const record = this.directory.tables.get(tag);
 		if (!record) return null;
-		return this.reader.slice(record.offset, record.length);
+		const reader = this.reader.slice(record.offset, record.length);
+		if (tag === Tags.CFF) cffFont.set(reader, this);
+		return reader;
 	}
 
 	// Required tables (lazy-loaded)
@@ -586,7 +587,6 @@ export class Font {
 		if (this._cff === undefined) {
 			const reader = this.getTableReader(Tags.CFF);
 			this._cff = reader ? parseCff(reader) : null;
-			if (this._cff?.topDicts[0]?.ros) cffFont.set(this._cff, this);
 		}
 		return this._cff;
 	}

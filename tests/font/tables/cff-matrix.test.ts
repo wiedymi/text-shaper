@@ -3,6 +3,8 @@ import {
 	executeCffCharString,
 	Font,
 	getCffGlyphWidth,
+	parseCff,
+	Reader,
 	Tags,
 } from "../../../src/index.ts";
 
@@ -67,4 +69,28 @@ test("CFF uses head units per em when only the CID Font DICT has a matrix", () =
 	const font = fontWithCff(cid2000, 2000);
 	expect(executeCffCharString(font.cff!, 2)).toEqual(sheared);
 	expect(font.getGlyphContours(2)).toEqual(sheared);
+});
+
+test("a CID table reader and shallow copies retain the font's em size lazily", () => {
+	const font = fontWithCff(cid2000, 2000);
+	let reads = 0;
+	Object.defineProperty(font, "unitsPerEm", {
+		get() {
+			reads++;
+			return 2000;
+		},
+	});
+	const cff = parseCff(font.getTableReader(Tags.CFF)!);
+	expect(reads).toBe(0);
+	expect(executeCffCharString(cff, 2)).toEqual(sheared);
+	expect(executeCffCharString({ ...cff }, 2)).toEqual(sheared);
+	expect(executeCffCharString({ ...font.cff! }, 2)).toEqual(sheared);
+});
+
+test("a standalone CID reader uses the default 1000-unit em", () => {
+	const bytes = Uint8Array.from(Buffer.from(cid2000, "hex"));
+	const cff = parseCff(new Reader(bytes.buffer));
+	expect(executeCffCharString(cff, 2)).toEqual(
+		corners([[10, 10], [60, 10], [85, 60], [35, 60]]),
+	);
 });

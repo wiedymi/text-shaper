@@ -226,7 +226,8 @@ export function parseItemVariationStore(reader: Reader): ItemVariationStore {
 					// though its length is still writable. Freezing locks both.
 					if (
 						Object.isFrozen(itemVariationData) &&
-						!Object.getOwnPropertyDescriptor(itemVariationData, "length")!.writable
+						!Object.getOwnPropertyDescriptor(itemVariationData, "length")!
+							.writable
 					)
 						throw new TypeError("Frozen item variation data");
 					if (this === itemVariationData) value = next;

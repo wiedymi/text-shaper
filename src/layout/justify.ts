@@ -819,27 +819,26 @@ export function breakIntoLines(
 
 				// If no earlier break fits, keep overflowing word separators
 				// on this line. Preserve indentation and final whitespace.
-				if (breakAt === start && info.codepoint === 0x20) {
-					const hasText = (from: number, to: number) => {
-						for (let j = from; j !== to; j += step) {
-							const index = j + offset;
-							if (
-								buffer.infos[index]!.codepoint !== 0x20 &&
-								!isZeroWidthControl(buffer, index)
-							)
-								return true;
-						}
-						return false;
+				if (info.codepoint === 0x20) {
+					const isSeparator = (j: number) => {
+						const index = j + offset;
+						return (
+							buffer.infos[index]!.codepoint === 0x20 ||
+							isZeroWidthControl(buffer, index)
+						);
 					};
-					if (hasText(lineStart, start)) {
+					let wordEnd = start;
+					while (wordEnd !== lineStart && isSeparator(wordEnd - step))
+						wordEnd -= step;
+					if (wordEnd !== lineStart && (breakAt - wordEnd) * step >= 0) {
+						// A zero-width space or direction mark can occur inside
+						// a run of spaces. Keep the last legal break in the run.
 						let next = start;
-						while (
-							next !== end &&
-							buffer.infos[next + offset]!.codepoint === 0x20
-						)
-							next += step;
-						if (next !== end && canSplit(next) && hasText(next, end))
-							breakAt = next;
+						while (next !== end && isSeparator(next)) next += step;
+						if (next !== end) {
+							while (next !== start && !canSplit(next)) next -= step;
+							if (next !== start) breakAt = next;
+						}
 					}
 				}
 			}

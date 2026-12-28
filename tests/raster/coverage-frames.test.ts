@@ -70,3 +70,14 @@ test("a wide row with one overlapping pair still applies the fill rule", () => {
 		rasterizePath(path, { ...options, fillRule: FillRule.EvenOdd }).buffer,
 	).toEqual(expected);
 });
+
+test("overflow in a clipped segment cannot discard visible coverage", () => {
+	const shape = repeatedStrip(0.5);
+	shape.commands.push(
+		{ type: "M", x: 1e308, y: 64 },
+		{ type: "L", x: -1e308, y: 64 },
+		{ type: "Z" },
+	);
+	const options = { width: 2, height: 1, scale: 1, flipY: false };
+	expect(rasterizePath(shape, options).buffer).toEqual(Uint8Array.of(128, 0));
+});

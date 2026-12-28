@@ -404,7 +404,7 @@ export function correctFillCoverage(
 	const retraces = retracedCurveBoxes(outline, width, height);
 	const edges: FillEdge[] = [];
 	// The vertical sweep needs complete contours, including horizontal edges.
-	const checkColumns =
+	let checkColumns =
 		width > height && commands.length > 64 && retraces.length === 0;
 	for (const edge of outline) {
 		// Use finer curve segments for the coverage calculation than for distance fields.
@@ -414,11 +414,18 @@ export function correctFillCoverage(
 			const b = points[i]!;
 			const start = a.y < b.y ? a : b;
 			const end = start === a ? b : a;
+			const clipped = start.y === end.y || start.y >= height || end.y <= 0;
+			if (clipped && !checkColumns) continue;
 			if (
 				!Number.isFinite(end.x - start.x) ||
 				!Number.isFinite(end.y - start.y)
-			)
-				return;
+			) {
+				// The row sweep ignores these edges. An incomplete contour
+				// cannot be used to prove single winding across columns.
+				if (!clipped) return;
+				checkColumns = false;
+				continue;
+			}
 			edges.push({
 				startX: start.x,
 				startY: start.y,
@@ -438,11 +445,7 @@ export function correctFillCoverage(
 	// also removes coincident contours that cancel throughout the outline.
 	let edgeCount = 0;
 	for (const edge of edges) {
-		if (
-			edge.startY === edge.endY ||
-			edge.startY >= height ||
-			edge.endY <= 0
-		)
+		if (edge.startY === edge.endY || edge.startY >= height || edge.endY <= 0)
 			continue;
 		const previous = edges[edgeCount - 1];
 		if (previous && edgeOrder(previous, edge) === 0) {

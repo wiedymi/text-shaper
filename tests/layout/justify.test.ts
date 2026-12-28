@@ -139,6 +139,30 @@ test("overflowing separators respect grouped text and hidden controls", () => {
 	}
 });
 
+test("hidden controls inside overflowing separators do not cause blank lines", () => {
+	for (const direction of [Direction.LTR, Direction.RTL]) {
+		for (const [sep, width] of [
+			[" \u200b", 200],
+			[" \u200e ", 200],
+			[" \u200e ", 300],
+			[" \u200b  ", 200],
+		] as const) {
+			const text = `ab${sep}cd`;
+			const run = line(text, [...text].map((c) =>
+				c === "\u200b" || c === "\u200e" ? 0 : 100,
+			));
+			run.direction = direction;
+			if (direction === Direction.RTL) run.reverse();
+			const wrapped = breakIntoLines(run, width, 32);
+			expect(wrapped.breakPoints).toEqual([
+				direction === Direction.RTL ? 2 : 2 + sep.length,
+			]);
+			expect(wrapped.lines.map(calculateLineWidth)).toEqual([width, 200]);
+			expect(calculateLineWidth(run)).toBe(400 + 100 * (sep.length - 1));
+		}
+	}
+});
+
 test("an overflowing space must not hide a mark or override a prohibited break", () => {
 	const marked = line("ab \u0301c", [100, 100, 100, 0, 100]);
 	marked.infos[3].cluster = 2;

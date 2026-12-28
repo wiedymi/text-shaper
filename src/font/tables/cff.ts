@@ -89,6 +89,13 @@ export interface FDSelect {
 	select: (glyphId: number) => number;
 }
 
+// Preserve lazy head access when a caller parses a CFF reader directly.
+// As with private dicts, key by Top DICT so copies of the table still work.
+export const cffFont = new WeakMap<
+	Reader | TopDict,
+	{ readonly unitsPerEm: number }
+>();
+
 // Retain the parsed non-CID width defaults without changing the public TopDict.
 export const cffPrivateDicts = new WeakMap<TopDict, PrivateDict>();
 
@@ -602,6 +609,9 @@ enum PrivateDictOp {
 
 /**
  * Parse CFF table - Compact Font Format for PostScript outlines
+ * A CID Font DICT without a Top DICT matrix uses the owning font's em.
+ * Use font.getTableReader(Tags.CFF) to retain that em size. A standalone
+ * CFF reader has no head table and defaults to 1000 units per em.
  * @param reader - Reader positioned at start of CFF table
  * @returns Parsed CFF table with CharStrings, DICTs, and subroutines
  */
@@ -655,6 +665,10 @@ export function parseCff(reader: Reader): CffTable {
 
 	for (let i = 0; i < topDicts.length; i++) {
 		const topDict = topDicts[i]!;
+		if (topDict.ros) {
+			const font = cffFont.get(reader);
+			if (font) cffFont.set(topDict, font);
+		}
 		const charset = topDict.charset ?? 0;
 		if (!topDict.ros && charset > 2 && Number.isInteger(charset)) {
 			let end = reader.length - startOffset;
