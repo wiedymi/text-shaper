@@ -343,7 +343,7 @@ function exactLineCross(px: number, py: number, p0: Point, p1: Point): number {
 // Linear interpolation error is at most max |B''(t)| / (8 * samples²).
 // Aim for half a 26.6 unit or one quarter of a distance byte with a
 // narrow spread. Bound work for very large outlines.
-function curveSamples(
+export function curveSamples(
 	edge: Exclude<Edge, { type: "line" }>,
 	spread: number,
 ): number {

@@ -13,9 +13,11 @@
 // sweep() for PixelMode.Gray exactly (i64 division intermediates, i32 cell
 // storage with Int32Array wrap, `>> 9` on ToInt32 values, FreeType coverage +
 // fill-rule math). The bezier subdivision (subdivConic/subdivCubic) stays in JS
-// and is unchanged; only the post-flatten polyline is shipped to wasm.
+// and is unchanged for scan conversion. The separate winding.c check
+// samples quadratic curves at the same resolution as fill-coverage.ts.
 
 import { GrayRaster } from "../gray-raster.ts";
+import { curveSamples, type extractEdges } from "../sdf.ts";
 import { createBitmap, FillRule, PixelMode } from "../types.ts";
 import { FILL_WASM_BASE64 } from "./wasm-bytes.ts";
 
@@ -30,6 +32,7 @@ let forceDisabled = false; // test/perf override
 
 let memory: WebAssembly.Memory | null = null;
 let heapBase = 0;
+let simpleFn: ((offset: number, count: number) => number) | undefined;
 let fillFn: ((...a: number[]) => number) | null = null;
 let u8view: Uint8Array | null = null;
 let i32view: Int32Array | null = null;
@@ -94,9 +97,47 @@ function setupInstance(inst: WebAssembly.Instance): boolean {
 	if (!mem || !fn || !hb) return false;
 	memory = mem;
 	fillFn = fn;
+	simpleFn = ex.simple_fill as typeof simpleFn;
 	heapBase = align16(Number(hb.value));
 	refreshViews();
 	return true;
+}
+
+/**
+ * Check the same quadratic and line samples as the scalar column sweep.
+ * A false result just sends the path through the normal coverage logic.
+ * This reuses the fill workspace after the bitmap has been copied out.
+ */
+export function hasSimpleFill(
+	outline: ReturnType<typeof extractEdges>,
+): boolean {
+	const count = outline.length;
+	// At most 8192 arcs of 256 segments each. Limit retained scratch even
+	// further for unusually large or highly curved paths.
+	if (!simpleFn || !isFillWasmEnabled() || !memory || !count || count > 8192)
+		return false;
+	const arcBytes = 7 * Float64Array.BYTES_PER_ELEMENT * count;
+	if (!ensureCapacity(arcBytes)) return false;
+	const arcs = new Float64Array(memory.buffer, heapBase, 7 * count);
+	let i = 0;
+	let points = 0;
+	for (const edge of outline) {
+		if (edge.type === "cubic") return false;
+		const end = edge.type === "line" ? edge.p1 : edge.p2;
+		const samples = edge.type === "line" ? 1 : curveSamples(edge, 0.5);
+		arcs[i++] = edge.p0.x;
+		arcs[i++] = edge.p0.y;
+		arcs[i++] = edge.p1.x;
+		arcs[i++] = edge.p1.y;
+		arcs[i++] = end.x;
+		arcs[i++] = end.y;
+		arcs[i++] = samples;
+		points += samples + 1;
+	}
+	// Two runs and two ordering pointers per arc, followed by XY samples.
+	const bytes = arcBytes + 2 * count * (40 + 4) + points * 16;
+	if (bytes > 4 * 1024 * 1024 || !ensureCapacity(bytes)) return false;
+	return simpleFn(heapBase, count) === 1;
 }
 
 /**
@@ -124,7 +165,7 @@ export function fillGlyphGrayWasm(
 	const cellsOff = p;
 	p = align16(p + POOL_SIZE * 4 * 4);
 	const ycellsOff = p;
-	p = align16(p + height * 4);
+	p = align16(p + height * 2 * 4); // row heads and search cursors
 	const outOff = p;
 	p = align16(p + width * height);
 
@@ -167,9 +208,32 @@ function selfVerify(): boolean {
 		return seed / 0x7fffffff;
 	};
 
+	// Exercise the optional winding check on a simple quadratic and on
+	// the same contour twice. Keep the scalar check if either result is off.
+	if (simpleFn) {
+		const p0 = { x: 0, y: 0 };
+		const p1 = { x: 1, y: 2 };
+		const p2 = { x: 2, y: 0 };
+		const arch: ReturnType<typeof extractEdges> = [
+			{ type: "quadratic", p0, p1, p2 },
+			{ type: "line", p0: p2, p1: p0 },
+		];
+		if (!hasSimpleFill(arch) || hasSimpleFill([...arch, ...arch]))
+			simpleFn = undefined;
+	}
+
+	// Reuse the largest gray buffers. The WASM kernel writes the complete
+	// output, while the scalar sweep only touches covered pixels.
+	const maxWidth = 160;
+	const maxHeight = 320;
+	const bmp = createBitmap(maxWidth, maxHeight, PixelMode.Gray);
+	const ws = new Uint8Array(bmp.buffer.length);
+	const jsWords = new Uint32Array(bmp.buffer.buffer);
+	const wsWords = new Uint32Array(ws.buffer);
+
 	for (let t = 0; t < 600; t++) {
-		const width = 1 + Math.floor(rnd() * 160);
-		const height = 1 + Math.floor(rnd() * 320);
+		const width = 1 + Math.floor(rnd() * maxWidth);
+		const height = 1 + Math.floor(rnd() * maxHeight);
 		const fr = rnd() < 0.5 ? FillRule.NonZero : FillRule.EvenOdd;
 		const nPts = 3 + Math.floor(rnd() * 20);
 		const cmd: number[] = [];
@@ -189,7 +253,6 @@ function selfVerify(): boolean {
 		const count = cmdA.length / 3;
 
 		// wasm output
-		const ws = new Uint8Array(width * height);
 		let ok: boolean;
 		try {
 			ok = fillGlyphGrayWasm(cmdA, count, width, height, fr, ws);
@@ -199,7 +262,10 @@ function selfVerify(): boolean {
 		if (!ok) continue; // overflow / memory: not a correctness failure
 
 		// scalar ground truth
-		const bmp = createBitmap(width, height, PixelMode.Gray);
+		const size = width * height;
+		bmp.width = bmp.pitch = width;
+		bmp.rows = height;
+		bmp.buffer.fill(0, 0, size);
 		raster.setClip(0, 0, width, height);
 		raster.setBandBounds(0, height);
 		raster.reset();
@@ -212,15 +278,18 @@ function selfVerify(): boolean {
 		}
 		raster.sweep(bmp, fr);
 
-		const js = bmp.buffer;
-		if (js.length !== ws.length) return false;
-		for (let i = 0; i < js.length; i++) if (js[i] !== ws[i]) return false;
+		// Compare all pixels exactly, including an unaligned tail.
+		const words = size >>> 2;
+		for (let i = 0; i < words; i++) if (jsWords[i] !== wsWords[i]) return false;
+		for (let i = words * 4; i < size; i++) {
+			if (bmp.buffer[i] !== ws[i]) return false;
+		}
 	}
 	return true;
 }
 
 /**
- * Idempotent: compiles + self-verifies once. The module is < 4KB so the
+ * Idempotent: compiles + self-verifies once. The module is small enough that the
  * synchronous compile succeeds on the browser main thread too (no async path
  * needed, unlike the larger blur kernel).
  */
@@ -255,12 +324,14 @@ export function ensureFillWasmReady(): void {
 		} else {
 			enabled = false;
 			fillFn = null;
+			simpleFn = undefined;
 			memory = null;
 			status = "disabled";
 		}
 	} catch {
 		enabled = false;
 		fillFn = null;
+		simpleFn = undefined;
 		memory = null;
 		status = "disabled";
 	}

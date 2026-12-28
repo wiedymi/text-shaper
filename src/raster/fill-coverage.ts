@@ -1,4 +1,5 @@
 import type { GlyphPath, PathCommand } from "../render/path.ts";
+import { hasSimpleFill } from "./fill-wasm/index.ts";
 import { extractEdges, flattenEdge } from "./sdf.ts";
 import { FillRule } from "./types.ts";
 
@@ -399,13 +400,16 @@ export function correctFillCoverage(
 	}
 
 	const outline = extractEdges(path, scaleX, offsetX, offsetY, false, scaleY);
+	const wide = width > height && commands.length > 64;
+	// Only omit the fine sweep when all contours have the same unit winding
+	// and no quadratic can retrace another. Cache this result like any other.
+	if (wide && hasSimpleFill(outline)) outline.length = 0;
 	// A curve and its retrace can wind to zero while their ordinary
 	// tessellations differ. Recompute those pixels even with no net winding.
 	const retraces = retracedCurveBoxes(outline, width, height);
 	const edges: FillEdge[] = [];
 	// The vertical sweep needs complete contours, including horizontal edges.
-	let checkColumns =
-		width > height && commands.length > 64 && retraces.length === 0;
+	let checkColumns = wide && retraces.length === 0;
 	for (const edge of outline) {
 		// Use finer curve segments for the coverage calculation than for distance fields.
 		const points = flattenEdge(edge, 0.5);

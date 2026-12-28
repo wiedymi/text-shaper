@@ -71,6 +71,7 @@ export class CellBuffer {
 	private freeIndex: number;
 	/** Per-scanline linked list heads (index into pool, nullCellIndex = empty) */
 	private ycells: Int32Array;
+	private rowCursor = new Int32Array(0);
 	/** Number of active rows in ycells for the current band */
 	private bandHeight: number = 0;
 
@@ -155,6 +156,9 @@ export class CellBuffer {
 		if (this.ycells.length < height) {
 			this.ycells = new Int32Array(height);
 		}
+		if (this.rowCursor.length < height) {
+			this.rowCursor = new Int32Array(height);
+		}
 		this.reset();
 	}
 
@@ -176,6 +180,7 @@ export class CellBuffer {
 		// otherwise fall back to dynamic expansion mode.
 		if (this.bandSet) {
 			this.ycells.fill(this.nullCellIndex, 0, this.bandHeight);
+			this.rowCursor.fill(this.nullCellIndex, 0, this.bandHeight);
 		} else {
 			// Clear ycells for dynamic mode - will be initialized on first use
 			this.ycells = new Int32Array(0);
@@ -253,6 +258,12 @@ export class CellBuffer {
 
 		let prevIndex = -1;
 		let cellIndex = this.ycells[rowIndex]!;
+		// Stay four pixels behind for short backward strokes. Searching
+		// from the row head for every cell is quadratic on long lines of text.
+		const cursor = this.bandSet ? this.rowCursor[rowIndex]! : nullIndex;
+		if (cursor !== nullIndex && cells[cursor * CELL_STRIDE + OFF_X]! <= px) {
+			cellIndex = cursor;
+		}
 		while (cellIndex !== nullIndex) {
 			const cx = cells[cellIndex * CELL_STRIDE + OFF_X]!;
 			if (cx === px) {
@@ -263,6 +274,7 @@ export class CellBuffer {
 				return;
 			}
 			if (cx > px) break;
+			if (this.bandSet && cx < px - 4) this.rowCursor[rowIndex] = cellIndex;
 			prevIndex = cellIndex;
 			cellIndex = cells[cellIndex * CELL_STRIDE + OFF_NEXT]!;
 		}

@@ -92,6 +92,39 @@ describe("raster/cell", () => {
 		});
 
 		describe("setBandBounds", () => {
+			test("preserves row order and sums across backward strokes and band reuse", () => {
+				const buffer = new CellBuffer(32);
+				for (const y of [10, -5]) {
+					buffer.setBandBounds(y, y + 2);
+					for (const x of [0, 20, 40, 60, 58, 10, 40, 1]) {
+						buffer.setCurrentCellPixel(x, y);
+						buffer.addArea(1, 1);
+						buffer.setCurrentCellPixel(60 - x, y + 1);
+						buffer.addArea(2, 2);
+					}
+					expect(buffer.getCellsForRow(y).map((c) => [c.x, c.area])).toEqual([
+						[0, 1],
+						[1, 1],
+						[10, 1],
+						[20, 1],
+						[40, 2],
+						[58, 1],
+						[60, 1],
+					]);
+					expect(
+						buffer.getCellsForRow(y + 1).map((c) => [c.x, c.cover]),
+					).toEqual([
+						[0, 2],
+						[2, 2],
+						[20, 4],
+						[40, 2],
+						[50, 2],
+						[59, 2],
+						[60, 2],
+					]);
+				}
+			});
+
 			test("sets band bounds and initializes ycells", () => {
 				const buffer = new CellBuffer();
 				buffer.setBandBounds(0, 100);

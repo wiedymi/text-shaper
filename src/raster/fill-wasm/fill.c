@@ -33,6 +33,7 @@ typedef uint8_t  u8;
 // --- rasterizer state (per invocation) ------------------------------------
 static i32 *g_cells;    // pool arena, poolSize*4 i32
 static i32 *g_ycells;   // height i32 (row heads)
+static i32 *g_cursor;   // height i32 (last search position per row)
 static i32  g_width, g_height;
 static i32  g_nullIndex;
 static i32  g_freeIndex;
@@ -69,10 +70,16 @@ static int setCurrentCellPixel(i32 px, i32 py) {
 
   i32 prevIndex = -1;
   i32 cellIndex = g_ycells[rowIndex];
+  // Stay four pixels behind for short backward strokes. Searching
+  // from the row head for every cell is quadratic on long lines of text.
+  i32 cursor = g_cursor[rowIndex];
+  if (cursor != nullIndex && cells[cursor * 4 + OFF_X] <= px)
+    cellIndex = cursor;
   while (cellIndex != nullIndex) {
     i32 cx = cells[cellIndex * 4 + OFF_X];
     if (cx == px) { g_curIdx = cellIndex; return 1; }
     if (cx > px) break;
+    if (cx < px - 4) g_cursor[rowIndex] = cellIndex;
     prevIndex = cellIndex;
     cellIndex = cells[cellIndex * 4 + OFF_NEXT];
   }
@@ -320,7 +327,7 @@ static void sweepGray(u8 *out, i32 fillRule) {
 
 // --- exported entry --------------------------------------------------------
 // cmdOff: i32[cmdCount*3] triples (op,x,y); op 0=move,1=line (subpixel coords)
-// cellsOff: i32[poolSize*4] arena; ycellsOff: i32[height]; outOff: u8[width*height]
+// cellsOff: i32[poolSize*4] arena; ycellsOff: i32[height*2]; outOff: u8[width*height]
 // returns 1 on success, 0 on pool overflow (caller falls back to scalar JS).
 __attribute__((export_name("fill_glyph")))
 int fill_glyph(i32 cmdOff, i32 cmdCount, i32 width, i32 height, i32 fillRule,
@@ -328,6 +335,7 @@ int fill_glyph(i32 cmdOff, i32 cmdCount, i32 width, i32 height, i32 fillRule,
   const i32 *cmd = (const i32 *)(uintptr_t)cmdOff;
   g_cells = (i32 *)(uintptr_t)cellsOff;
   g_ycells = (i32 *)(uintptr_t)ycellsOff;
+  g_cursor = g_ycells + height;
   u8 *out = (u8 *)(uintptr_t)outOff;
 
   g_width = width;
@@ -341,7 +349,7 @@ int fill_glyph(i32 cmdOff, i32 cmdCount, i32 width, i32 height, i32 fillRule,
   g_curX = 0; g_curY = 0; g_curIdx = -1;
 
   // init ycells to null sentinel
-  for (i32 i = 0; i < height; i++) g_ycells[i] = g_nullIndex;
+  for (i32 i = 0; i < 2 * height; i++) g_ycells[i] = g_nullIndex;
   // init null cell
   i32 nb = g_nullIndex * 4;
   g_cells[nb + OFF_X] = CELL_MAX_X;
