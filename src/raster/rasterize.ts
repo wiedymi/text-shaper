@@ -205,12 +205,12 @@ interface CachedHint {
 
 const hintedGlyphCache = new WeakMap<Font, Map<string, CachedHint | null>>();
 
-// Keep one coverage path per glyph, shared by nominal and variation draws.
+// Keep device outlines at different sizes under one per-font limit.
 // A font can stay live while a document visits thousands of glyphs.
 const MAX_COVERAGE_PATHS = 256;
 const glyphCoveragePaths = new WeakMap<
 	Font,
-	Map<GlyphId, { outline: HintedGlyph | null; path: GlyphPath }>
+	Map<string, { outline: HintedGlyph | null; path: GlyphPath }>
 >();
 
 // Metric tables can be edited after fitting. Even a blank component can
@@ -816,6 +816,7 @@ function sameGlyphGeometry(a: HintedGlyph, b: HintedGlyph): boolean {
 function glyphCoveragePath(
 	font: Font,
 	glyphId: GlyphId,
+	size: number,
 	outline: HintedGlyph | Contour[],
 ): GlyphPath {
 	let paths = glyphCoveragePaths.get(font);
@@ -823,14 +824,15 @@ function glyphCoveragePath(
 		paths = new Map();
 		glyphCoveragePaths.set(font, paths);
 	}
-	let cached = paths.get(glyphId);
+	const key = `${glyphId}:${size}`;
+	let cached = paths.get(key);
 	if (!cached) {
 		if (paths.size >= MAX_COVERAGE_PATHS) {
 			const oldest = paths.keys().next().value;
 			if (oldest !== undefined) paths.delete(oldest);
 		}
 		cached = { outline: null, path: { commands: [], bounds: null } };
-		paths.set(glyphId, cached);
+		paths.set(key, cached);
 	}
 
 	const isVariation = Array.isArray(outline);
@@ -875,6 +877,7 @@ function renderGlyphOutline(
 	outline: HintedGlyph,
 	font: Font,
 	glyphId: GlyphId,
+	size: number,
 	offsetX: number,
 	offsetY: number,
 ): void {
@@ -884,7 +887,7 @@ function renderGlyphOutline(
 	const scale = 1 / ONE_PIXEL;
 	raster.correctPathCoverage(
 		bitmap,
-		glyphCoveragePath(font, glyphId, outline),
+		glyphCoveragePath(font, glyphId, size, outline),
 		scale,
 		scale,
 		offsetX,
@@ -1282,7 +1285,7 @@ export function rasterizeGlyphWithVariation(
 
 	raster.correctPathCoverage(
 		bitmap,
-		glyphCoveragePath(font, glyphId, contours),
+		glyphCoveragePath(font, glyphId, effectiveSize, contours),
 		scale,
 		-scale,
 		offsetX,
@@ -1446,6 +1449,7 @@ function rasterizeHintedGlyph(
 		hinted,
 		font,
 		glyphId,
+		fontSize,
 		offsetX,
 		offsetY,
 	);
@@ -1537,6 +1541,7 @@ function rasterizeUnhintedTrueType(
 		hinted,
 		font,
 		glyphId,
+		effectiveSize,
 		offsetX,
 		offsetY,
 	);
