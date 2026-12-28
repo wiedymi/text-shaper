@@ -789,8 +789,8 @@ export function breakIntoLines(
 			(groups?.[i + offset] ?? buffer.infos[i + offset].cluster) === cluster
 		);
 
-		// Accept an oversized cluster on its own. Otherwise use only a space
-		// that already fits, then reconsider the remaining word on the next line.
+		// Accept an oversized cluster on its own. Hidden controls stay
+		// with the surrounding content even when the line is already full.
 		let hidden = width === 0;
 		for (let j = start; hidden && j !== i; j += step)
 			hidden = isZeroWidthControl(buffer, j + offset);
@@ -802,24 +802,53 @@ export function breakIntoLines(
 			let breakAt = start;
 			if (spaceGlyph !== undefined && preferred === undefined)
 				preferred = preferredSourceBreaks(buffer, spaceGlyph, sourceGroups);
-			// Search backward from the width boundary through fitted whole groups.
-			if (preferred) {
+			const breaks = preferred;
+			if (breaks) {
+				// A source break must also separate complete attachment groups.
+				const canSplit = (j: number) =>
+					breaks[j] &&
+					(groups?.[j - 1] ?? buffer.infos[j - 1]!.cluster) !==
+						(groups?.[j] ?? buffer.infos[j]!.cluster);
 				for (let j = start; ; j -= step) {
-					if (preferred[j]) {
-						const before = j - step + offset;
-						const after = j + offset;
-						if (
-							(groups?.[before] ?? buffer.infos[before]!.cluster) !==
-							(groups?.[after] ?? buffer.infos[after]!.cluster)
-						) {
-							breakAt = j;
-							break;
-						}
+					if (canSplit(j)) {
+						breakAt = j;
+						break;
 					}
 					if (j === firstContentEnd) break;
 				}
+
+				// If no earlier break fits, keep overflowing word separators
+				// on this line. Preserve indentation and final whitespace.
+				if (breakAt === start && info.codepoint === 0x20) {
+					const hasText = (from: number, to: number) => {
+						for (let j = from; j !== to; j += step) {
+							const index = j + offset;
+							if (
+								buffer.infos[index]!.codepoint !== 0x20 &&
+								!isZeroWidthControl(buffer, index)
+							)
+								return true;
+						}
+						return false;
+					};
+					if (hasText(lineStart, start)) {
+						let next = start;
+						while (
+							next !== end &&
+							buffer.infos[next + offset]!.codepoint === 0x20
+						)
+							next += step;
+						if (next !== end && canSplit(next) && hasText(next, end))
+							breakAt = next;
+					}
+				}
 			}
-			lines.push(createLineBuffer(buffer, lineStart, breakAt));
+			const line = createLineBuffer(buffer, lineStart, breakAt);
+			// Only suppress the advance of the extra spaces on the line copy.
+			const extra = (breakAt - start) * step;
+			for (let j = 0; j < extra; j++)
+				line.positions[rtl ? j : line.length - 1 - j]!.xAdvance = 0;
+			lines.push(line);
 			breakPoints.push(breakAt);
 			i = lineStart = breakAt;
 			firstContentEnd = undefined;

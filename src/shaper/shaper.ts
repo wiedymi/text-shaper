@@ -1157,6 +1157,7 @@ function prepareInput(
 		script === "grek" ||
 		script === "cyrl" ||
 		script === "tfng" ||
+		script === "hani" ||
 		script === "kana" ||
 		script === "Zyyy" ||
 		script === "Zinh" ||
@@ -1385,7 +1386,9 @@ function shapeBuffer(
 			const previous = infos[i - 1]!;
 			if (
 				paired ||
-				(cp === 0x25cc &&
+				// Carry the base cluster through the spacing half of a split
+				// Thai or Lao SARA AM before any following marks inherit it.
+				((cp === 0x25cc || cp === 0xe32 || cp === 0xeb2) &&
 					input !== buffer &&
 					input.clusters[i] === input.clusters[i - 1]) ||
 				cp === 0x200d ||
@@ -1640,6 +1643,17 @@ function preShape(
 	) {
 		if (useJoining) setupUseMasks(buffer.infos);
 		setupArabicMasks(buffer.infos, true, context, script === "syrc");
+		if (script === "mong") {
+			// A positional ligature must match the letter and its free
+			// variation selector. Copy the resolved joining form only.
+			const { infos } = buffer;
+			for (let i = 1; i < infos.length; i++) {
+				const info = infos[i]!;
+				const cp = info.codepoint;
+				if ((cp >= 0x180b && cp <= 0x180d) || cp === 0x180f)
+					info.mask = (info.mask & ~0xf) | (infos[i - 1]!.mask & 0xf);
+			}
+		}
 		return ScriptReorder.None;
 	}
 

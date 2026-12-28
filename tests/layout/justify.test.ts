@@ -100,6 +100,53 @@ test("greedy breaks only use spaces that fit and avoid phantom final breaks", ()
 	expect(breakPoints).toEqual([2]);
 });
 
+test("a word that fills the line keeps its overflowing separator without a blank line", () => {
+	for (const direction of [Direction.LTR, Direction.RTL]) {
+		const rtl = direction === Direction.RTL;
+		const run = line("abc def  ghi");
+		run.direction = direction;
+		if (rtl) run.reverse();
+		const wrapped = breakIntoLines(run, 300, 32);
+		expect(wrapped.breakPoints).toEqual(rtl ? [8, 3] : [4, 9]);
+		expect(wrapped.lines.map(calculateLineWidth)).toEqual([300, 300, 300]);
+		expect(wrapped.lines.map((part) => part.clusters())).toEqual(
+			rtl
+				? [[3, 2, 1, 0], [8, 7, 6, 5, 4], [11, 10, 9]]
+				: [[0, 1, 2, 3], [4, 5, 6, 7, 8], [9, 10, 11]],
+		);
+		expect(run.positions.every((pos) => pos.xAdvance === 100)).toBe(true);
+		expect(breakIntoLines(run, 300).lines.map(calculateLineWidth)).toEqual([
+			300, 300, 300, 300,
+		]);
+	}
+});
+
+test("overflowing separators respect grouped text and hidden controls", () => {
+	for (const direction of [Direction.LTR, Direction.RTL]) {
+		const grouped = line("A  BC");
+		grouped.infos[1].cluster = 0;
+		const trailing = line("abc \u200e", [100, 100, 100, 100, 0]);
+		for (const run of [grouped, trailing]) {
+			run.direction = direction;
+			if (direction === Direction.RTL) run.reverse();
+		}
+		expect(breakIntoLines(grouped, 200, 32).lines.map(calculateLineWidth)).toEqual([
+			200, 200,
+		]);
+		expect(breakIntoLines(trailing, 300, 32).lines.map(calculateLineWidth)).toEqual([
+			300, 100,
+		]);
+	}
+});
+
+test("an overflowing space must not hide a mark or override a prohibited break", () => {
+	const marked = line("ab \u0301c", [100, 100, 100, 0, 100]);
+	marked.infos[3].cluster = 2;
+	expect(breakIntoLines(marked, 200, 32).breakPoints).toEqual([2]);
+	const joined = line("ab \u2060c", [100, 100, 100, 0, 100]);
+	expect(breakIntoLines(joined, 200, 32).breakPoints).toEqual([2]);
+});
+
 test("hidden controls do not create word boundaries when drawn with a space glyph", async () => {
 	const inter = await Font.loadAsync(
 		await Bun.file(

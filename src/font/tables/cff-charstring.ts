@@ -126,22 +126,14 @@ function readWidth(state: CharStringState, hasOperand: boolean): void {
 		state.width = hasOperand ? stackShift(state) : null;
 }
 
-/**
- * Execute a CFF charstring and return contours
- */
+// Keep head lazy while making the font's em available to direct CID lookups.
+export const cffFont = new WeakMap<CffTable, { readonly unitsPerEm: number }>();
+
+/** Execute a CFF charstring and return contours in font units. */
 export function executeCffCharString(
 	cff: CffTable,
 	glyphId: GlyphId,
 	fontIndex: number = 0,
-): Contour[] | null {
-	return getCffGlyphContours(cff, glyphId, fontIndex);
-}
-
-export function getCffGlyphContours(
-	cff: CffTable,
-	glyphId: GlyphId,
-	fontIndex: number,
-	font?: { readonly unitsPerEm: number },
 ): Contour[] | null {
 	const fd = selectFontDict(cff, glyphId, fontIndex);
 	const state = runCffCharString(cff, glyphId, fontIndex, fd);
@@ -171,7 +163,7 @@ export function getCffGlyphContours(
 	// A CID Font DICT maps into the Top DICT's glyph space, or into the
 	// em square if the Top DICT leaves its matrix out.
 	if (fd?.fontMatrix) {
-		const scale = matrix ? 1 : 1 / (font?.unitsPerEm ?? 1000);
+		const scale = matrix ? 1 : 1 / (cffFont.get(cff)?.unitsPerEm ?? 1000);
 		transformContours(contours, fd.fontMatrix, scale);
 	}
 	if (matrix) {

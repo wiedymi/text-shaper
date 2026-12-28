@@ -183,7 +183,10 @@ static combine(...builders: PathBuilder[]): PathBuilder
 
 ### Lazy Transforms
 
-Transforms are accumulated as a matrix and applied lazily when rendering or when `.apply()` is called.
+Chained transforms run in call order when rendering or when you call `.apply()`.
+For example, `.scale(2).translate(10, 0)` maps x = 1 to x = 12.
+Earlier versions applied chained 2D transforms in reverse order. To keep
+the old result of x = 22, use `.translate(10, 0).scale(2)`.
 
 #### scale()
 

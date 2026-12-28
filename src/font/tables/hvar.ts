@@ -222,7 +222,12 @@ export function parseItemVariationStore(reader: Reader): ItemVariationStore {
 					return value;
 				},
 				set(next: ItemVariationData) {
-					if (Object.isFrozen(itemVariationData))
+					// V8 can report a sealed array of accessors as frozen even
+					// though its length is still writable. Freezing locks both.
+					if (
+						Object.isFrozen(itemVariationData) &&
+						!Object.getOwnPropertyDescriptor(itemVariationData, "length")!.writable
+					)
 						throw new TypeError("Frozen item variation data");
 					if (this === itemVariationData) value = next;
 					else

@@ -586,44 +586,16 @@ export function flattenCompositeGlyph(
 /** LRU cache for composite glyph contours (per glyf table) */
 const compositeCache = new WeakMap<GlyfTable, Map<GlyphId, Contour[]>>();
 const COMPOSITE_CACHE_SIZE = 256;
-const variationContourCache = new WeakMap<
-	GlyfTable,
-	Map<string, Map<GlyphId, Contour[]>>
->();
+// Use one budget per font. A weight animation can visit a new set of
+// coordinates on every frame, even when the glyph IDs never change.
+const variationContourCache = new WeakMap<GlyfTable, Map<string, Contour[]>>();
 const VARIATION_CONTOUR_CACHE_SIZE = 256;
-
-function getAxisCoordsCacheKey(axisCoords: number[]): string {
-	let key = "";
-	for (let i = 0; i < axisCoords.length; i++) {
-		if (i > 0) key += ",";
-		key += axisCoords[i];
-	}
-	return key;
-}
 
 function getCompositeCache(glyf: GlyfTable): Map<GlyphId, Contour[]> {
 	let cache = compositeCache.get(glyf);
 	if (!cache) {
 		cache = new Map();
 		compositeCache.set(glyf, cache);
-	}
-	return cache;
-}
-
-function getVariationContourCache(
-	glyf: GlyfTable,
-	axisCoords: number[],
-): Map<GlyphId, Contour[]> {
-	let byKey = variationContourCache.get(glyf);
-	if (!byKey) {
-		byKey = new Map();
-		variationContourCache.set(glyf, byKey);
-	}
-	const key = getAxisCoordsCacheKey(axisCoords);
-	let cache = byKey.get(key);
-	if (!cache) {
-		cache = new Map();
-		byKey.set(key, cache);
 	}
 	return cache;
 }
@@ -1083,11 +1055,10 @@ export function getGlyphContoursWithVariation(
 	glyphId: GlyphId,
 	axisCoords?: number[],
 ): Contour[] {
-	if (axisCoords && axisCoords.length > 0) {
-		const cache = getVariationContourCache(glyf, axisCoords);
-		const cached = cache.get(glyphId);
-		if (cached !== undefined) return cached;
-	}
+	const key = axisCoords?.length ? `${glyphId}:${axisCoords.join(",")}` : "";
+	let cache = key ? variationContourCache.get(glyf) : undefined;
+	const cached = cache?.get(key);
+	if (cached !== undefined) return cached;
 
 	const glyph = parseGlyph(glyf, loca, glyphId);
 
@@ -1130,13 +1101,15 @@ export function getGlyphContoursWithVariation(
 		contours = applyVariationDeltas(contours, deltas);
 	}
 
-	if (axisCoords && axisCoords.length > 0) {
-		const cache = getVariationContourCache(glyf, axisCoords);
-		if (cache.size >= VARIATION_CONTOUR_CACHE_SIZE) {
+	if (key) {
+		if (!cache) {
+			cache = new Map();
+			variationContourCache.set(glyf, cache);
+		} else if (cache.size >= VARIATION_CONTOUR_CACHE_SIZE) {
 			const firstKey = cache.keys().next().value;
 			if (firstKey !== undefined) cache.delete(firstKey);
 		}
-		cache.set(glyphId, contours);
+		cache.set(key, contours);
 	}
 
 	return contours;

@@ -3,18 +3,15 @@ import { extractEdges, flattenEdge } from "./sdf.ts";
 import { FillRule } from "./types.ts";
 
 interface FillEdge {
-	x: number;
-	y: number;
+	startX: number;
+	startY: number;
 	endX: number;
 	endY: number;
 	winding: number;
-}
-
-interface Crossing {
+	// Positions at either end of the current slice and at the crossing.
 	top: number;
 	bottom: number;
 	x: number;
-	winding: number;
 }
 
 interface Interval {
@@ -179,13 +176,17 @@ interface CoverageFrame {
 	scaleY: number;
 	offsetX: number;
 	offsetY: number;
+	fillRule: FillRule;
+	// Sparse triples (x, y, coverage). Never retain the destination bitmap.
+	corrections: number[];
 }
 
 // A caller can edit the command array or its points between draws. Cache only
 // frames whose command coordinates still match the original values. Keep a
 // few placements so repeated letters can reuse checks within one text run.
-const MAX_ORDINARY_FRAMES = 8;
-const ordinaryFrames = new WeakMap<
+const MAX_FRAMES = 8;
+const MAX_CORRECTIONS = 512;
+const coverageFrames = new WeakMap<
 	PathCommand[],
 	{ commands: PathCommand[]; frames: CoverageFrame[] }
 >();
@@ -249,14 +250,19 @@ function isSimplePolygon(commands: PathCommand[]): boolean {
 }
 
 function edgeOrder(a: FillEdge, b: FillEdge): number {
-	return a.y - b.y || a.endY - b.endY || a.x - b.x || a.endX - b.endX;
+	return (
+		a.startY - b.startY ||
+		a.endY - b.endY ||
+		a.startX - b.startX ||
+		a.endX - b.endX
+	);
 }
 
 function interpolate(start: number, end: number, t: number): number {
 	return t <= 0.5 ? start + (end - start) * t : end + (start - end) * (1 - t);
 }
 
-function crossingTolerance(a: Crossing, b: Crossing): number {
+function crossingTolerance(a: FillEdge, b: FillEdge): number {
 	return (
 		(Math.abs(a.top) +
 			Math.abs(b.top) +
@@ -264,6 +270,73 @@ function crossingTolerance(a: Crossing, b: Crossing): number {
 			Math.abs(b.bottom)) *
 		(4 * Number.EPSILON)
 	);
+}
+
+function crossingOrder(a: FillEdge, b: FillEdge): number {
+	const dx = a.x - b.x;
+	return Math.abs(dx) > crossingTolerance(a, b) ? dx : a.bottom - b.bottom;
+}
+
+// A long line of text typically has only a few edges per column. If
+// crossings alternate in the same direction in every vertical slice,
+// all filled regions have the same unit winding. The ordinary raster
+// then needs no correction. Use the full sweep for ambiguous cases.
+function hasSingleWinding(edges: FillEdge[]): boolean {
+	edges.sort((a, b) => leftX(a) - leftX(b));
+	const active: FillEdge[] = [];
+	let direction = 0;
+	let next = 0;
+	let left = leftX(edges[0]!);
+	while (next < edges.length || active.length) {
+		while (next < edges.length && leftX(edges[next]!) === left)
+			active.push(edges[next++]!);
+		let right = next < edges.length ? leftX(edges[next]!) : Infinity;
+		let count = 0;
+		for (const edge of active) {
+			const end = Math.max(edge.startX, edge.endX);
+			if (end <= left) continue;
+			active[count++] = edge;
+			right = Math.min(right, end);
+		}
+		active.length = count;
+		// Avoid doing a second expensive sweep on dense columns.
+		if (count % 2 || count > 32) return false;
+		// Most edges stay in order between adjacent slices.
+		for (let i = 0; i < count; i++) {
+			const edge = active[i]!;
+			const { startX, startY, endX, endY } = edge;
+			const dx = endX - startX;
+			edge.top = interpolate(startY, endY, (left - startX) / dx);
+			edge.bottom = interpolate(startY, endY, (right - startX) / dx);
+			let j = i;
+			while (j > 0) {
+				const prev = active[j - 1]!;
+				if (
+					prev.top < edge.top ||
+					(prev.top === edge.top && prev.bottom <= edge.bottom)
+				)
+					break;
+				active[j--] = prev;
+			}
+			active[j] = edge;
+		}
+		let last = -Infinity;
+		for (let i = 0; i < count; i++) {
+			const edge = active[i]!;
+			const dir = edge.startX < edge.endX ? edge.winding : -edge.winding;
+			direction ||= dir;
+			// A change in order between the two ends means edges crossed.
+			if (dir !== (i % 2 ? -direction : direction) || edge.bottom < last)
+				return false;
+			last = edge.bottom;
+		}
+		left = right;
+	}
+	return true;
+}
+
+function leftX(edge: FillEdge): number {
+	return Math.min(edge.startX, edge.endX);
 }
 
 /** Mean width to the left of a moving edge, clipped to one pixel. */
@@ -303,27 +376,36 @@ export function correctFillCoverage(
 		(commands.length <= 5 && isSimplePolygon(commands))
 	)
 		return;
-	const cached = ordinaryFrames.get(commands);
+	const cached = coverageFrames.get(commands);
 	const same = cached && sameCommands(commands, cached.commands);
-	if (
-		same &&
-		cached.frames.some(
-			(frame) =>
-				frame.width === width &&
-				frame.height === height &&
-				frame.scaleX === scaleX &&
-				frame.scaleY === scaleY &&
-				frame.offsetX === offsetX &&
-				frame.offsetY === offsetY,
-		)
-	)
-		return;
+	if (same) {
+		for (const frame of cached.frames) {
+			if (
+				frame.width !== width ||
+				frame.height !== height ||
+				frame.scaleX !== scaleX ||
+				frame.scaleY !== scaleY ||
+				frame.offsetX !== offsetX ||
+				frame.offsetY !== offsetY ||
+				(frame.corrections.length > 0 && frame.fillRule !== fillRule)
+			)
+				continue;
+			const pixels = frame.corrections;
+			for (let i = 0; i < pixels.length; i += 3) {
+				writePixel(pixels[i]!, pixels[i + 1]!, pixels[i + 2]!);
+			}
+			return;
+		}
+	}
 
 	const outline = extractEdges(path, scaleX, offsetX, offsetY, false, scaleY);
 	// A curve and its retrace can wind to zero while their ordinary
 	// tessellations differ. Recompute those pixels even with no net winding.
 	const retraces = retracedCurveBoxes(outline, width, height);
 	const edges: FillEdge[] = [];
+	// The vertical sweep needs complete contours, including horizontal edges.
+	const checkColumns =
+		width > height && commands.length > 64 && retraces.length === 0;
 	for (const edge of outline) {
 		// Use finer curve segments for the coverage calculation than for distance fields.
 		const points = flattenEdge(edge, 0.5);
@@ -332,26 +414,36 @@ export function correctFillCoverage(
 			const b = points[i]!;
 			const start = a.y < b.y ? a : b;
 			const end = start === a ? b : a;
-			if (start.y === end.y || start.y >= height || end.y <= 0) continue;
 			if (
 				!Number.isFinite(end.x - start.x) ||
 				!Number.isFinite(end.y - start.y)
 			)
 				return;
 			edges.push({
-				x: start.x,
-				y: start.y,
+				startX: start.x,
+				startY: start.y,
 				endX: end.x,
 				endY: end.y,
 				winding: start === a ? 1 : -1,
+				top: 0,
+				bottom: 0,
+				x: 0,
 			});
 		}
 	}
+	if (checkColumns && edges.length > 0 && hasSingleWinding(edges))
+		edges.length = 0;
 	edges.sort(edgeOrder);
 	// Compact repeated edges before any pair of crossings is compared. This
 	// also removes coincident contours that cancel throughout the outline.
 	let edgeCount = 0;
 	for (const edge of edges) {
+		if (
+			edge.startY === edge.endY ||
+			edge.startY >= height ||
+			edge.endY <= 0
+		)
+			continue;
 		const previous = edges[edgeCount - 1];
 		if (previous && edgeOrder(previous, edge) === 0) {
 			previous.winding += edge.winding;
@@ -360,14 +452,18 @@ export function correctFillCoverage(
 		}
 	}
 	edges.length = edgeCount;
+	// Keep the previous crossing order. Most edges remain sorted through
+	// the next event, especially for outlines spanning a full line of text.
 	const active: FillEdge[] = [];
-	const crossings: Crossing[] = [];
-	const crossingPool: Crossing[] = [];
 	const intervals: Interval[] = [];
 	const evenOdd = fillRule === FillRule.EvenOdd;
 	let next = 0;
-	let corrected = false;
-	let firstRow = Math.max(0, Math.floor(edges[0]?.y ?? height));
+	// Bound scratch space even for very wide, sparsely populated masks.
+	const tileWidth = Math.min(width, 4096);
+	let areas: Float64Array | undefined;
+	let signs: Uint8Array | undefined;
+	const corrections: number[] = [];
+	let firstRow = Math.max(0, Math.floor(edges[0]?.startY ?? height));
 	for (const box of retraces) firstRow = Math.min(firstRow, box.top);
 	for (let y = firstRow; y < height; y++) {
 		let intervalCount = 0;
@@ -378,11 +474,11 @@ export function correctFillCoverage(
 		let multipleStart = width;
 		let multipleEnd = 0;
 		for (let top = y; top < y + 1; ) {
-			while (next < edges.length && edges[next]!.y <= top) {
+			while (next < edges.length && edges[next]!.startY <= top) {
 				const edge = edges[next++]!;
 				if (edge.winding !== 0) active.push(edge);
 			}
-			let bottom = Math.min(y + 1, edges[next]?.y ?? height);
+			let bottom = Math.min(y + 1, edges[next]?.startY ?? height);
 			let count = 0;
 			for (const edge of active) {
 				if (edge.endY <= top) continue;
@@ -390,37 +486,22 @@ export function correctFillCoverage(
 				bottom = Math.min(bottom, edge.endY);
 			}
 			active.length = count;
-			crossings.length = count;
 			for (let i = 0; i < count; i++) {
-				const { x, y, endX, endY, winding } = active[i]!;
-				const atTop = interpolate(x, endX, (top - y) / (endY - y));
-				const atBottom = interpolate(x, endX, (bottom - y) / (endY - y));
-				crossingPool[i] ??= {
-					top: 0,
-					bottom: 0,
-					x: 0,
-					winding: 0,
-				};
-				const crossing = crossingPool[i]!;
-				crossing.top = atTop;
-				crossing.x = atTop;
-				crossing.bottom = atBottom;
-				crossing.winding = winding;
-				crossings[i] = crossing;
+				const edge = active[i]!;
+				const { startX, startY, endX, endY } = edge;
+				const dy = endY - startY;
+				edge.top = interpolate(startX, endX, (top - startY) / dy);
+				edge.bottom = interpolate(startX, endX, (bottom - startY) / dy);
+				edge.x = edge.top;
 			}
 			// Stop at edge vertices and crossings. The crossing order is fixed
 			// between events, so the filled intervals sweep out trapezoids.
 			for (let t = 0; t < 1 && count > 1; ) {
-				crossings.sort((a, b) => {
-					const dx = a.x - b.x;
-					return Math.abs(dx) > crossingTolerance(a, b)
-						? dx
-						: a.bottom - b.bottom;
-				});
+				active.sort(crossingOrder);
 				let end = 1;
 				for (let i = 1; i < count; i++) {
-					const a = crossings[i - 1]!;
-					const b = crossings[i]!;
+					const a = active[i - 1]!;
+					const b = active[i]!;
 					const gap = b.x - a.x;
 					if (gap <= crossingTolerance(a, b) || a.bottom <= b.bottom) continue;
 					const event = t + (1 - t) * (gap / (gap + a.bottom - b.bottom));
@@ -429,8 +510,8 @@ export function correctFillCoverage(
 
 				let winding = 0;
 				for (let i = 0; i < count; i++) {
-					const left = crossings[i]!;
-					const right = crossings[i + 1];
+					const left = active[i]!;
+					const right = active[i + 1];
 					const leftBottom = interpolate(left.top, left.bottom, end);
 					winding += left.winding;
 					if (winding !== 0 && right) {
@@ -494,34 +575,48 @@ export function correctFillCoverage(
 			first = Math.min(first, box.left);
 			last = Math.max(last, box.right);
 		}
-		for (let x = first; x < last; x++) {
-			let signs = 0;
-			let area = 0;
+		// Visit only the pixels an interval touches. Accumulate intervals in
+		// scan order so each pixel sees exactly the same floating-point sum.
+		for (let left = first; left < last; left += tileWidth) {
+			const right = Math.min(last, left + tileWidth);
+			areas ??= new Float64Array(tileWidth);
+			signs ??= new Uint8Array(tileWidth);
+			areas.fill(0, 0, right - left);
+			signs.fill(0, 0, right - left);
+			for (const box of retraces) {
+				if (y < box.top || y >= box.bottom) continue;
+				if (box.left < right && box.right > left)
+					signs.fill(3, Math.max(0, box.left - left), box.right - left);
+			}
 			for (let i = 0; i < intervalCount; i++) {
 				const interval = intervals[i]!;
-				if (x < interval.start || x >= interval.end) continue;
+				const start = Math.max(left, interval.start);
+				const end = Math.min(right, interval.end);
 				const winding = interval.winding;
-				signs |= Math.abs(winding) > 1 ? 3 : winding > 0 ? 1 : 2;
-				if (!evenOdd || winding % 2 !== 0) {
-					area +=
-						(pixelWidth(interval.rightTop, interval.rightBottom, x) -
-							pixelWidth(interval.leftTop, interval.leftBottom, x)) *
-						interval.height;
+				const sign = Math.abs(winding) > 1 ? 3 : winding > 0 ? 1 : 2;
+				const filled = !evenOdd || winding % 2 !== 0;
+				for (let x = start; x < end; x++) {
+					signs[x - left] |= sign;
+					if (filled) {
+						areas[x - left] +=
+							(pixelWidth(interval.rightTop, interval.rightBottom, x) -
+								pixelWidth(interval.leftTop, interval.leftBottom, x)) *
+							interval.height;
+					}
 				}
 			}
-			if (
-				signs === 3 ||
-				retraces.some(
-					(box) =>
-						x >= box.left && x < box.right && y >= box.top && y < box.bottom,
-				)
-			) {
-				corrected = true;
-				writePixel(x, y, Math.max(0, Math.min(255, Math.floor(area * 256))));
+			for (let x = left; x < right; x++) {
+				if (signs[x - left] !== 3) continue;
+				const area = areas[x - left]!;
+				const coverage = Math.max(0, Math.min(255, Math.floor(area * 256)));
+				// One extra triple marks a frame too dense to cache.
+				if (corrections.length <= 3 * MAX_CORRECTIONS)
+					corrections.push(x, y, coverage);
+				writePixel(x, y, coverage);
 			}
 		}
 		if (active.length === 0) {
-			let nextRow = Math.floor(edges[next]?.y ?? height);
+			let nextRow = Math.floor(edges[next]?.startY ?? height);
 			for (const box of retraces) {
 				if (box.bottom > y + 1)
 					nextRow = Math.min(nextRow, Math.max(y + 1, box.top));
@@ -530,16 +625,24 @@ export function correctFillCoverage(
 			y = Math.max(y, nextRow - 1);
 		}
 	}
-	if (!corrected) {
-		const frame = { width, height, scaleX, scaleY, offsetX, offsetY };
-		if (same) {
-			if (cached.frames.length === MAX_ORDINARY_FRAMES) cached.frames.shift();
-			cached.frames.push(frame);
-		} else {
-			ordinaryFrames.set(commands, {
-				commands: commands.map((command) => ({ ...command })),
-				frames: [frame],
-			});
-		}
+	if (corrections.length > 3 * MAX_CORRECTIONS) return;
+	const frame = {
+		width,
+		height,
+		scaleX,
+		scaleY,
+		offsetX,
+		offsetY,
+		fillRule,
+		corrections,
+	};
+	if (same) {
+		if (cached.frames.length === MAX_FRAMES) cached.frames.shift();
+		cached.frames.push(frame);
+	} else {
+		coverageFrames.set(commands, {
+			commands: commands.map((command) => ({ ...command })),
+			frames: [frame],
+		});
 	}
 }

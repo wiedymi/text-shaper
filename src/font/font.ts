@@ -11,8 +11,9 @@ import {
 } from "./tables/cbdt.ts";
 import { type CffTable, parseCff } from "./tables/cff.ts";
 import {
+	cffFont,
 	executeCff2CharString,
-	getCffGlyphContours,
+	executeCffCharString,
 } from "./tables/cff-charstring.ts";
 import { type Cff2Table, parseCff2 } from "./tables/cff2.ts";
 import { type CmapTable, getGlyphId, readCmap } from "./tables/cmap.ts";
@@ -585,6 +586,7 @@ export class Font {
 		if (this._cff === undefined) {
 			const reader = this.getTableReader(Tags.CFF);
 			this._cff = reader ? parseCff(reader) : null;
+			if (this._cff?.topDicts[0]?.ros) cffFont.set(this._cff, this);
 		}
 		return this._cff;
 	}
@@ -973,7 +975,7 @@ export class Font {
 		// Try CFF
 		const cff = this.cff;
 		if (cff) {
-			return getCffGlyphContours(cff, glyphId, 0, this);
+			return executeCffCharString(cff, glyphId);
 		}
 		// Try CFF2
 		if (this.cff2) {

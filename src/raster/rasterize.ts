@@ -12,6 +12,7 @@ import {
 	applyVariationDeltas,
 	CompositeFlag,
 	type CompositeGlyph,
+	type Contour,
 	type SimpleGlyph,
 	shouldScaleComponentOffset,
 } from "../font/tables/glyf.ts";
@@ -42,7 +43,6 @@ import {
 	type GlyphPath,
 	getGlyphPath,
 	getVariationContours,
-	type PathCommand,
 	STROKE_OVERLAP,
 } from "../render/path.ts";
 import {
@@ -205,11 +205,12 @@ interface CachedHint {
 
 const hintedGlyphCache = new WeakMap<Font, Map<string, CachedHint | null>>();
 
-// Keep the last outline at device coordinates for each glyph. A repeated
-// nominal draw rebuilds the points, so compare their values before reuse.
+// Keep one coverage path per glyph, shared by nominal and variation draws.
+// A font can stay live while a document visits thousands of glyphs.
+const MAX_COVERAGE_PATHS = 256;
 const glyphCoveragePaths = new WeakMap<
 	Font,
-	Map<GlyphId, { outline: HintedGlyph; path: GlyphPath }>
+	Map<GlyphId, { outline: HintedGlyph | null; path: GlyphPath }>
 >();
 
 // Metric tables can be edited after fitting. Even a blank component can
@@ -815,18 +816,45 @@ function sameGlyphGeometry(a: HintedGlyph, b: HintedGlyph): boolean {
 function glyphCoveragePath(
 	font: Font,
 	glyphId: GlyphId,
-	outline: HintedGlyph,
+	outline: HintedGlyph | Contour[],
 ): GlyphPath {
 	let paths = glyphCoveragePaths.get(font);
 	if (!paths) {
 		paths = new Map();
 		glyphCoveragePaths.set(font, paths);
 	}
-	const cached = paths.get(glyphId);
-	if (cached && sameGlyphGeometry(outline, cached.outline)) return cached.path;
+	let cached = paths.get(glyphId);
+	if (!cached) {
+		if (paths.size >= MAX_COVERAGE_PATHS) {
+			const oldest = paths.keys().next().value;
+			if (oldest !== undefined) paths.delete(oldest);
+		}
+		cached = { outline: null, path: { commands: [], bounds: null } };
+		paths.set(glyphId, cached);
+	}
+
+	const isVariation = Array.isArray(outline);
+	if (
+		!isVariation &&
+		cached.outline &&
+		sameGlyphGeometry(outline, cached.outline)
+	)
+		return cached.path;
+
+	const { commands } = cached.path;
+	cached.outline = null;
+	commands.length = 0;
+	if (isVariation) {
+		// Rebuild from the current variation, even when the axes are unchanged.
+		// The coverage cache checks all coordinates on this stable array before
+		// reusing a frame, so changes to source contours are visible too.
+		for (const contour of outline) {
+			for (const command of contourToPath(contour)) commands.push(command);
+		}
+		return cached.path;
+	}
 
 	// Use the same implied conics and subpixel positions as the ordinary sweep.
-	const commands: PathCommand[] = [];
 	decomposeHintedGlyph(
 		{
 			moveTo: (x, y) => commands.push({ type: "M", x, y }),
@@ -837,9 +865,8 @@ function glyphCoveragePath(
 		0,
 		0,
 	);
-	const path = { commands, bounds: null };
-	paths.set(glyphId, { outline, path });
-	return path;
+	cached.outline = outline;
+	return cached.path;
 }
 
 function renderGlyphOutline(
@@ -1255,7 +1282,7 @@ export function rasterizeGlyphWithVariation(
 
 	raster.correctPathCoverage(
 		bitmap,
-		{ commands: contours.flatMap(contourToPath), bounds: null },
+		glyphCoveragePath(font, glyphId, contours),
 		scale,
 		-scale,
 		offsetX,

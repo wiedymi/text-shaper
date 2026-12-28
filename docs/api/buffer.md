@@ -68,10 +68,15 @@ typographic metrics when `USE_TYPO_METRICS` is set and the `hhea` metrics
 otherwise. For a varied face it also applies any `MVAR` adjustments to those
 metrics. Passing `direction: "ltr"` or `direction: "rtl"` to the shaper
 overrides the buffer direction.
+
 `breakIntoLines` measures horizontal widths. It keeps glyphs from reordered
 source clusters on the same line. It also keeps each horizontal mark with its
 base, for both OpenType and fallback positioning.
 Supply the nominal space glyph ID to prefer breaks at word boundaries.
+If a separator between words overflows and no earlier word break fits,
+the line keeps the overflowing U+0020 spaces with zero advance. This avoids
+a line containing only the separator. The original buffer stays unchanged.
+Trailing spaces at the end of the input keep their widths.
 The wrapper follows Unicode rules for retained source spaces, including
 em spaces, thin spaces, and tabs. A break after an em space or tab also
 keeps any following combining marks on that line when the Unicode rules

@@ -481,7 +481,7 @@ export class PathBuilder {
 	 * Rasterize to bitmap with explicit size
 	 */
 	rasterize(options: RasterOptions): BitmapBuilder {
-		const transformedPath = this.applyTransformToPath();
+		const transformedPath = this.pathForRaster();
 		const {
 			width = 100,
 			height = 100,
@@ -512,7 +512,7 @@ export class PathBuilder {
 	 * Rasterize with auto-computed size from bounds
 	 */
 	rasterizeAuto(options?: AutoRasterOptions): BitmapBuilder {
-		const transformedPath = this.applyTransformToPath();
+		const transformedPath = this.pathForRaster();
 		const {
 			padding = 1,
 			scale = 1,
@@ -557,7 +557,7 @@ export class PathBuilder {
 		gradient: Gradient,
 		options: RasterOptions,
 	): BitmapBuilder {
-		const transformedPath = this.applyTransformToPath();
+		const transformedPath = this.pathForRaster();
 		const {
 			width = 100,
 			height = 100,
@@ -883,6 +883,12 @@ export class PathBuilder {
 	}
 
 	// === Private Helpers ===
+
+	// Rasterization only reads commands. Keep identity paths stable so
+	// repeated draws can reuse their coverage calculations.
+	private pathForRaster(): GlyphPath {
+		return this.hasTransform() ? this.applyTransformToPath() : this._path;
+	}
 
 	/**
 	 * Apply accumulated transforms to path

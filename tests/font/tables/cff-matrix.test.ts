@@ -65,5 +65,6 @@ test("CFF applies the selected CID font matrix before the top matrix", () => {
 
 test("CFF uses head units per em when only the CID Font DICT has a matrix", () => {
 	const font = fontWithCff(cid2000, 2000);
+	expect(executeCffCharString(font.cff!, 2)).toEqual(sheared);
 	expect(font.getGlyphContours(2)).toEqual(sheared);
 });
