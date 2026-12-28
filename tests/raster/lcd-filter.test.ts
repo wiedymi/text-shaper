@@ -286,7 +286,7 @@ describe("raster/lcd-filter", () => {
 			}
 		});
 
-		test("preserves RGB channels correctly", () => {
+		test("blends RGB channel values directly using their coverage", () => {
 			const path = createRectPath(0, 0, 3, 3);
 			const lcd = rasterizeLcd(path, 5, 5, 1.0, 1, 1);
 
@@ -296,10 +296,7 @@ describe("raster/lcd-filter", () => {
 
 			const rgba = lcdToRGBA(lcd, [255, 255, 255], [0, 0, 0]);
 
-			expect(rgba[0]).toBeLessThanOrEqual(255);
-			expect(rgba[1]).toBeLessThanOrEqual(255);
-			expect(rgba[2]).toBeLessThanOrEqual(255);
-			expect(rgba[3]).toBe(255);
+			expect(rgba.subarray(0, 4)).toEqual(new Uint8Array([0, 127, 191, 255]));
 		});
 
 		test("works with LCD_V bitmap", () => {

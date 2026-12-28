@@ -13,11 +13,9 @@ const zoom = ref(4)
 const showMode = ref<'rgb' | 'median' | 'channels'>('rgb')
 
 const canvas = ref<HTMLCanvasElement | null>(null)
-const channelCanvases = ref<{
-  r: HTMLCanvasElement | null,
-  g: HTMLCanvasElement | null,
-  b: HTMLCanvasElement | null
-}>({ r: null, g: null, b: null })
+const redCanvas = ref<HTMLCanvasElement | null>(null)
+const greenCanvas = ref<HTMLCanvasElement | null>(null)
+const blueCanvas = ref<HTMLCanvasElement | null>(null)
 
 const msdfInfo = ref<{
   width: number
@@ -37,7 +35,11 @@ async function renderMsdfPreview() {
   try {
     const { renderMsdf, getGlyphPath, median } = await import('text-shaper')
 
-    const codepoint = character.value.codePointAt(0) || 0
+    const codepoint = character.value.codePointAt(0)
+    if (codepoint === undefined) {
+      msdfInfo.value = null
+      return
+    }
     const glyphId = props.font.glyphId(codepoint)
 
     if (glyphId === 0 && codepoint !== 0) {
@@ -157,6 +159,8 @@ async function renderMsdfPreview() {
 
     // Draw channel previews if in channels mode
     if (showMode.value === 'channels') {
+      // The channel canvases can mount after msdfInfo updates.
+      await nextTick()
       drawChannels(bitmap, zoom.value)
     }
   } catch (e) {
@@ -167,13 +171,8 @@ async function renderMsdfPreview() {
 }
 
 function drawChannels(bitmap: any, zoomLevel: number) {
-  const channels = [
-    { canvas: channelCanvases.value.r, idx: 0, color: [255, 0, 0] },
-    { canvas: channelCanvases.value.g, idx: 1, color: [0, 255, 0] },
-    { canvas: channelCanvases.value.b, idx: 2, color: [0, 0, 255] },
-  ]
-
-  for (const { canvas: cvs, idx, color } of channels) {
+  const channels = [redCanvas.value, greenCanvas.value, blueCanvas.value]
+  for (const [idx, cvs] of channels.entries()) {
     if (!cvs) continue
 
     const ctx = cvs.getContext('2d')
@@ -192,7 +191,7 @@ function drawChannels(bitmap: any, zoomLevel: number) {
         const value = bitmap.buffer[srcIdx]
         const dstIdx = (y * bitmap.width + x) * 4
 
-        // Show as grayscale with color tint
+        // Show this channel as grayscale.
         rgba[dstIdx] = value
         rgba[dstIdx + 1] = value
         rgba[dstIdx + 2] = value
@@ -310,7 +309,7 @@ onMounted(() => {
     <template v-else>
       <div v-if="error" class="error">{{ error }}</div>
 
-      <div class="preview-section">
+      <div v-show="character && !error" class="preview-section">
         <label>Multi-channel Signed Distance Field</label>
         <div class="canvas-container">
           <canvas ref="canvas"></canvas>
@@ -319,15 +318,15 @@ onMounted(() => {
         <div v-if="showMode === 'channels' && msdfInfo" class="channel-previews">
           <div class="channel-preview">
             <span class="channel-label red">Red Channel</span>
-            <canvas ref="el => channelCanvases.r = el"></canvas>
+            <canvas ref="redCanvas"></canvas>
           </div>
           <div class="channel-preview">
             <span class="channel-label green">Green Channel</span>
-            <canvas ref="el => channelCanvases.g = el"></canvas>
+            <canvas ref="greenCanvas"></canvas>
           </div>
           <div class="channel-preview">
             <span class="channel-label blue">Blue Channel</span>
-            <canvas ref="el => channelCanvases.b = el"></canvas>
+            <canvas ref="blueCanvas"></canvas>
           </div>
         </div>
 

@@ -23,12 +23,12 @@ const rgba = glyph(font, glyphId)
 ### Pipe Style
 
 ```typescript
-import { pipe, $scale, $rotate, $rasterize, $blur, $toRGBA, getGlyphPath } from "text-shaper";
+import { pipe, $rotate, $rasterizeAuto, $blur, $toRGBA, getGlyphPath } from "text-shaper";
 
 const path = getGlyphPath(font, glyphId);
 if (path) {
-  const rgba = pipe(path, $scale(2, 2), $rotate(Math.PI / 4),
-    $rasterize({ width: 100, height: 100, scale: 0.02 }), $blur(5), $toRGBA);
+  const rgba = pipe(path, $rotate(Math.PI / 4),
+    $rasterizeAuto({ scale: 48 / font.unitsPerEm, padding: 10 }), $blur(5), $toRGBA);
 }
 ```
 
@@ -66,7 +66,7 @@ const rgba = builder?.scale(2).rasterizeAuto().toRGBA();
 
 ### glyphVar()
 
-Create a `PathBuilder` from a variable font glyph with axis coordinates.
+Create a `PathBuilder` from a variable font glyph with normalized coordinates in `fvar` axis order.
 
 ```typescript
 function glyphVar(font: Font, glyphId: GlyphId, axisCoords: number[]): PathBuilder | null
@@ -120,11 +120,11 @@ function combine(...paths: PathBuilder[]): PathBuilder
 
 **Example:**
 ```typescript
-const h = glyph(font, hGlyphId)?.translate(0, 0);
-const i = glyph(font, iGlyphId)?.translate(100, 0);
+const h = glyph(font, hGlyphId);
+const i = glyph(font, iGlyphId)?.translate(font.advanceWidth(hGlyphId), 0);
 
 if (h && i) {
-  const combined = combine(h, i).scale(2).rasterizeAuto().toRGBA();
+  const combined = combine(h, i).rasterizeAuto({ scale: 48 / font.unitsPerEm }).toRGBA();
 }
 ```
 
@@ -243,7 +243,14 @@ matrix(m: Matrix2D): PathBuilder
 
 #### perspective()
 
-Apply 3D perspective matrix.
+Apply a projective matrix to the path.
+A matrix with a positive constant divisor applies an affine transform.
+Before the first projection, it leaves that projection's divisor limit intact.
+An affine transform after perspective stays after that projection's division,
+even when another projective matrix follows it.
+Consecutive projections combine when the intervening affine transforms form
+an exact identity, such as two translations that cancel. A common positive
+multiplier on a projective matrix preserves the drawing and its divisor limit.
 
 ```typescript
 perspective(m: Matrix3x3): PathBuilder
@@ -251,7 +258,7 @@ perspective(m: Matrix3x3): PathBuilder
 
 #### perspectiveVanish()
 
-Create perspective with vanishing point.
+Translate the path by the negative vanishing point coordinates, multiplied by `strength`.
 
 ```typescript
 perspectiveVanish(vanishingPointX: number, vanishingPointY: number, strength: number): PathBuilder
@@ -357,7 +364,10 @@ getTransformMatrix(): Matrix2D
 
 #### getTransformMatrix3D()
 
-Get the accumulated 3D transform matrix.
+Get the accumulated 3D matrix coefficients. When an affine transform separates
+projections, rendering applies each projection's divisor limit at its own stage.
+When consecutive matrices have extreme coefficients, their combined matrix can
+use a different common positive multiplier to keep the coefficients finite.
 
 ```typescript
 getTransformMatrix3D(): Matrix3x3 | null
@@ -383,7 +393,7 @@ interface RasterOptions {
   offsetY?: number;
   padding?: number;
   pixelMode?: PixelMode;
-  fillRule?: FillRule;
+  fillRule?: FillRule;   // Defaults to the rule in the path flags
   flipY?: boolean;
 }
 ```
@@ -402,7 +412,7 @@ interface AutoRasterOptions {
   padding?: number;    // Default: 1
   scale?: number;      // Default: 1
   pixelMode?: PixelMode;
-  fillRule?: FillRule;
+  fillRule?: FillRule;   // Defaults to the rule in the path flags
   flipY?: boolean;
 }
 ```
@@ -438,8 +448,13 @@ const gradient: LinearGradient = {
 };
 
 const rgba = glyph(font, glyphId)
-  ?.scale(2)
-  .rasterizeWithGradient(gradient, { width: 100, height: 100 })
+  ?.rasterizeWithGradient(gradient, {
+    width: 100,
+    height: 100,
+    scale: 56 / font.unitsPerEm,
+    offsetX: 10,
+    offsetY: 70,
+  })
   .toRGBA();
 ```
 
@@ -469,7 +484,15 @@ interface SdfOptions {
 **Example:**
 ```typescript
 const sdf = glyph(font, glyphId)
-  ?.toSdf({ width: 64, height: 64, scale: 0.05, spread: 4 })
+  ?.toSdf({
+    width: 64,
+    height: 64,
+    scale: 40 / font.unitsPerEm,
+    spread: 4,
+    offsetX: 8,
+    offsetY: 48,
+    flipY: true,
+  })
   .toGray();
 ```
 
@@ -497,9 +520,19 @@ toMsdf(options: MsdfOptions): BitmapBuilder
 **Example:**
 ```typescript
 const msdf = glyph(font, glyphId)
-  ?.toMsdf({ width: 64, height: 64, scale: 0.05, spread: 4 })
-  .toRGBA();
+  ?.toMsdf({
+    width: 64,
+    height: 64,
+    scale: 40 / font.unitsPerEm,
+    spread: 4,
+    offsetX: 8,
+    offsetY: 48,
+    flipY: true,
+  })
+  .toBitmap();
 ```
+
+Use `msdf.buffer` for the original distance values. Each row has `msdf.width * 3` bytes in RGB order.
 
 #### toMsdfAuto()
 
@@ -561,7 +594,7 @@ strokeAsymmetricCombined(options: AsymmetricStrokeOptions): PathBuilder
 
 #### toSVG()
 
-Convert to SVG path data string.
+Convert to SVG path data. Coordinates use the same 10× units as `pathToSVG`.
 
 ```typescript
 toSVG(options?: SVGOptions): string
@@ -569,7 +602,8 @@ toSVG(options?: SVGOptions): string
 
 #### toSVGElement()
 
-Convert to complete SVG element.
+Convert to a complete SVG element. When a path has drawing segments, its SVG
+frame uses their bounds. Isolated move commands stay in the path data.
 
 ```typescript
 toSVGElement(options?: SVGElementOptions): string
@@ -745,7 +779,7 @@ boxBlur(radius: number): BitmapBuilder
 
 #### cascadeBlur()
 
-Cascade blur (fast for large radii, O(1) per pixel).
+Cascade blur with the pixel-mode rules described in [cascadeBlur](./raster.md#cascadeblur).
 
 ```typescript
 cascadeBlur(radiusX: number, radiusY?: number): BitmapBuilder
@@ -761,7 +795,7 @@ adaptiveBlur(radiusX: number, radiusY?: number): BitmapBuilder
 
 #### fastBlur()
 
-Fast Gaussian blur using cascade algorithm. Recommended for large radii (> 3 pixels).
+Gaussian blur with equal radii. Uses the cascade algorithm for Gray and Mono input.
 
 ```typescript
 fastBlur(radius: number): BitmapBuilder
@@ -838,6 +872,7 @@ resize(width: number, height: number): BitmapBuilder
 #### resizeBilinear()
 
 Resize with bilinear interpolation.
+For RGBA bitmaps, each color contributes in proportion to its alpha.
 
 ```typescript
 resizeBilinear(width: number, height: number): BitmapBuilder
@@ -887,7 +922,7 @@ expandMetrics(options: RasterEffectOptions): RasterMetrics & {
 
 #### blend()
 
-Alpha blend another bitmap at position.
+Add another Gray bitmap's coverage multiplied by opacity.
 
 ```typescript
 blend(other: BitmapBuilder | Bitmap, x: number, y: number, opacity?: number): BitmapBuilder
@@ -895,7 +930,8 @@ blend(other: BitmapBuilder | Bitmap, x: number, y: number, opacity?: number): Bi
 
 #### composite()
 
-Composite using Porter-Duff "over" operation.
+Composite two grayscale masks using Porter-Duff "over". The `x` and `y`
+offsets are measured right and down from the top-left pixel of the destination.
 
 ```typescript
 composite(other: BitmapBuilder | Bitmap, x?: number, y?: number): BitmapBuilder
@@ -1130,8 +1166,7 @@ const blurred = glyph(font, glyphId)
 const boldItalic = glyph(font, glyphId)
   ?.embolden(50)       // Path-level bold
   .italic(12)          // 12-degree italic
-  .scale(2)
-  .rasterize({ width: 100, height: 100 })
+  .rasterizeAuto({ scale: 48 / font.unitsPerEm, padding: 2 })
   .embolden(1, 1)      // Bitmap-level additional bold
   .toRGBA();
 
@@ -1159,14 +1194,16 @@ const shadow = glyphPath
 // Create main glyph
 const main = glyphPath.rasterizeAuto({ padding: 20 });
 
-// Composite shadow + main
-const result = shadow.composite(main).toRGBA();
+// Place the main glyph relative to the shadow bitmap's top-left corner.
+const x = main.bearingX - shadow.bearingX;
+const y = shadow.bearingY - main.bearingY;
+const result = shadow.composite(main, x, y).toRGBA();
 ```
 
 ### Canvas Rendering
 
 ```typescript
-const path = glyph(font, glyphId)?.scale(2);
+const path = glyph(font, glyphId)?.scale(48 / font.unitsPerEm);
 if (path) {
   path.toCanvas(ctx, {
     offsetX: 100,
@@ -1179,15 +1216,15 @@ if (path) {
 ### Combining Multiple Glyphs
 
 ```typescript
-import { glyph, combine } from "text-shaper";
+import { char, combine, glyph } from "text-shaper";
 
-const h = glyph(font, font.glyphId("H".charCodeAt(0))!)?.translate(0, 0);
-const i = glyph(font, font.glyphId("i".charCodeAt(0))!)?.translate(50, 0);
+const hGlyphId = font.glyphIdForChar("H");
+const h = glyph(font, hGlyphId);
+const i = char(font, "i")?.translate(font.advanceWidth(hGlyphId), 0);
 
 if (h && i) {
   const combined = combine(h, i)
-    .scale(2)
-    .rasterizeAuto()
+    .rasterizeAuto({ scale: 48 / font.unitsPerEm })
     .toRGBA();
 }
 ```
@@ -1258,6 +1295,8 @@ const rgba = atlasToRGBA(atlas);
 ### MSDF Atlas Building
 
 Build multi-channel signed distance field atlases for scalable GPU text.
+Blank glyphs such as spaces use a 1 × 1 tile with zero distance-field bytes.
+Use each entry's `advance` to position the next glyph, including after a space.
 
 ```typescript
 import { buildMsdfAtlas, buildMsdfAsciiAtlas, msdfAtlasToRGBA } from "text-shaper";
@@ -1303,6 +1342,8 @@ const shapedGlyphs = glyphBufferToShapedGlyphs(shaped);
 // Render to canvas
 renderShapedText(ctx, font, shapedGlyphs, {
   fontSize: 24,
+  x: 12,
+  y: 36, // Baseline in canvas pixels
   fill: "black"
 });
 
@@ -1321,13 +1362,16 @@ Generate signed distance fields for scalable GPU text.
 // Single glyph SDF
 const sdf = glyph(font, glyphId)
   ?.toSdfAuto({ spread: 8, scale: 0.1 })
-  .toGray();
+  .toBitmap();
 
 // Single glyph MSDF (better quality)
 const msdf = glyph(font, glyphId)
   ?.toMsdfAuto({ spread: 8, scale: 0.1 })
-  .toRGBA();
+  .toBitmap();
 ```
+
+Use `sdf.buffer` for single-channel distance values and `msdf.buffer` for RGB
+distance values. Each bitmap supplies its texture dimensions in `width` and `rows`.
 
 ### Asymmetric Stroke Effects
 

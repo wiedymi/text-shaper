@@ -2,8 +2,8 @@
  * Bitmap manipulation utilities
  */
 
-import { type Bitmap, createBitmap, PixelMode } from "./types.ts";
 import type { Matrix2D, Matrix3x3 } from "../render/outline-transform.ts";
+import { type Bitmap, createBitmap, PixelMode } from "./types.ts";
 
 export interface BitmapTransformOptions {
 	/** Glyph bearing X (left edge from origin) */
@@ -35,7 +35,8 @@ export interface RasterEffectOptions {
 
 /**
  * Embolden a bitmap by dilating pixel values
- * Makes text bolder by spreading coverage in x and y directions
+ * Makes text bolder by spreading coverage in x and y directions.
+ * RGBA color maxima use only pixels with nonzero alpha.
  * @param bitmap Source bitmap to embolden
  * @param xStrength Horizontal dilation strength in pixels
  * @param yStrength Vertical dilation strength in pixels
@@ -46,6 +47,9 @@ export function emboldenBitmap(
 	xStrength: number,
 	yStrength: number,
 ): Bitmap {
+	// A larger search window cannot reach any additional source pixels.
+	xStrength = Math.min(xStrength, bitmap.width);
+	yStrength = Math.min(yStrength, bitmap.rows);
 	if (xStrength === 0 && yStrength === 0) {
 		return copyBitmap(bitmap);
 	}
@@ -71,7 +75,7 @@ export function emboldenBitmap(
 						const sy = y + dy;
 
 						if (sx >= 0 && sx < bitmap.width && sy >= 0 && sy < bitmap.rows) {
-							const val = bitmap.buffer[sy * bitmap.pitch + sx] ?? 0;
+							const val = bitmap.buffer[getRowOffset(bitmap, sy) + sx] ?? 0;
 							maxVal = Math.max(maxVal, val);
 						}
 					}
@@ -99,7 +103,7 @@ export function emboldenBitmap(
 						const sy = y + dy;
 
 						if (sx >= 0 && sx < bitmap.width && sy >= 0 && sy < bitmap.rows) {
-							const byteIdx = sy * bitmap.pitch + (sx >> 3);
+							const byteIdx = getRowOffset(bitmap, sy) + (sx >> 3);
 							const bitIdx = 7 - (sx & 7);
 							const bit = ((bitmap.buffer[byteIdx] ?? 0) >> bitIdx) & 1;
 							if (bit) {
@@ -118,42 +122,32 @@ export function emboldenBitmap(
 				}
 			}
 		}
-	} else if (
-		bitmap.pixelMode === PixelMode.LCD ||
-		bitmap.pixelMode === PixelMode.LCD_V
-	) {
+	} else {
+		const channels = bitmap.pixelMode === PixelMode.RGBA ? 4 : 3;
 		for (let y = 0; y < bitmap.rows; y++) {
 			for (let x = 0; x < bitmap.width; x++) {
-				let maxR = 0,
-					maxG = 0,
-					maxB = 0;
-
+				const dst = y * result.pitch + x * channels;
 				for (
-					let dy = -Math.floor(yStrength);
-					dy <= Math.ceil(yStrength);
-					dy++
+					let sy = Math.max(0, y - Math.floor(yStrength));
+					sy <= Math.min(bitmap.rows - 1, y + Math.ceil(yStrength));
+					sy++
 				) {
+					const row = getRowOffset(bitmap, sy);
 					for (
-						let dx = -Math.floor(xStrength);
-						dx <= Math.ceil(xStrength);
-						dx++
+						let sx = Math.max(0, x - Math.floor(xStrength));
+						sx <= Math.min(bitmap.width - 1, x + Math.ceil(xStrength));
+						sx++
 					) {
-						const sx = x + dx;
-						const sy = y + dy;
-
-						if (sx >= 0 && sx < bitmap.width && sy >= 0 && sy < bitmap.rows) {
-							const idx = sy * bitmap.pitch + sx * 3;
-							maxR = Math.max(maxR, bitmap.buffer[idx] ?? 0);
-							maxG = Math.max(maxG, bitmap.buffer[idx + 1] ?? 0);
-							maxB = Math.max(maxB, bitmap.buffer[idx + 2] ?? 0);
+						const src = row + sx * channels;
+						if (channels === 4 && !bitmap.buffer[src + 3]) continue;
+						for (let c = 0; c < channels; c++) {
+							result.buffer[dst + c] = Math.max(
+								result.buffer[dst + c],
+								bitmap.buffer[src + c] ?? 0,
+							);
 						}
 					}
 				}
-
-				const dstIdx = y * result.pitch + x * 3;
-				result.buffer[dstIdx] = maxR;
-				result.buffer[dstIdx + 1] = maxG;
-				result.buffer[dstIdx + 2] = maxB;
 			}
 		}
 	}
@@ -162,10 +156,10 @@ export function emboldenBitmap(
 }
 
 /**
- * Convert bitmap between pixel modes
+ * Convert between Gray and Mono, from either to LCD or LCD_V, or from LCD or LCD_V to Gray.
  * @param bitmap Source bitmap to convert
  * @param targetMode Target pixel format
- * @returns New bitmap in the target format
+ * @returns The input if the mode matches, a zero-filled target bitmap for unsupported pairs, or the converted bitmap.
  */
 export function convertBitmap(bitmap: Bitmap, targetMode: PixelMode): Bitmap {
 	if (bitmap.pixelMode === targetMode) {
@@ -177,7 +171,7 @@ export function convertBitmap(bitmap: Bitmap, targetMode: PixelMode): Bitmap {
 	if (bitmap.pixelMode === PixelMode.Gray && targetMode === PixelMode.Mono) {
 		for (let y = 0; y < bitmap.rows; y++) {
 			for (let x = 0; x < bitmap.width; x++) {
-				const gray = bitmap.buffer[y * bitmap.pitch + x] ?? 0;
+				const gray = bitmap.buffer[getRowOffset(bitmap, y) + x] ?? 0;
 				if (gray >= 128) {
 					const byteIdx = y * result.pitch + (x >> 3);
 					const bitIdx = 7 - (x & 7);
@@ -191,7 +185,7 @@ export function convertBitmap(bitmap: Bitmap, targetMode: PixelMode): Bitmap {
 	) {
 		for (let y = 0; y < bitmap.rows; y++) {
 			for (let x = 0; x < bitmap.width; x++) {
-				const byteIdx = y * bitmap.pitch + (x >> 3);
+				const byteIdx = getRowOffset(bitmap, y) + (x >> 3);
 				const bitIdx = 7 - (x & 7);
 				const bit = ((bitmap.buffer[byteIdx] ?? 0) >> bitIdx) & 1;
 				result.buffer[y * result.pitch + x] = bit ? 255 : 0;
@@ -199,11 +193,11 @@ export function convertBitmap(bitmap: Bitmap, targetMode: PixelMode): Bitmap {
 		}
 	} else if (
 		bitmap.pixelMode === PixelMode.Gray &&
-		targetMode === PixelMode.LCD
+		(targetMode === PixelMode.LCD || targetMode === PixelMode.LCD_V)
 	) {
 		for (let y = 0; y < bitmap.rows; y++) {
 			for (let x = 0; x < bitmap.width; x++) {
-				const gray = bitmap.buffer[y * bitmap.pitch + x] ?? 0;
+				const gray = bitmap.buffer[getRowOffset(bitmap, y) + x] ?? 0;
 				const dstIdx = y * result.pitch + x * 3;
 				result.buffer[dstIdx] = gray;
 				result.buffer[dstIdx + 1] = gray;
@@ -212,11 +206,11 @@ export function convertBitmap(bitmap: Bitmap, targetMode: PixelMode): Bitmap {
 		}
 	} else if (
 		bitmap.pixelMode === PixelMode.Mono &&
-		targetMode === PixelMode.LCD
+		(targetMode === PixelMode.LCD || targetMode === PixelMode.LCD_V)
 	) {
 		for (let y = 0; y < bitmap.rows; y++) {
 			for (let x = 0; x < bitmap.width; x++) {
-				const byteIdx = y * bitmap.pitch + (x >> 3);
+				const byteIdx = getRowOffset(bitmap, y) + (x >> 3);
 				const bitIdx = 7 - (x & 7);
 				const bit = ((bitmap.buffer[byteIdx] ?? 0) >> bitIdx) & 1;
 				const val = bit ? 255 : 0;
@@ -227,25 +221,13 @@ export function convertBitmap(bitmap: Bitmap, targetMode: PixelMode): Bitmap {
 			}
 		}
 	} else if (
-		bitmap.pixelMode === PixelMode.Gray &&
-		targetMode === PixelMode.LCD_V
-	) {
-		for (let y = 0; y < bitmap.rows; y++) {
-			for (let x = 0; x < bitmap.width; x++) {
-				const gray = bitmap.buffer[y * bitmap.pitch + x] ?? 0;
-				const dstIdx = y * result.pitch + x * 3;
-				result.buffer[dstIdx] = gray;
-				result.buffer[dstIdx + 1] = gray;
-				result.buffer[dstIdx + 2] = gray;
-			}
-		}
-	} else if (
-		bitmap.pixelMode === PixelMode.LCD &&
+		(bitmap.pixelMode === PixelMode.LCD ||
+			bitmap.pixelMode === PixelMode.LCD_V) &&
 		targetMode === PixelMode.Gray
 	) {
 		for (let y = 0; y < bitmap.rows; y++) {
 			for (let x = 0; x < bitmap.width; x++) {
-				const srcIdx = y * bitmap.pitch + x * 3;
+				const srcIdx = getRowOffset(bitmap, y) + x * 3;
 				const r = bitmap.buffer[srcIdx] ?? 0;
 				const g = bitmap.buffer[srcIdx + 1] ?? 0;
 				const b = bitmap.buffer[srcIdx + 2] ?? 0;
@@ -257,8 +239,46 @@ export function convertBitmap(bitmap: Bitmap, targetMode: PixelMode): Bitmap {
 	return result;
 }
 
+/** In-place writes must not change pixels that will be read later. */
+function stableSource(dst: Bitmap, src: Bitmap, x: number, y: number): Bitmap {
+	const a = src.buffer;
+	const b = dst.buffer;
+	if (
+		(src === dst && x === 0 && y === 0) ||
+		a.byteOffset + a.byteLength <= b.byteOffset ||
+		b.byteOffset + b.byteLength <= a.byteOffset ||
+		(a.buffer !== b.buffer &&
+			!(isSharedBuffer(a.buffer) && isSharedBuffer(b.buffer)))
+	)
+		return src;
+	return copyBitmap(src);
+}
+
+const sharedByteLength =
+	typeof SharedArrayBuffer === "undefined"
+		? undefined
+		: Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, "byteLength")
+				?.get;
+
+function isSharedBuffer(buffer: ArrayBufferLike): boolean {
+	if (buffer instanceof ArrayBuffer) return false;
+	// Structured cloning can create distinct handles to the same shared memory.
+	// The native getter also identifies shared buffers from other realms.
+	if (!sharedByteLength)
+		return (
+			Object.prototype.toString.call(buffer) === "[object SharedArrayBuffer]"
+		);
+	try {
+		sharedByteLength.call(buffer);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
 /**
- * Alpha blend src bitmap onto dst bitmap at position (x, y)
+ * Add source coverage multiplied by opacity to the destination at (x, y), capped at 255.
+ * Both bitmaps must use PixelMode.Gray.
  * @param dst Destination bitmap to blend onto (modified in place)
  * @param src Source bitmap to blend
  * @param x X position in destination
@@ -278,6 +298,7 @@ export function blendBitmap(
 
 	opacity = Math.max(0, Math.min(1, opacity));
 
+	src = stableSource(dst, src, x, y);
 	const startX = Math.max(0, -x);
 	const startY = Math.max(0, -y);
 	const endX = Math.min(src.width, dst.width - x);
@@ -289,11 +310,14 @@ export function blendBitmap(
 			const dy = y + sy;
 
 			if (dx >= 0 && dx < dst.width && dy >= 0 && dy < dst.rows) {
-				const srcVal = src.buffer[sy * src.pitch + sx] ?? 0;
-				const dstVal = dst.buffer[dy * dst.pitch + dx] ?? 0;
+				const srcVal = src.buffer[getRowOffset(src, sy) + sx] ?? 0;
+				const dstVal = dst.buffer[getRowOffset(dst, dy) + dx] ?? 0;
 
 				const blended = dstVal + srcVal * opacity;
-				dst.buffer[dy * dst.pitch + dx] = Math.min(255, Math.floor(blended));
+				dst.buffer[getRowOffset(dst, dy) + dx] = Math.min(
+					255,
+					Math.floor(blended),
+				);
 			}
 		}
 	}
@@ -328,51 +352,34 @@ export function resizeBitmap(
 	newHeight: number,
 ): Bitmap {
 	const result = createBitmap(newWidth, newHeight, bitmap.pixelMode);
+	if (bitmap.width === 0 || bitmap.rows === 0) return result;
 
-	const xRatio = bitmap.width / newWidth;
-	const yRatio = bitmap.rows / newHeight;
-
-	if (bitmap.pixelMode === PixelMode.Gray) {
-		for (let y = 0; y < newHeight; y++) {
-			for (let x = 0; x < newWidth; x++) {
-				const sx = Math.floor(x * xRatio);
-				const sy = Math.floor(y * yRatio);
-				result.buffer[y * result.pitch + x] =
-					bitmap.buffer[sy * bitmap.pitch + sx] ?? 0;
-			}
-		}
-	} else if (bitmap.pixelMode === PixelMode.Mono) {
-		for (let y = 0; y < newHeight; y++) {
-			for (let x = 0; x < newWidth; x++) {
-				const sx = Math.floor(x * xRatio);
-				const sy = Math.floor(y * yRatio);
-
-				const srcByteIdx = sy * bitmap.pitch + (sx >> 3);
-				const srcBitIdx = 7 - (sx & 7);
-				const bit = ((bitmap.buffer[srcByteIdx] ?? 0) >> srcBitIdx) & 1;
-
-				if (bit) {
-					const dstByteIdx = y * result.pitch + (x >> 3);
-					const dstBitIdx = 7 - (x & 7);
-					result.buffer[dstByteIdx] |= 1 << dstBitIdx;
+	// Divide after multiplying. Precomputing the ratio can move an exact
+	// pixel boundary into the previous pixel (for example, 49 * (2 / 98)).
+	const mono = bitmap.pixelMode === PixelMode.Mono;
+	const channels =
+		bitmap.pixelMode === PixelMode.Gray
+			? 1
+			: bitmap.pixelMode === PixelMode.RGBA
+				? 4
+				: 3;
+	for (let y = 0; y < result.rows; y++) {
+		const row = getRowOffset(
+			bitmap,
+			Math.floor((y * bitmap.rows) / result.rows),
+		);
+		for (let x = 0; x < result.width; x++) {
+			const sx = Math.floor((x * bitmap.width) / result.width);
+			if (mono) {
+				if (bitmap.buffer[row + (sx >> 3)] & (0x80 >> (sx & 7))) {
+					result.buffer[y * result.pitch + (x >> 3)] |= 0x80 >> (x & 7);
 				}
-			}
-		}
-	} else if (
-		bitmap.pixelMode === PixelMode.LCD ||
-		bitmap.pixelMode === PixelMode.LCD_V
-	) {
-		for (let y = 0; y < newHeight; y++) {
-			for (let x = 0; x < newWidth; x++) {
-				const sx = Math.floor(x * xRatio);
-				const sy = Math.floor(y * yRatio);
-
-				const srcIdx = sy * bitmap.pitch + sx * 3;
-				const dstIdx = y * result.pitch + x * 3;
-
-				result.buffer[dstIdx] = bitmap.buffer[srcIdx] ?? 0;
-				result.buffer[dstIdx + 1] = bitmap.buffer[srcIdx + 1] ?? 0;
-				result.buffer[dstIdx + 2] = bitmap.buffer[srcIdx + 2] ?? 0;
+			} else {
+				const srcIdx = row + sx * channels;
+				const dstIdx = y * result.pitch + x * channels;
+				for (let c = 0; c < channels; c++) {
+					result.buffer[dstIdx + c] = bitmap.buffer[srcIdx + c] ?? 0;
+				}
 			}
 		}
 	}
@@ -382,7 +389,7 @@ export function resizeBitmap(
 
 /**
  * Resize bitmap using bilinear interpolation
- * Produces smoother results than nearest-neighbor, ideal for downsampling
+ * Produces smoother results than nearest-neighbor. RGBA colors are weighted by alpha.
  * @param bitmap Source bitmap to resize
  * @param newWidth Target width in pixels
  * @param newHeight Target height in pixels
@@ -393,72 +400,65 @@ export function resizeBitmapBilinear(
 	newWidth: number,
 	newHeight: number,
 ): Bitmap {
-	const result = createBitmap(newWidth, newHeight, bitmap.pixelMode);
-
-	const xRatio = (bitmap.width - 1) / Math.max(1, newWidth - 1);
-	const yRatio = (bitmap.rows - 1) / Math.max(1, newHeight - 1);
-
-	if (bitmap.pixelMode === PixelMode.Gray) {
-		for (let y = 0; y < newHeight; y++) {
-			const srcY = y * yRatio;
-			const y0 = Math.floor(srcY);
-			const y1 = Math.min(y0 + 1, bitmap.rows - 1);
-			const yFrac = srcY - y0;
-
-			for (let x = 0; x < newWidth; x++) {
-				const srcX = x * xRatio;
-				const x0 = Math.floor(srcX);
-				const x1 = Math.min(x0 + 1, bitmap.width - 1);
-				const xFrac = srcX - x0;
-
-				const p00 = bitmap.buffer[y0 * bitmap.pitch + x0] ?? 0;
-				const p10 = bitmap.buffer[y0 * bitmap.pitch + x1] ?? 0;
-				const p01 = bitmap.buffer[y1 * bitmap.pitch + x0] ?? 0;
-				const p11 = bitmap.buffer[y1 * bitmap.pitch + x1] ?? 0;
-
-				const top = p00 + (p10 - p00) * xFrac;
-				const bottom = p01 + (p11 - p01) * xFrac;
-				const value = top + (bottom - top) * yFrac;
-
-				result.buffer[y * result.pitch + x] = Math.round(value);
-			}
-		}
-	} else if (bitmap.pixelMode === PixelMode.Mono) {
-		// For mono, fall back to nearest-neighbor (bilinear doesn't make sense for 1-bit)
+	if (bitmap.pixelMode === PixelMode.Mono) {
 		return resizeBitmap(bitmap, newWidth, newHeight);
-	} else if (
-		bitmap.pixelMode === PixelMode.LCD ||
-		bitmap.pixelMode === PixelMode.LCD_V
-	) {
-		for (let y = 0; y < newHeight; y++) {
-			const srcY = y * yRatio;
-			const y0 = Math.floor(srcY);
-			const y1 = Math.min(y0 + 1, bitmap.rows - 1);
-			const yFrac = srcY - y0;
+	}
+	const result = createBitmap(newWidth, newHeight, bitmap.pixelMode);
+	if (bitmap.width === 0 || bitmap.rows === 0) return result;
+	const channels =
+		bitmap.pixelMode === PixelMode.Gray
+			? 1
+			: bitmap.pixelMode === PixelMode.RGBA
+				? 4
+				: 3;
+	// Use integer weights until the last division so exact half steps
+	// always round up, including when interpolating on both axes.
+	const dx = Math.max(1, result.width - 1);
+	const dy = Math.max(1, result.rows - 1);
+	const divisor = dx * dy;
 
-			for (let x = 0; x < newWidth; x++) {
-				const srcX = x * xRatio;
-				const x0 = Math.floor(srcX);
-				const x1 = Math.min(x0 + 1, bitmap.width - 1);
-				const xFrac = srcX - x0;
+	for (let y = 0; y < result.rows; y++) {
+		const srcY = y * (bitmap.rows - 1);
+		const y0 = Math.floor(srcY / dy);
+		const row0 = getRowOffset(bitmap, y0);
+		const row1 = getRowOffset(bitmap, Math.min(y0 + 1, bitmap.rows - 1));
+		const wy = srcY - y0 * dy;
 
-				const idx00 = y0 * bitmap.pitch + x0 * 3;
-				const idx10 = y0 * bitmap.pitch + x1 * 3;
-				const idx01 = y1 * bitmap.pitch + x0 * 3;
-				const idx11 = y1 * bitmap.pitch + x1 * 3;
-
-				for (let c = 0; c < 3; c++) {
-					const p00 = bitmap.buffer[idx00 + c] ?? 0;
-					const p10 = bitmap.buffer[idx10 + c] ?? 0;
-					const p01 = bitmap.buffer[idx01 + c] ?? 0;
-					const p11 = bitmap.buffer[idx11 + c] ?? 0;
-
-					const top = p00 + (p10 - p00) * xFrac;
-					const bottom = p01 + (p11 - p01) * xFrac;
-					const value = top + (bottom - top) * yFrac;
-
-					result.buffer[y * result.pitch + x * 3 + c] = Math.round(value);
-				}
+		for (let x = 0; x < result.width; x++) {
+			const srcX = x * (bitmap.width - 1);
+			const x0 = Math.floor(srcX / dx);
+			const x1 = Math.min(x0 + 1, bitmap.width - 1);
+			const wx = srcX - x0 * dx;
+			const dstIdx = y * result.pitch + x * channels;
+			if (channels === 4) {
+				sampleBilinearRgba(
+					bitmap.buffer,
+					result.buffer,
+					dstIdx,
+					row0 + x0 * 4,
+					row0 + x1 * 4,
+					row1 + x0 * 4,
+					row1 + x1 * 4,
+					(dx - wx) * (dy - wy),
+					wx * (dy - wy),
+					(dx - wx) * wy,
+					wx * wy,
+					divisor,
+				);
+				continue;
+			}
+			for (let c = 0; c < channels; c++) {
+				const left = x0 * channels + c;
+				const right = x1 * channels + c;
+				const top =
+					bitmap.buffer[row0 + left] * (dx - wx) +
+					bitmap.buffer[row0 + right] * wx;
+				const bottom =
+					bitmap.buffer[row1 + left] * (dx - wx) +
+					bitmap.buffer[row1 + right] * wx;
+				result.buffer[dstIdx + c] = Math.round(
+					(top * (dy - wy) + bottom * wy) / divisor,
+				);
 			}
 		}
 	}
@@ -485,6 +485,7 @@ export function addBitmaps(
 		return;
 	}
 
+	src = stableSource(dst, src, srcX, srcY);
 	const startX = Math.max(0, -srcX);
 	const startY = Math.max(0, -srcY);
 	const endX = Math.min(src.width, dst.width - srcX);
@@ -498,9 +499,9 @@ export function addBitmaps(
 			const dx = srcX + sx;
 			if (dx < 0 || dx >= dst.width) continue;
 
-			const srcVal = src.buffer[sy * src.pitch + sx] ?? 0;
-			const dstVal = dst.buffer[dy * dst.pitch + dx] ?? 0;
-			dst.buffer[dy * dst.pitch + dx] = Math.min(255, srcVal + dstVal);
+			const srcVal = src.buffer[getRowOffset(src, sy) + sx] ?? 0;
+			const dstVal = dst.buffer[getRowOffset(dst, dy) + dx] ?? 0;
+			dst.buffer[getRowOffset(dst, dy) + dx] = Math.min(255, srcVal + dstVal);
 		}
 	}
 }
@@ -524,6 +525,7 @@ export function mulBitmaps(
 		return;
 	}
 
+	src = stableSource(dst, src, srcX, srcY);
 	const startX = Math.max(0, -srcX);
 	const startY = Math.max(0, -srcY);
 	const endX = Math.min(src.width, dst.width - srcX);
@@ -537,10 +539,10 @@ export function mulBitmaps(
 			const dx = srcX + sx;
 			if (dx < 0 || dx >= dst.width) continue;
 
-			const srcVal = src.buffer[sy * src.pitch + sx] ?? 0;
-			const dstVal = dst.buffer[dy * dst.pitch + dx] ?? 0;
+			const srcVal = src.buffer[getRowOffset(src, sy) + sx] ?? 0;
+			const dstVal = dst.buffer[getRowOffset(dst, dy) + dx] ?? 0;
 			// Use integer math for speed: (a * b + 127) / 255 ≈ (a * b) >> 8
-			dst.buffer[dy * dst.pitch + dx] = Math.floor(
+			dst.buffer[getRowOffset(dst, dy) + dx] = Math.floor(
 				(srcVal * dstVal + 127) / 255,
 			);
 		}
@@ -566,6 +568,7 @@ export function subBitmaps(
 		return;
 	}
 
+	src = stableSource(dst, src, srcX, srcY);
 	const startX = Math.max(0, -srcX);
 	const startY = Math.max(0, -srcY);
 	const endX = Math.min(src.width, dst.width - srcX);
@@ -579,9 +582,9 @@ export function subBitmaps(
 			const dx = srcX + sx;
 			if (dx < 0 || dx >= dst.width) continue;
 
-			const srcVal = src.buffer[sy * src.pitch + sx] ?? 0;
-			const dstVal = dst.buffer[dy * dst.pitch + dx] ?? 0;
-			dst.buffer[dy * dst.pitch + dx] = Math.max(0, dstVal - srcVal);
+			const srcVal = src.buffer[getRowOffset(src, sy) + sx] ?? 0;
+			const dstVal = dst.buffer[getRowOffset(dst, dy) + dx] ?? 0;
+			dst.buffer[getRowOffset(dst, dy) + dx] = Math.max(0, dstVal - srcVal);
 		}
 	}
 }
@@ -605,6 +608,7 @@ export function compositeBitmaps(
 		return;
 	}
 
+	src = stableSource(dst, src, srcX, srcY);
 	const startX = Math.max(0, -srcX);
 	const startY = Math.max(0, -srcY);
 	const endX = Math.min(src.width, dst.width - srcX);
@@ -618,11 +622,11 @@ export function compositeBitmaps(
 			const dx = srcX + sx;
 			if (dx < 0 || dx >= dst.width) continue;
 
-			const srcVal = src.buffer[sy * src.pitch + sx] ?? 0;
-			const dstVal = dst.buffer[dy * dst.pitch + dx] ?? 0;
+			const srcVal = src.buffer[getRowOffset(src, sy) + sx] ?? 0;
+			const dstVal = dst.buffer[getRowOffset(dst, dy) + dx] ?? 0;
 			// src + dst * (255 - src) / 255
 			const result = srcVal + Math.floor((dstVal * (255 - srcVal) + 127) / 255);
-			dst.buffer[dy * dst.pitch + dx] = Math.min(255, result);
+			dst.buffer[getRowOffset(dst, dy) + dx] = Math.min(255, result);
 		}
 	}
 }
@@ -642,60 +646,7 @@ export function shiftBitmap(
 ): Bitmap {
 	const result = createBitmap(bitmap.width, bitmap.rows, bitmap.pixelMode);
 
-	if (bitmap.pixelMode === PixelMode.Gray) {
-		for (let y = 0; y < bitmap.rows; y++) {
-			const sy = y - shiftY;
-			if (sy < 0 || sy >= bitmap.rows) continue;
-
-			for (let x = 0; x < bitmap.width; x++) {
-				const sx = x - shiftX;
-				if (sx < 0 || sx >= bitmap.width) continue;
-
-				result.buffer[y * result.pitch + x] =
-					bitmap.buffer[sy * bitmap.pitch + sx] ?? 0;
-			}
-		}
-	} else if (bitmap.pixelMode === PixelMode.Mono) {
-		for (let y = 0; y < bitmap.rows; y++) {
-			const sy = y - shiftY;
-			if (sy < 0 || sy >= bitmap.rows) continue;
-
-			for (let x = 0; x < bitmap.width; x++) {
-				const sx = x - shiftX;
-				if (sx < 0 || sx >= bitmap.width) continue;
-
-				const srcByteIdx = sy * bitmap.pitch + (sx >> 3);
-				const srcBitIdx = 7 - (sx & 7);
-				const bit = ((bitmap.buffer[srcByteIdx] ?? 0) >> srcBitIdx) & 1;
-
-				if (bit) {
-					const dstByteIdx = y * result.pitch + (x >> 3);
-					const dstBitIdx = 7 - (x & 7);
-					result.buffer[dstByteIdx] |= 1 << dstBitIdx;
-				}
-			}
-		}
-	} else if (
-		bitmap.pixelMode === PixelMode.LCD ||
-		bitmap.pixelMode === PixelMode.LCD_V
-	) {
-		for (let y = 0; y < bitmap.rows; y++) {
-			const sy = y - shiftY;
-			if (sy < 0 || sy >= bitmap.rows) continue;
-
-			for (let x = 0; x < bitmap.width; x++) {
-				const sx = x - shiftX;
-				if (sx < 0 || sx >= bitmap.width) continue;
-
-				const srcIdx = sy * bitmap.pitch + sx * 3;
-				const dstIdx = y * result.pitch + x * 3;
-
-				result.buffer[dstIdx] = bitmap.buffer[srcIdx] ?? 0;
-				result.buffer[dstIdx + 1] = bitmap.buffer[srcIdx + 1] ?? 0;
-				result.buffer[dstIdx + 2] = bitmap.buffer[srcIdx + 2] ?? 0;
-			}
-		}
-	}
+	blitBitmap(bitmap, result, shiftX, shiftY);
 
 	return result;
 }
@@ -703,7 +654,7 @@ export function shiftBitmap(
 /**
  * Fix outline bitmap by removing glyph interior
  * Used when you want only the border, not the filled shape
- * Result: outline = outline - glyph (where glyph coverage > threshold)
+ * Sets matching outline pixels to zero when glyph coverage meets the threshold.
  * @param outlineBitmap Outline bitmap to fix (modified in place)
  * @param glyphBitmap Glyph bitmap containing filled shape
  * @param glyphX X position of glyph in outline (default: 0)
@@ -724,6 +675,7 @@ export function fixOutline(
 		return;
 	}
 
+	glyphBitmap = stableSource(outlineBitmap, glyphBitmap, glyphX, glyphY);
 	const startX = Math.max(0, -glyphX);
 	const startY = Math.max(0, -glyphY);
 	const endX = Math.min(glyphBitmap.width, outlineBitmap.width - glyphX);
@@ -737,10 +689,11 @@ export function fixOutline(
 			const ox = glyphX + gx;
 			if (ox < 0 || ox >= outlineBitmap.width) continue;
 
-			const glyphVal = glyphBitmap.buffer[gy * glyphBitmap.pitch + gx] ?? 0;
+			const glyphVal =
+				glyphBitmap.buffer[getRowOffset(glyphBitmap, gy) + gx] ?? 0;
 			if (glyphVal >= threshold) {
 				// Zero out outline where glyph is solid
-				outlineBitmap.buffer[oy * outlineBitmap.pitch + ox] = 0;
+				outlineBitmap.buffer[getRowOffset(outlineBitmap, oy) + ox] = 0;
 			}
 		}
 	}
@@ -765,6 +718,7 @@ export function maxBitmaps(
 		return;
 	}
 
+	src = stableSource(dst, src, srcX, srcY);
 	const startX = Math.max(0, -srcX);
 	const startY = Math.max(0, -srcY);
 	const endX = Math.min(src.width, dst.width - srcX);
@@ -778,9 +732,9 @@ export function maxBitmaps(
 			const dx = srcX + sx;
 			if (dx < 0 || dx >= dst.width) continue;
 
-			const srcVal = src.buffer[sy * src.pitch + sx] ?? 0;
-			const dstVal = dst.buffer[dy * dst.pitch + dx] ?? 0;
-			dst.buffer[dy * dst.pitch + dx] = Math.max(srcVal, dstVal);
+			const srcVal = src.buffer[getRowOffset(src, sy) + sx] ?? 0;
+			const dstVal = dst.buffer[getRowOffset(dst, dy) + dx] ?? 0;
+			dst.buffer[getRowOffset(dst, dy) + dx] = Math.max(srcVal, dstVal);
 		}
 	}
 }
@@ -802,31 +756,14 @@ export function padBitmap(
 	padRight: number,
 	padBottom: number,
 ): Bitmap {
-	const newWidth = bitmap.width + padLeft + padRight;
-	const newHeight = bitmap.rows + padTop + padBottom;
+	// A bitmap copy can only start and end on whole pixel boundaries.
+	padLeft = Math.ceil(padLeft);
+	padTop = Math.ceil(padTop);
+	const newWidth = bitmap.width + padLeft + Math.ceil(padRight);
+	const newHeight = bitmap.rows + padTop + Math.ceil(padBottom);
 	const result = createBitmap(newWidth, newHeight, bitmap.pixelMode);
 
-	if (bitmap.pixelMode === PixelMode.Gray) {
-		for (let y = 0; y < bitmap.rows; y++) {
-			for (let x = 0; x < bitmap.width; x++) {
-				result.buffer[(y + padTop) * result.pitch + (x + padLeft)] =
-					bitmap.buffer[y * bitmap.pitch + x] ?? 0;
-			}
-		}
-	} else if (
-		bitmap.pixelMode === PixelMode.LCD ||
-		bitmap.pixelMode === PixelMode.LCD_V
-	) {
-		for (let y = 0; y < bitmap.rows; y++) {
-			for (let x = 0; x < bitmap.width; x++) {
-				const srcIdx = y * bitmap.pitch + x * 3;
-				const dstIdx = (y + padTop) * result.pitch + (x + padLeft) * 3;
-				result.buffer[dstIdx] = bitmap.buffer[srcIdx] ?? 0;
-				result.buffer[dstIdx + 1] = bitmap.buffer[srcIdx + 1] ?? 0;
-				result.buffer[dstIdx + 2] = bitmap.buffer[srcIdx + 2] ?? 0;
-			}
-		}
-	}
+	blitBitmap(bitmap, result, padLeft, padTop);
 
 	return result;
 }
@@ -863,8 +800,9 @@ export function expandToFit(
 	const srcRight = srcX + src.width;
 	const srcBottom = srcY + src.rows;
 
-	const left = Math.min(dstLeft, srcLeft);
-	const top = Math.min(dstTop, srcTop);
+	// Keep the destination copy on its integer grid and the source offset exact.
+	const left = Math.floor(Math.min(dstLeft, srcLeft));
+	const top = Math.floor(Math.min(dstTop, srcTop));
 	const right = Math.max(dstRight, srcRight);
 	const bottom = Math.max(dstBottom, srcBottom);
 
@@ -878,20 +816,50 @@ export function expandToFit(
 	const srcOffsetX = srcLeft - left;
 	const srcOffsetY = srcTop - top;
 
-	// Copy dst to expanded
-	if (dst.pixelMode === PixelMode.Gray) {
-		for (let y = 0; y < dst.rows; y++) {
-			for (let x = 0; x < dst.width; x++) {
-				expanded.buffer[(y + dstOffsetY) * expanded.pitch + (x + dstOffsetX)] =
-					dst.buffer[y * dst.pitch + x] ?? 0;
-			}
-		}
-	}
+	blitBitmap(dst, expanded, dstOffsetX, dstOffsetY);
 
 	return { expanded, dstOffsetX, dstOffsetY, srcOffsetX, srcOffsetY };
 }
 
-function getRowOffset(bitmap: Bitmap, y: number): number {
+/** Copy matching pixel formats into a fresh region, clipping to the target. */
+export function blitBitmap(
+	src: Bitmap,
+	dst: Bitmap,
+	x: number,
+	y: number,
+): void {
+	const left = Math.max(0, -x);
+	const right = Math.min(src.width, dst.width - x);
+	if (left >= right) return;
+	const channels =
+		src.pixelMode === PixelMode.RGBA
+			? 4
+			: src.pixelMode === PixelMode.Gray
+				? 1
+				: 3;
+	for (let sy = Math.max(0, -y); sy < Math.min(src.rows, dst.rows - y); sy++) {
+		const srcRow = getRowOffset(src, sy);
+		const dstRow = getRowOffset(dst, sy + y);
+		if (src.pixelMode === PixelMode.Mono) {
+			for (let sx = left; sx < right; sx++) {
+				if (src.buffer[srcRow + (sx >> 3)] & (0x80 >> (sx & 7))) {
+					const dx = sx + x;
+					dst.buffer[dstRow + (dx >> 3)] |= 0x80 >> (dx & 7);
+				}
+			}
+		} else {
+			dst.buffer.set(
+				src.buffer.subarray(
+					srcRow + left * channels,
+					srcRow + right * channels,
+				),
+				dstRow + (left + x) * channels,
+			);
+		}
+	}
+}
+
+export function getRowOffset(bitmap: Bitmap, y: number): number {
 	const pitch = bitmap.pitch;
 	const absPitch = Math.abs(pitch);
 	const origin = pitch < 0 ? (bitmap.rows - 1) * absPitch : 0;
@@ -927,6 +895,13 @@ function getPixelChannel(
 	}
 }
 
+function rgbaOffset(bitmap: Bitmap, x: number, y: number): number {
+	// Every channel index stays outside the buffer for a transparent sample.
+	return x >= 0 && x < bitmap.width && y >= 0 && y < bitmap.rows
+		? getRowOffset(bitmap, y) + x * 4
+		: -4;
+}
+
 function sampleBilinear(
 	bitmap: Bitmap,
 	x: number,
@@ -946,6 +921,23 @@ function sampleBilinear(
 	const w01 = (1 - wx) * wy;
 	const w11 = wx * wy;
 
+	if (bitmap.pixelMode === PixelMode.RGBA) {
+		sampleBilinearRgba(
+			bitmap.buffer,
+			out,
+			0,
+			rgbaOffset(bitmap, x0, y0),
+			rgbaOffset(bitmap, x1, y0),
+			rgbaOffset(bitmap, x0, y1),
+			rgbaOffset(bitmap, x1, y1),
+			w00,
+			w10,
+			w01,
+			w11,
+			1,
+		);
+		return;
+	}
 	for (let c = 0; c < channels; c++) {
 		const p00 = getPixelChannel(bitmap, x0, y0, c);
 		const p10 = getPixelChannel(bitmap, x1, y0, c);
@@ -956,19 +948,43 @@ function sampleBilinear(
 	}
 }
 
-function invert2D(
-	matrix: Matrix2D,
-): { inv: Matrix2D; det: number } | null {
-	const [a, b, c, d, e, f] = matrix;
-	const det = a * d - b * c;
-	if (det === 0) return null;
-	const invA = d / det;
-	const invB = -b / det;
-	const invC = -c / det;
-	const invD = a / det;
-	const invE = (c * f - d * e) / det;
-	const invF = (b * e - a * f) / det;
-	return { inv: [invA, invB, invC, invD, invE, invF], det };
+function sampleBilinearRgba(
+	source: Uint8Array,
+	dest: Uint8Array | number[],
+	index: number,
+	p00: number,
+	p10: number,
+	p01: number,
+	p11: number,
+	w00: number,
+	w10: number,
+	w01: number,
+	w11: number,
+	divisor: number,
+): void {
+	const a00 = source[p00 + 3] ?? 0;
+	const a10 = source[p10 + 3] ?? 0;
+	const a01 = source[p01 + 3] ?? 0;
+	const a11 = source[p11 + 3] ?? 0;
+	const alpha = a00 * w00 + a10 * w10 + a01 * w01 + a11 * w11;
+	dest[index + 3] = Math.round(alpha / divisor);
+	// Only visible color contributes when blending texels with different alpha.
+	// Keep the stored RGB of a fully transparent sample for exact copies.
+	if (alpha > 0 && (a00 !== a10 || a00 !== a01 || a00 !== a11)) {
+		w00 *= a00;
+		w10 *= a10;
+		w01 *= a01;
+		w11 *= a11;
+		divisor = alpha;
+	}
+	for (let c = 0; c < 3; c++) {
+		const value =
+			(source[p00 + c] ?? 0) * w00 +
+			(source[p10 + c] ?? 0) * w10 +
+			(source[p01 + c] ?? 0) * w01 +
+			(source[p11 + c] ?? 0) * w11;
+		dest[index + c] = Math.round(value / divisor);
+	}
 }
 
 function invert3x3(matrix: Matrix3x3): Matrix3x3 | null {
@@ -1124,10 +1140,10 @@ export function expandRasterMetrics(
 	const shadowY = options.shadowY ?? 0;
 
 	const basePad = Math.ceil(blur + be + border);
-	const padLeft = basePad + Math.max(0, -shadowX);
-	const padRight = basePad + Math.max(0, shadowX);
-	const padTop = basePad + Math.max(0, -shadowY);
-	const padBottom = basePad + Math.max(0, shadowY);
+	const padLeft = basePad + Math.max(0, Math.ceil(-shadowX));
+	const padRight = basePad + Math.max(0, Math.ceil(shadowX));
+	const padTop = basePad + Math.max(0, Math.ceil(-shadowY));
+	const padBottom = basePad + Math.max(0, Math.ceil(shadowY));
 
 	return {
 		width: metrics.width + padLeft + padRight,
@@ -1177,7 +1193,8 @@ export function transformBitmap2D(
 	const offsetX = (options.offsetX26 ?? 0) / 64;
 	const offsetY = (options.offsetY26 ?? 0) / 64;
 	const [a, b, c, d, e, f] = matrix;
-	const adjusted: Matrix2D = [a, b, c, d, e + offsetX, f + offsetY];
+	const tx = e + offsetX;
+	const ty = f + offsetY;
 
 	const left = bearingX;
 	const top = bearingY;
@@ -1186,20 +1203,20 @@ export function transformBitmap2D(
 
 	const corners = [
 		{
-			x: adjusted[0] * left + adjusted[2] * top + adjusted[4],
-			y: adjusted[1] * left + adjusted[3] * top + adjusted[5],
+			x: a * left + c * top + tx,
+			y: b * left + d * top + ty,
 		},
 		{
-			x: adjusted[0] * right + adjusted[2] * top + adjusted[4],
-			y: adjusted[1] * right + adjusted[3] * top + adjusted[5],
+			x: a * right + c * top + tx,
+			y: b * right + d * top + ty,
 		},
 		{
-			x: adjusted[0] * left + adjusted[2] * bottom + adjusted[4],
-			y: adjusted[1] * left + adjusted[3] * bottom + adjusted[5],
+			x: a * left + c * bottom + tx,
+			y: b * left + d * bottom + ty,
 		},
 		{
-			x: adjusted[0] * right + adjusted[2] * bottom + adjusted[4],
-			y: adjusted[1] * right + adjusted[3] * bottom + adjusted[5],
+			x: a * right + c * bottom + tx,
+			y: b * right + d * bottom + ty,
 		},
 	];
 
@@ -1231,11 +1248,16 @@ export function transformBitmap2D(
 	const outHeight = Math.max(1, outMaxY - outMinY);
 
 	const result = createBitmap(outWidth, outHeight, bitmap.pixelMode);
-	const inverse = invert2D(adjusted);
-	if (!inverse) {
+	const det = a * d - b * c;
+	if (det === 0) {
 		return { bitmap: result, bearingX: outMinX, bearingY: outMaxY };
 	}
-	const inv = inverse.inv;
+	// Undo placement before applying the inverse linear transform. Rounding
+	// a translated inverse can move half-covered pixels below the mono threshold.
+	const invA = d / det;
+	const invB = -b / det;
+	const invC = -c / det;
+	const invD = a / det;
 
 	const channels =
 		bitmap.pixelMode === PixelMode.LCD || bitmap.pixelMode === PixelMode.LCD_V
@@ -1247,11 +1269,11 @@ export function transformBitmap2D(
 
 	for (let y = 0; y < outHeight; y++) {
 		for (let x = 0; x < outWidth; x++) {
-			const gx = outMinX + x + 0.5;
-			const gy = outMaxY - y - 0.5;
+			const gx = outMinX + x + 0.5 - tx;
+			const gy = outMaxY - y - 0.5 - ty;
 
-			const sxg = inv[0] * gx + inv[2] * gy + inv[4];
-			const syg = inv[1] * gx + inv[3] * gy + inv[5];
+			const sxg = invA * gx + invC * gy;
+			const syg = invB * gx + invD * gy;
 
 			const sx = sxg - bearingX - 0.5;
 			const sy = bearingY - syg - 0.5;
@@ -1296,16 +1318,45 @@ export function transformBitmap3D(
 	matrix: Matrix3x3,
 	options: BitmapTransformOptions = {},
 ): { bitmap: Bitmap; bearingX: number; bearingY: number } {
+	const [u, v, w] = matrix[2];
+	if (u === 0 && v === 0 && w !== 0) {
+		const [[a, c, e], [b, d, f]] = matrix;
+		return transformBitmap2D(
+			bitmap,
+			[a / w, b / w, c / w, d / w, e / w, f / w],
+			options,
+		);
+	}
 	const bearingX = options.bearingX ?? 0;
 	const bearingY = options.bearingY ?? 0;
-	const offsetX = (options.offsetX26 ?? 0) / 64;
-	const offsetY = (options.offsetY26 ?? 0) / 64;
+	let offsetX = (options.offsetX26 ?? 0) / 64;
+	let offsetY = (options.offsetY26 ?? 0) / 64;
 
-	const adjusted: Matrix3x3 = [
-		[matrix[0][0], matrix[0][1], matrix[0][2] + offsetX],
-		[matrix[1][0], matrix[1][1], matrix[1][2] + offsetY],
-		[matrix[2][0], matrix[2][1], matrix[2][2]],
-	];
+	// Homogeneous coordinates are unchanged by a common multiplier.
+	// Normalize before the w clamp and inversion, keeping the input immutable.
+	const factor = Math.max(Math.abs(u), Math.abs(v), Math.abs(w));
+	if (factor && Math.abs(w) === factor && (matrix[0][2] || matrix[1][2])) {
+		// Extract the screen translation in units where the origin has w = 1.
+		// Removing it before normalization can overflow or lose a product.
+		const [[a, c, e], [b, d, f]] = matrix;
+		const tx = e / w;
+		const ty = f / w;
+		const normalizedU = u / w;
+		const normalizedV = v / w;
+		offsetX += tx;
+		offsetY += ty;
+		matrix = [
+			[a / w - tx * normalizedU, c / w - tx * normalizedV, 0],
+			[b / w - ty * normalizedU, d / w - ty * normalizedV, 0],
+			[normalizedU, normalizedV, 1],
+		];
+	} else if (factor && factor !== 1) {
+		matrix = matrix.map(([a, b, c]) => [
+			a / factor,
+			b / factor,
+			c / factor,
+		]) as Matrix3x3;
+	}
 
 	const left = bearingX;
 	const top = bearingY;
@@ -1313,10 +1364,10 @@ export function transformBitmap3D(
 	const bottom = top - bitmap.rows;
 
 	const corners = [
-		transformPoint3x3Safe(left, top, adjusted),
-		transformPoint3x3Safe(right, top, adjusted),
-		transformPoint3x3Safe(left, bottom, adjusted),
-		transformPoint3x3Safe(right, bottom, adjusted),
+		transformPoint3x3Safe(left, top, matrix),
+		transformPoint3x3Safe(right, top, matrix),
+		transformPoint3x3Safe(left, bottom, matrix),
+		transformPoint3x3Safe(right, bottom, matrix),
 	];
 
 	let minX = Infinity;
@@ -1338,16 +1389,17 @@ export function transformBitmap3D(
 		};
 	}
 
-	const outMinX = Math.floor(minX);
-	const outMaxX = Math.ceil(maxX);
-	const outMinY = Math.floor(minY);
-	const outMaxY = Math.ceil(maxY);
+	// Apply offsets in screen space after the perspective division.
+	const outMinX = Math.floor(minX + offsetX);
+	const outMaxX = Math.ceil(maxX + offsetX);
+	const outMinY = Math.floor(minY + offsetY);
+	const outMaxY = Math.ceil(maxY + offsetY);
 
 	const outWidth = Math.max(1, outMaxX - outMinX);
 	const outHeight = Math.max(1, outMaxY - outMinY);
 	const result = createBitmap(outWidth, outHeight, bitmap.pixelMode);
 
-	const inverse = invert3x3(adjusted);
+	const inverse = invert3x3(matrix);
 	if (!inverse) {
 		return { bitmap: result, bearingX: outMinX, bearingY: outMaxY };
 	}
@@ -1362,8 +1414,8 @@ export function transformBitmap3D(
 
 	for (let y = 0; y < outHeight; y++) {
 		for (let x = 0; x < outWidth; x++) {
-			const gx = outMinX + x + 0.5;
-			const gy = outMaxY - y - 0.5;
+			const gx = outMinX + x + 0.5 - offsetX;
+			const gy = outMaxY - y - 0.5 - offsetY;
 
 			const src = transformPoint3x3Safe(gx, gy, inverse);
 			const sx = src.x - bearingX - 0.5;

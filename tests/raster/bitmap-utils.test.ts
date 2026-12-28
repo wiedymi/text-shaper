@@ -1197,6 +1197,17 @@ describe("raster/bitmap-utils", () => {
 			expect(outline.buffer[1 * 5 + 1]).toBe(100);
 		});
 
+		test("clears outline pixels at and above the default threshold", () => {
+			const outline = createBitmap(3, 1);
+			outline.buffer.fill(200);
+			const glyph = createBitmap(3, 1);
+			glyph.buffer.set([127, 128, 129]);
+
+			fixOutline(outline, glyph);
+
+			expect(outline.buffer).toEqual(Uint8Array.of(200, 0, 0));
+		});
+
 		test("returns early if outline is not Gray", () => {
 			const outline = createBitmap(5, 5, PixelMode.Mono);
 			const glyph = createBitmap(3, 3, PixelMode.Gray);

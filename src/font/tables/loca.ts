@@ -68,8 +68,8 @@ export function getGlyphLocation(
 
 	const length = nextOffset - offset;
 
-	// Zero-length means empty glyph (space, etc.)
-	if (length === 0) {
+	// Empty glyphs and reversed offsets have no usable byte range.
+	if (length <= 0) {
 		return null;
 	}
 

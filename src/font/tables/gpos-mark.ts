@@ -172,6 +172,20 @@ export function adjustMarkAnchor(
 	pos.yOffset += Math.round(anchorYDelta(base, mark, delta));
 }
 
+export function anchorX(anchor: Anchor, delta?: VariationDelta): number {
+	return (
+		anchor.xCoordinate +
+		(delta && anchor[xVariation] ? delta(anchor[xVariation]) : 0)
+	);
+}
+
+export function anchorY(anchor: Anchor, delta?: VariationDelta): number {
+	return (
+		anchor.yCoordinate +
+		(delta && anchor[yVariation] ? delta(anchor[yVariation]) : 0)
+	);
+}
+
 export function anchorYDelta(
 	base: Anchor,
 	mark: Anchor,

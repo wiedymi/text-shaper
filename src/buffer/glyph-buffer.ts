@@ -7,6 +7,29 @@ import {
 	type GlyphPosition,
 } from "../types.ts";
 
+// A successful substitution makes a formatting control visible, even when
+// another lookup restores the original glyph ID. Clear the marker for each
+// incoming control. Callers can edit the previous code point.
+export const substitutedControls = new WeakSet<GlyphInfo>();
+
+// AAT insertions have no source code point. Their public codepoint field is
+// zero, which is also the value for an input U+0000.
+export const aatInsertedGlyphs = new WeakSet<GlyphInfo>();
+
+// Horizontal mark attachments can cross cluster boundaries. Keep their
+// glyph identities so later spacing can follow them through reversal or deletion.
+export const markAttachmentParents = new WeakMap<
+	GlyphBuffer,
+	Map<GlyphInfo, GlyphInfo>
+>();
+
+// AAT rearrangement can erase source order within shared or merged clusters.
+// Keep the order of the original glyph records only when a move needs it.
+export const reorderedSources = new WeakMap<
+	GlyphBuffer,
+	WeakMap<GlyphInfo, number>
+>();
+
 /**
  * Output buffer containing shaped glyphs.
  * Result of the shaping process.
@@ -18,10 +41,10 @@ export class GlyphBuffer {
 	/** Controls how substitutions merge clusters. */
 	clusterLevel = ClusterLevel.MonotoneGraphemes;
 
-	/** Script used during shaping */
+	/** Requested script tag. Keeps automatic tags such as "Zyyy". */
 	script: string = "Zyyy";
 
-	/** Language used during shaping */
+	/** Requested OpenType language system tag, or null for the default. */
 	language: string | null = null;
 
 	/** Glyph information array */
@@ -52,6 +75,8 @@ export class GlyphBuffer {
 
 	/** Reset buffer for reuse - reuses existing object pool */
 	reset(): void {
+		reorderedSources.delete(this);
+		markAttachmentParents.delete(this);
 		this.ligatureComponents = undefined;
 		this.clusterLevel = ClusterLevel.MonotoneGraphemes;
 		this.infos.length = 0;
@@ -65,6 +90,9 @@ export class GlyphBuffer {
 		clusters: ArrayLike<number>,
 		getGlyphId: (codepoint: number) => number,
 	): void {
+		reorderedSources.delete(this);
+		markAttachmentParents.delete(this);
+		this.ligatureComponents = undefined;
 		const len = codepoints.length;
 		const poolLen = this._infoPool.length;
 
@@ -90,6 +118,7 @@ export class GlyphBuffer {
 		for (let i = 0; i < len; i++) {
 			const codepoint = codepoints[i]!;
 			const info = this._infoPool[i]!;
+			if (codepoint >= 0xad) substitutedControls.delete(info);
 			info.glyphId = getGlyphId(codepoint);
 			info.cluster = clusters[i]!;
 			info.mask = 0xffffffff;
@@ -116,6 +145,9 @@ export class GlyphBuffer {
 		clusters: ArrayLike<number>,
 		font: Font,
 	): void {
+		reorderedSources.delete(this);
+		markAttachmentParents.delete(this);
+		this.ligatureComponents = undefined;
 		const len = codepoints.length;
 		const poolLen = this._infoPool.length;
 
@@ -140,6 +172,7 @@ export class GlyphBuffer {
 		for (let i = 0; i < len; i++) {
 			const codepoint = codepoints[i]!;
 			const info = this._infoPool[i]!;
+			if (codepoint >= 0xad) substitutedControls.delete(info);
 			info.glyphId = font.glyphId(codepoint);
 			info.cluster = clusters[i]!;
 			info.mask = 0xffffffff;
@@ -159,7 +192,10 @@ export class GlyphBuffer {
 
 	/** Initialize from glyph infos (positions zeroed) */
 	initFromInfos(infos: GlyphInfo[]): void {
+		reorderedSources.delete(this);
+		markAttachmentParents.delete(this);
 		this._deleted = null;
+		this.ligatureComponents = undefined;
 		this.infos = infos;
 		// Pre-allocate positions array with exact size (avoid map allocation overhead)
 		const len = infos.length;
@@ -302,12 +338,13 @@ export class GlyphBuffer {
 			this.infos[i] = tmpInfoJ;
 			this.infos[j] = tmpInfo;
 
-			// Swap positions
+			// Fresh shaping runs can reorder glyphs before allocating positions.
 			const tmpPos = this.positions[i];
 			const tmpPosJ = this.positions[j];
-			if (!tmpPos || !tmpPosJ) break;
-			this.positions[i] = tmpPosJ;
-			this.positions[j] = tmpPos;
+			if (tmpPos && tmpPosJ) {
+				this.positions[i] = tmpPosJ;
+				this.positions[j] = tmpPos;
+			}
 			if (this._deleted) {
 				const mark = this._deleted[i]!;
 				this._deleted[i] = this._deleted[j]!;
@@ -319,7 +356,7 @@ export class GlyphBuffer {
 		}
 	}
 
-	/** Get total advance width */
+	/** Sum the signed X and Y advances in font units. */
 	getTotalAdvance(): { x: number; y: number } {
 		let x = 0;
 		let y = 0;
@@ -332,7 +369,11 @@ export class GlyphBuffer {
 		return { x, y };
 	}
 
-	/** Serialize to HarfBuzz-compatible format */
+	/**
+	 * Serialize numeric glyph IDs in HarfBuzz text syntax.
+	 * HarfBuzz import requires a nonempty run with integer values in range.
+	 * The output keeps fractional positions.
+	 */
 	serialize(): string {
 		const parts: string[] = [];
 		const infos = this.infos;
@@ -343,20 +384,12 @@ export class GlyphBuffer {
 			const pos = positions[i];
 			if (!pos) continue;
 
-			let str = `${info.glyphId}`;
-
-			// Add cluster if not sequential
-			if (i === 0 || info.cluster !== infos[i - 1]?.cluster) {
-				str += `=${info.cluster}`;
-			}
-
-			// Add positioning
+			let str = `${info.glyphId}=${info.cluster}`;
 			if (pos.xOffset !== 0 || pos.yOffset !== 0) {
 				str += `@${pos.xOffset},${pos.yOffset}`;
 			}
-			if (pos.xAdvance !== 0) {
-				str += `+${pos.xAdvance}`;
-			}
+			str += `+${pos.xAdvance}`;
+			if (pos.yAdvance !== 0) str += `,${pos.yAdvance}`;
 
 			parts.push(str);
 		}

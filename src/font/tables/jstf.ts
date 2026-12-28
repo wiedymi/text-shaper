@@ -26,8 +26,9 @@ export const JstfPriority = {
 	MaxExtendGsub: 7,
 } as const;
 
-/** JstfMax table - lookup indices for maximum extension */
+/** Raw offsets from a JSTF maximum table. */
 export interface JstfMax {
+	/** Offset16 words for embedded GPOS lookups, relative to this subtable. */
 	lookupIndices: uint16[];
 }
 
@@ -46,7 +47,7 @@ export interface JstfPriorityRecord {
 	shrinkageEnableGpos: JstfModList | null;
 	/** GPOS lookups to disable for shrinkage */
 	shrinkageDisableGpos: JstfModList | null;
-	/** Maximum shrinkage GSUB */
+	/** Maximum shrinkage from embedded GPOS lookups. */
 	shrinkageJstfMax: JstfMax | null;
 	/** GSUB lookups to enable for extension */
 	extensionEnableGsub: JstfModList | null;
@@ -56,7 +57,7 @@ export interface JstfPriorityRecord {
 	extensionEnableGpos: JstfModList | null;
 	/** GPOS lookups to disable for extension */
 	extensionDisableGpos: JstfModList | null;
-	/** Maximum extension GSUB */
+	/** Maximum extension from embedded GPOS lookups. */
 	extensionJstfMax: JstfMax | null;
 }
 
@@ -114,52 +115,17 @@ function parseJstfMax(reader: Reader, offset: number): JstfMax | null {
 function parseJstfPriority(reader: Reader, offset: number): JstfPriorityRecord {
 	const priReader = reader.sliceFrom(offset);
 
-	const shrinkageEnableGsubOffset = priReader.uint16();
-	const shrinkageDisableGsubOffset = priReader.uint16();
-	const shrinkageEnableGposOffset = priReader.uint16();
-	const shrinkageDisableGposOffset = priReader.uint16();
-	const shrinkageJstfMaxOffset = priReader.uint16();
-	const extensionEnableGsubOffset = priReader.uint16();
-	const extensionDisableGsubOffset = priReader.uint16();
-	const extensionEnableGposOffset = priReader.uint16();
-	const extensionDisableGposOffset = priReader.uint16();
-	const extensionJstfMaxOffset = priReader.uint16();
-
 	return {
-		shrinkageEnableGsub: parseJstfModList(
-			reader,
-			offset + shrinkageEnableGsubOffset,
-		),
-		shrinkageDisableGsub: parseJstfModList(
-			reader,
-			offset + shrinkageDisableGsubOffset,
-		),
-		shrinkageEnableGpos: parseJstfModList(
-			reader,
-			offset + shrinkageEnableGposOffset,
-		),
-		shrinkageDisableGpos: parseJstfModList(
-			reader,
-			offset + shrinkageDisableGposOffset,
-		),
-		shrinkageJstfMax: parseJstfMax(reader, offset + shrinkageJstfMaxOffset),
-		extensionEnableGsub: parseJstfModList(
-			reader,
-			offset + extensionEnableGsubOffset,
-		),
-		extensionDisableGsub: parseJstfModList(
-			reader,
-			offset + extensionDisableGsubOffset,
-		),
-		extensionEnableGpos: parseJstfModList(
-			reader,
-			offset + extensionEnableGposOffset,
-		),
-		extensionDisableGpos: parseJstfModList(
-			reader,
-			offset + extensionDisableGposOffset,
-		),
-		extensionJstfMax: parseJstfMax(reader, offset + extensionJstfMaxOffset),
+		shrinkageEnableGsub: parseJstfModList(priReader, priReader.uint16()),
+		shrinkageDisableGsub: parseJstfModList(priReader, priReader.uint16()),
+		shrinkageEnableGpos: parseJstfModList(priReader, priReader.uint16()),
+		shrinkageDisableGpos: parseJstfModList(priReader, priReader.uint16()),
+		shrinkageJstfMax: parseJstfMax(priReader, priReader.uint16()),
+		extensionEnableGsub: parseJstfModList(priReader, priReader.uint16()),
+		extensionDisableGsub: parseJstfModList(priReader, priReader.uint16()),
+		extensionEnableGpos: parseJstfModList(priReader, priReader.uint16()),
+		extensionDisableGpos: parseJstfModList(priReader, priReader.uint16()),
+		extensionJstfMax: parseJstfMax(priReader, priReader.uint16()),
 	};
 }
 
@@ -225,6 +191,7 @@ function parseJstfScript(
 }
 
 export function parseJstf(reader: Reader): JstfTable {
+	const start = reader.offset;
 	const majorVersion = reader.uint16();
 	const minorVersion = reader.uint16();
 	const jstfScriptCount = reader.uint16();
@@ -241,7 +208,7 @@ export function parseJstf(reader: Reader): JstfTable {
 	const scripts: JstfScriptRecord[] = [];
 	for (let i = 0; i < scriptData.length; i++) {
 		const { tag, offset } = scriptData[i]!;
-		const script = parseJstfScript(reader, offset);
+		const script = parseJstfScript(reader, start + offset);
 		scripts.push({ scriptTag: tag, ...script });
 	}
 
@@ -286,6 +253,7 @@ export function getShrinkageMods(priority: JstfPriorityRecord): {
 	disableGsub: uint16[];
 	enableGpos: uint16[];
 	disableGpos: uint16[];
+	/** Raw lookup offsets from the maximum shrinkage table. */
 	maxLookups: uint16[];
 } {
 	return {
@@ -303,6 +271,7 @@ export function getExtensionMods(priority: JstfPriorityRecord): {
 	disableGsub: uint16[];
 	enableGpos: uint16[];
 	disableGpos: uint16[];
+	/** Raw lookup offsets from the maximum extension table. */
 	maxLookups: uint16[];
 } {
 	return {

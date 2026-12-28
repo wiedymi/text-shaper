@@ -11,7 +11,7 @@
  * 3. Normalize and encode to 0-255 (128 = on the edge)
  */
 
-import type { GlyphPath } from "../render/path.ts";
+import { type GlyphPath, OutlineFlags } from "../render/path.ts";
 import { type Bitmap, createBitmap, PixelMode } from "./types.ts";
 
 /**
@@ -40,6 +40,25 @@ export interface SdfOptions {
 interface Point {
 	x: number;
 	y: number;
+}
+
+/** An edge collapsed to a point has no ink boundary. Keep closed loops. */
+export function isPointEdge(a: Point, b: Point, c = a, d = a): boolean {
+	return (
+		a.x === b.x &&
+		a.y === b.y &&
+		a.x === c.x &&
+		a.y === c.y &&
+		a.x === d.x &&
+		a.y === d.y
+	);
+}
+
+/** Encode the edge as 128 and the two ends of the spread as 0 and 255. */
+export function encodeDistance(distance: number, spread: number): number {
+	const normalized = distance / spread;
+	const value = 128 + normalized * (normalized < 0 ? 128 : 127);
+	return Math.max(0, Math.min(255, Math.round(value)));
 }
 
 /**
@@ -71,7 +90,10 @@ export function renderSdf(path: GlyphPath, options: SdfOptions): Bitmap {
 	const bitmap = createBitmap(width, height, PixelMode.Gray);
 
 	// Convert path commands to edges
-	const edges = extractEdges(path, scale, offsetX, offsetY, flipY);
+	const edges = extractEdges(path, scale, offsetX, offsetY, flipY).map((edge) =>
+		flattenEdge(edge, spread),
+	);
+	const evenOdd = (path.flags ?? 0) & OutlineFlags.EvenOddFill;
 
 	// If no edges, fill with 0 (maximum negative distance)
 	if (edges.length === 0) {
@@ -79,36 +101,31 @@ export function renderSdf(path: GlyphPath, options: SdfOptions): Bitmap {
 		return bitmap;
 	}
 
+	const changes = new Int32Array(bitmap.width + 1);
 	// For each pixel, compute signed distance
 	for (let y = 0; y < height; y++) {
+		const py = y + 0.5;
+		scanWinding(edges, py, changes);
+		let winding = 0;
 		for (let x = 0; x < width; x++) {
 			// Pixel center
 			const px = x + 0.5;
-			const py = y + 0.5;
 
-			// Find minimum distance to all edges
 			let minDist = Infinity;
-			for (let k = 0; k < edges.length; k++) {
-				const edge = edges[k]!;
-				const dist = distanceToEdge(px, py, edge);
-				minDist = Math.min(minDist, dist);
+			for (const points of edges) {
+				for (let k = 1; k < points.length; k++) {
+					const p0 = points[k - 1]!;
+					const p1 = points[k]!;
+					minDist = Math.min(minDist, distanceToLine(px, py, p0, p1));
+				}
 			}
-
-			// Determine if point is inside or outside
-			const inside = isPointInside(px, py, edges);
+			winding += changes[x];
+			const inside = evenOdd ? (winding & 1) !== 0 : winding !== 0;
 
 			// Sign: positive inside, negative outside
 			const signedDist = inside ? minDist : -minDist;
 
-			// Normalize to 0-255 range
-			// spread is the distance in pixels that maps to 0-128 or 128-255
-			// 0 = -spread (far outside)
-			// 128 = 0 (on edge)
-			// 255 = +spread (far inside)
-			const normalized = 128 + (signedDist / spread) * 127;
-			const clamped = Math.max(0, Math.min(255, Math.round(normalized)));
-
-			bitmap.buffer[y * bitmap.pitch + x] = clamped;
+			bitmap.buffer[y * bitmap.pitch + x] = encodeDistance(signedDist, spread);
 		}
 	}
 
@@ -118,12 +135,13 @@ export function renderSdf(path: GlyphPath, options: SdfOptions): Bitmap {
 /**
  * Extract edges from path commands
  */
-function extractEdges(
+export function extractEdges(
 	path: GlyphPath,
 	scale: number,
 	offsetX: number,
 	offsetY: number,
 	flipY: boolean,
+	verticalScale = scale,
 ): Edge[] {
 	const edges: Edge[] = [];
 	let currentPoint: Point | null = null;
@@ -131,13 +149,23 @@ function extractEdges(
 
 	const transform = (x: number, y: number): Point => ({
 		x: x * scale + offsetX,
-		y: flipY ? -(y * scale) + offsetY : y * scale + offsetY,
+		y: flipY ? -(y * verticalScale) + offsetY : y * verticalScale + offsetY,
 	});
+
+	const close = () => {
+		if (currentPoint && firstPoint) {
+			if (currentPoint.x !== firstPoint.x || currentPoint.y !== firstPoint.y) {
+				edges.push({ type: "line", p0: currentPoint, p1: firstPoint });
+			}
+			currentPoint = firstPoint;
+		}
+	};
 
 	for (let i = 0; i < path.commands.length; i++) {
 		const cmd = path.commands[i]!;
 		switch (cmd.type) {
 			case "M":
+				close();
 				currentPoint = transform(cmd.x, cmd.y);
 				firstPoint = currentPoint;
 				break;
@@ -145,6 +173,7 @@ function extractEdges(
 			case "L":
 				if (currentPoint) {
 					const p1 = transform(cmd.x, cmd.y);
+					if (isPointEdge(currentPoint, p1)) break;
 					edges.push({ type: "line", p0: currentPoint, p1 });
 					currentPoint = p1;
 				}
@@ -154,6 +183,7 @@ function extractEdges(
 				if (currentPoint) {
 					const p1 = transform(cmd.x1, cmd.y1);
 					const p2 = transform(cmd.x, cmd.y);
+					if (isPointEdge(currentPoint, p1, p2)) break;
 					edges.push({ type: "quadratic", p0: currentPoint, p1, p2 });
 					currentPoint = p2;
 				}
@@ -164,190 +194,186 @@ function extractEdges(
 					const p1 = transform(cmd.x1, cmd.y1);
 					const p2 = transform(cmd.x2, cmd.y2);
 					const p3 = transform(cmd.x, cmd.y);
+					if (isPointEdge(currentPoint, p1, p2, p3)) break;
 					edges.push({ type: "cubic", p0: currentPoint, p1, p2, p3 });
 					currentPoint = p3;
 				}
 				break;
 
 			case "Z":
-				// Close path with a line back to start
-				if (currentPoint && firstPoint) {
-					// Only add closing edge if not already at start
-					if (
-						Math.abs(currentPoint.x - firstPoint.x) > 0.001 ||
-						Math.abs(currentPoint.y - firstPoint.y) > 0.001
-					) {
-						edges.push({ type: "line", p0: currentPoint, p1: firstPoint });
-					}
-					currentPoint = firstPoint;
-				}
+				close();
 				break;
 		}
 	}
-
+	close();
 	return edges;
-}
-
-/**
- * Compute distance from point to edge
- */
-function distanceToEdge(px: number, py: number, edge: Edge): number {
-	switch (edge.type) {
-		case "line":
-			return distanceToLine(px, py, edge.p0, edge.p1);
-		case "quadratic":
-			return distanceToQuadratic(px, py, edge.p0, edge.p1, edge.p2);
-		case "cubic":
-			return distanceToCubic(px, py, edge.p0, edge.p1, edge.p2, edge.p3);
-	}
 }
 
 /**
  * Distance from point to line segment
  */
-function distanceToLine(px: number, py: number, p0: Point, p1: Point): number {
+export function distanceToLine(
+	px: number,
+	py: number,
+	p0: Point,
+	p1: Point,
+	signed = false,
+): number {
 	const dx = p1.x - p0.x;
 	const dy = p1.y - p0.y;
 	const lenSq = dx * dx + dy * dy;
+	const x = px - p0.x;
+	const y = py - p0.y;
+	if (lenSq === 0) return Math.sqrt(x * x + y * y);
+	const endX = px - p1.x;
+	const endY = py - p1.y;
+	let endpointDistance: number | undefined;
+	if (x * dx + y * dy <= 0) endpointDistance = Math.sqrt(x * x + y * y);
+	else if (endX * dx + endY * dy >= 0)
+		endpointDistance = Math.sqrt(endX * endX + endY * endY);
+	if (endpointDistance !== undefined && !signed) return endpointDistance;
 
-	if (lenSq < 0.0001) {
-		// Degenerate segment - just distance to point
-		const dpx = px - p0.x;
-		const dpy = py - p0.y;
-		return Math.sqrt(dpx * dpx + dpy * dpy);
-	}
-
-	// Project point onto line
-	let t = ((px - p0.x) * dx + (py - p0.y) * dy) / lenSq;
-	t = Math.max(0, Math.min(1, t)); // Clamp to segment
-
-	const closestX = p0.x + t * dx;
-	const closestY = p0.y + t * dy;
-
-	const distX = px - closestX;
-	const distY = py - closestY;
-	return Math.sqrt(distX * distX + distY * distY);
+	const cross = lineCross(px, py, p0, p1);
+	const distance = endpointDistance ?? Math.abs(cross) / Math.sqrt(lenSq);
+	return signed && cross < 0 ? -distance : distance;
 }
 
-/**
- * Distance from point to quadratic bezier curve
- * Uses sampling approximation for simplicity
- */
-function distanceToQuadratic(
+/** Twice the signed area of the triangle with the directed edge as its base. */
+export function lineCross(
 	px: number,
 	py: number,
 	p0: Point,
 	p1: Point,
-	p2: Point,
 ): number {
-	let minDist = Infinity;
+	const dx = p1.x - p0.x;
+	const dy = p1.y - p0.y;
+	const x = px - p0.x;
+	const y = py - p0.y;
+	if (dy === 0) return dx * y;
+	if (dx === 0) return -dy * x;
 
-	// Sample the curve at multiple points
-	const samples = 32;
-	for (let i = 0; i <= samples; i++) {
-		const t = i / samples;
-		const ti = 1 - t;
-
-		// Quadratic bezier: B(t) = (1-t)²P0 + 2(1-t)tP1 + t²P2
-		const x = ti * ti * p0.x + 2 * ti * t * p1.x + t * t * p2.x;
-		const y = ti * ti * p0.y + 2 * ti * t * p1.y + t * t * p2.y;
-
-		const dx = px - x;
-		const dy = py - y;
-		const dist = Math.sqrt(dx * dx + dy * dy);
-		minDist = Math.min(minDist, dist);
-	}
-
-	return minDist;
+	// Use the smaller opposing vectors near the segment and the edge
+	// vector when the query is far away.
+	const endX = px - p1.x;
+	const endY = py - p1.y;
+	const near = x * endX + y * endY <= 0;
+	const a = near ? x * endY : dx * y;
+	const b = near ? y * endX : dy * x;
+	const cross = a - b;
+	const error = (Math.abs(a) + Math.abs(b)) * (4 * Number.EPSILON);
+	return Math.abs(cross) > error ? cross : exactLineCross(px, py, p0, p1);
 }
 
-/**
- * Distance from point to cubic bezier curve
- * Uses sampling approximation for simplicity
- */
-function distanceToCubic(
-	px: number,
+/** Record signed crossings once per scanline, at pixel centers. */
+export function scanWinding(
+	edges: Point[][],
 	py: number,
-	p0: Point,
-	p1: Point,
-	p2: Point,
-	p3: Point,
-): number {
-	let minDist = Infinity;
-
-	// Sample the curve at multiple points
-	const samples = 32;
-	for (let i = 0; i <= samples; i++) {
-		const t = i / samples;
-		const ti = 1 - t;
-
-		// Cubic bezier: B(t) = (1-t)³P0 + 3(1-t)²tP1 + 3(1-t)t²P2 + t³P3
-		const x =
-			ti * ti * ti * p0.x +
-			3 * ti * ti * t * p1.x +
-			3 * ti * t * t * p2.x +
-			t * t * t * p3.x;
-		const y =
-			ti * ti * ti * p0.y +
-			3 * ti * ti * t * p1.y +
-			3 * ti * t * t * p2.y +
-			t * t * t * p3.y;
-
-		const dx = px - x;
-		const dy = py - y;
-		const dist = Math.sqrt(dx * dx + dy * dy);
-		minDist = Math.min(minDist, dist);
-	}
-
-	return minDist;
-}
-
-/**
- * Determine if a point is inside the outline using ray casting
- * (even-odd rule)
- */
-function isPointInside(px: number, py: number, edges: Edge[]): boolean {
-	let crossings = 0;
-
-	for (let i = 0; i < edges.length; i++) {
-		const edge = edges[i]!;
-		// Flatten curves to line segments for inside test
-		const points = flattenEdge(edge);
-
-		for (let j = 0; j < points.length - 1; j++) {
-			const p0 = points[j];
-			const p1 = points[j + 1];
-			if (!p0 || !p1) continue;
-
-			// Ray casting: cast horizontal ray to the right from (px, py)
-			// Check if it crosses this edge
-			if (p0.y > py !== p1.y > py) {
-				// Edge crosses the horizontal line at y = py
-				const slope = (p1.x - p0.x) / (p1.y - p0.y);
-				const x = p0.x + slope * (py - p0.y);
-
-				if (px < x) {
-					crossings++;
-				}
-			}
+	changes: Int32Array,
+): void {
+	changes.fill(0);
+	const width = changes.length - 1;
+	for (const points of edges) {
+		for (let i = 1; i < points.length; i++) {
+			const a = points[i - 1]!;
+			const b = points[i]!;
+			if (a.y > py === b.y > py) continue;
+			const ascending = b.y > a.y;
+			const end = crossingEnd(ascending ? a : b, ascending ? b : a, py, width);
+			if (end === 0) continue;
+			const direction = ascending ? 1 : -1;
+			changes[0] += direction;
+			changes[end] -= direction;
 		}
 	}
+}
 
-	// Odd number of crossings = inside
-	return (crossings & 1) === 1;
+/** Return the number of pixel centers strictly to the left of the crossing. */
+function crossingEnd(a: Point, b: Point, py: number, width: number): number {
+	const fraction = (py - a.y) / (b.y - a.y);
+	const x = a.x + (b.x - a.x) * fraction;
+	const end = Math.max(0, Math.min(width, Math.ceil(x - 0.5))) || 0;
+	// Verify the neighboring centers with the same robust orientation used
+	// for distance. Fall back to bisection when the estimated column differs.
+	let lo = 0;
+	let hi = width;
+	if (end > 0 && lineCross(end - 0.5, py, a, b) <= 0) hi = end - 1;
+	else if (end < width && lineCross(end + 0.5, py, a, b) > 0) lo = end + 1;
+	else return end;
+
+	while (lo < hi) {
+		const mid = lo + Math.floor((hi - lo) / 2);
+		if (lineCross(mid + 0.5, py, a, b) > 0) lo = mid + 1;
+		else hi = mid;
+	}
+	return lo;
+}
+
+const binaryFraction = new DataView(new ArrayBuffer(8));
+
+// Express a finite number in units of the smallest positive double.
+function binaryUnits(value: number): bigint {
+	binaryFraction.setFloat64(0, value);
+	const bits = binaryFraction.getBigUint64(0);
+	const exponent = (bits >> 52n) & 0x7ffn;
+	const fraction = bits & ((1n << 52n) - 1n);
+	const units = exponent
+		? ((1n << 52n) | fraction) << (exponent - 1n)
+		: fraction;
+	return bits >> 63n ? -units : units;
+}
+
+function exactLineCross(px: number, py: number, p0: Point, p1: Point): number {
+	const x = binaryUnits(px);
+	const y = binaryUnits(py);
+	const cross =
+		(x - binaryUnits(p0.x)) * (y - binaryUnits(p1.y)) -
+		(y - binaryUnits(p0.y)) * (x - binaryUnits(p1.x));
+	if (cross === 0n) return 0;
+	const magnitude = cross < 0n ? -cross : cross;
+	const shift = Math.max(0, magnitude.toString(2).length - 54);
+	const significand = Number(magnitude >> BigInt(shift));
+	const exponent = shift - 2148;
+	// Scale in two steps so the factor can be smaller than Number.MIN_VALUE.
+	const normalExponent = Math.max(-1022, exponent);
+	const area =
+		significand * 2 ** (exponent - normalExponent) * 2 ** normalExponent;
+	return cross < 0n ? -area : area;
+}
+
+// Linear interpolation error is at most max |B''(t)| / (8 * samples²).
+// Aim for half a 26.6 unit or one quarter of a distance byte with a
+// narrow spread. Bound work for very large outlines.
+function curveSamples(
+	edge: Exclude<Edge, { type: "line" }>,
+	spread: number,
+): number {
+	const { p0, p1, p2 } = edge;
+	const first = Math.hypot(p0.x - 2 * p1.x + p2.x, p0.y - 2 * p1.y + p2.y);
+	let acceleration = 2 * first;
+	if (edge.type === "cubic") {
+		const { p3 } = edge;
+		const last = Math.hypot(p1.x - 2 * p2.x + p3.x, p1.y - 2 * p2.y + p3.y);
+		acceleration = 6 * Math.max(first, last);
+	}
+	if (!acceleration) return 2;
+	const resolution = spread > 0 ? Math.max(16, 64 / spread) : 16;
+	return Math.min(
+		256,
+		Math.max(2, Math.ceil(Math.sqrt(acceleration * resolution))),
+	);
 }
 
 /**
- * Flatten an edge to a sequence of points for inside testing
+ * Flatten an edge for distance and winding tests
  */
-function flattenEdge(edge: Edge): Point[] {
+export function flattenEdge(edge: Edge, spread = 4): Point[] {
 	switch (edge.type) {
 		case "line":
 			return [edge.p0, edge.p1];
 
 		case "quadratic": {
 			const points: Point[] = [edge.p0];
-			const samples = 16;
+			const samples = curveSamples(edge, spread);
 			for (let i = 1; i <= samples; i++) {
 				const t = i / samples;
 				const ti = 1 - t;
@@ -361,21 +387,25 @@ function flattenEdge(edge: Edge): Point[] {
 
 		case "cubic": {
 			const points: Point[] = [edge.p0];
-			const samples = 16;
+			const samples = curveSamples(edge, spread);
 			for (let i = 1; i <= samples; i++) {
 				const t = i / samples;
 				const ti = 1 - t;
+				const ti2 = ti * ti;
+				const ti3 = ti2 * ti;
+				const t2 = t * t;
+				const t3 = t2 * t;
 				points.push({
 					x:
-						ti * ti * ti * edge.p0.x +
-						3 * ti * ti * t * edge.p1.x +
-						3 * ti * t * t * edge.p2.x +
-						t * t * t * edge.p3.x,
+						ti3 * edge.p0.x +
+						3 * ti2 * t * edge.p1.x +
+						3 * ti * t2 * edge.p2.x +
+						t3 * edge.p3.x,
 					y:
-						ti * ti * ti * edge.p0.y +
-						3 * ti * ti * t * edge.p1.y +
-						3 * ti * t * t * edge.p2.y +
-						t * t * t * edge.p3.y,
+						ti3 * edge.p0.y +
+						3 * ti2 * t * edge.p1.y +
+						3 * ti * t2 * edge.p2.y +
+						t3 * edge.p3.y,
 				});
 			}
 			return points;

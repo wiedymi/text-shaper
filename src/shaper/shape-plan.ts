@@ -13,21 +13,30 @@ import { rawVariationDelta } from "../font/tables/hvar.ts";
 import { isVariationIndexTable } from "../layout/structures/device.ts";
 import { findMatchingFeatureVariation } from "../layout/structures/feature-variations.ts";
 import {
+	defineInheritedLayoutValue,
+	findFeatureIndex,
 	findLangSys,
+	findScript,
+	hasFeatureTag,
 	layoutLookups,
 	preferredScript,
 	selectedFeature,
 } from "../layout/structures/layout-common.ts";
 import type { Tag, uint16 } from "../types.ts";
-import { FeatureTags, tag } from "../types.ts";
+import { FeatureTags, tag, tagToString } from "../types.ts";
+import { joiningUseScripts, usesUSE } from "../unicode/script.ts";
 import { ArabicFeatureMask, getArabicFeatures } from "./complex/arabic.ts";
 import { getEthiopicFeatures, usesEthiopic } from "./complex/ethiopic.ts";
 import { getGeorgianFeatures, usesGeorgian } from "./complex/georgian.ts";
+import { HangulFeatureMask } from "./complex/hangul.ts";
 import { IndicFeatureMask } from "./complex/indic.ts";
+import { KhmerFeatureMask } from "./complex/khmer.ts";
 import { getMongolianFeatures, usesMongolian } from "./complex/mongolian.ts";
 import { MyanmarFeatureMask } from "./complex/myanmar.ts";
 import { getSyriacFeatures, usesSyriac } from "./complex/syriac.ts";
 import { getTibetanFeatures, usesTibetan } from "./complex/tibetan.ts";
+import { FractionMask, fractionFeatures } from "./fractions.ts";
+import { isVerticalFeatureList } from "./vertical.ts";
 
 // Keep one plan inline until the font needs another combination of settings.
 type PlanCache = { key: string; plan: ShapePlan } | Map<string, ShapePlan>;
@@ -36,7 +45,7 @@ const shapePlanCache = new WeakMap<Font, PlanCache>();
 /** Maximum cache size per font */
 const MAX_CACHE_SIZE = 64;
 
-/** Feature with optional value */
+/** OpenType feature tag with an on/off setting for the whole shaping run. */
 export interface ShapeFeature {
 	tag: Tag;
 	enabled: boolean;
@@ -49,14 +58,26 @@ export enum JoinerPolicy {
 	ContextOnly,
 }
 
+const hebrewMarkFeature = Symbol("hebrewMarkFeature");
+
 /** Lookup entry with index */
 export interface LookupEntry<T> {
 	index: number;
 	lookup: T;
-	/** Required script feature bits. Omitted for unconditional lookups. */
+	/** Required feature bits. Omitted for unconditional lookups. */
 	featureMask?: number;
 	joinerPolicy?: JoinerPolicy;
 	perSyllable?: boolean;
+	beforeReorder?: boolean;
+	usePref?: boolean;
+	useReph?: boolean;
+	[hebrewMarkFeature]?: true;
+}
+
+export function hasHebrewMarkAttachment(
+	lookups: LookupEntry<unknown>[],
+): boolean {
+	return lookups.some((entry) => entry[hebrewMarkFeature]);
 }
 
 // Context records address the original lookup list. Resolve only the
@@ -68,6 +89,10 @@ export interface ShapePlan {
 	[nestedLookups]?: {
 		gsub: GsubTable | null;
 		gpos: GposTable | null;
+		gsubMapGetter?: () => ShapePlan["gsubLookupMap"];
+		gposMapGetter?: () => ShapePlan["gposLookupMap"];
+		verticalFallback?: boolean;
+		automaticFractions?: number;
 		delta?: VariationDelta;
 		rawDelta?: VariationDelta;
 	};
@@ -106,6 +131,13 @@ function buildLookupMap<T>(
 
 // Plans only query these sets. A caller's overrides get their own copy.
 const rvrnTag = tag("rvrn");
+const vertTag = tag("vert");
+const rtlmTag = tag("rtlm");
+const rtlFeatures = new Set([tag("rtla"), rtlmTag]);
+const ltrFeatures = new Set([tag("ltra"), tag("ltrm")]);
+// This bit belongs to a lookup's mask only. Glyphs use the high bits for
+// syllable indices, so derive mirroring eligibility from their code points.
+export const rtlmFallbackMask = 0x10000;
 const commonFeatures = [
 	"rvrn",
 	"ccmp",
@@ -113,12 +145,18 @@ const commonFeatures = [
 	"rlig",
 	"rclt",
 	"calt",
+	"clig",
 	"liga",
 	"kern",
+	"curs",
+	"dist",
+	"abvm",
+	"blwm",
 	"mark",
 	"mkmk",
 ];
 const {
+	calt: caltTag,
 	clig: cligTag,
 	liga: ligaTag,
 	rlig: rligTag,
@@ -134,28 +172,15 @@ function featureSet(extra: string[], ligatures = true): ReadonlySet<Tag> {
 	return features;
 }
 const defaults = featureSet([]);
-const syriac = featureSet(getSyriacFeatures());
+const hangul = featureSet(["ljmo", "vjmo", "tjmo"]);
+const syriac = featureSet([...getSyriacFeatures(), "fin2", "fin3", "med2"]);
 const arabic = featureSet(getArabicFeatures());
 const mongolian = featureSet(getMongolianFeatures());
 const tibetan = featureSet(getTibetanFeatures());
 const ethiopic = featureSet(getEthiopicFeatures());
 const georgian = featureSet(getGeorgianFeatures());
-const thaiLao = featureSet(["dist"]);
 const khmer = featureSet(
-	[
-		"pref",
-		"abvf",
-		"abvs",
-		"abvm",
-		"blwf",
-		"pstf",
-		"pres",
-		"blws",
-		"psts",
-		"clig",
-		"dist",
-		"blwm",
-	],
+	["pref", "abvf", "abvs", "blwf", "pstf", "cfar", "pres", "blws", "psts"],
 	false,
 );
 const basicIndic = [
@@ -167,45 +192,60 @@ const basicIndic = [
 	"abvs",
 	"blws",
 	"psts",
-	"dist",
-	"abvm",
-	"blwm",
 ];
 const myanmar = featureSet(basicIndic, false);
-const devanagari = featureSet(
-	[...basicIndic, "nukt", "akhn", "rkrf", "half", "vatu", "cjct", "haln"],
-	false,
-);
+const syllableFeatures = [
+	...basicIndic,
+	"nukt",
+	"akhn",
+	"rkrf",
+	"abvf",
+	"half",
+	"vatu",
+	"cjct",
+	"haln",
+];
+const indic = featureSet([...syllableFeatures, "init"], false);
+const universal = featureSet(syllableFeatures);
+
 function defaultFeatures(script: string): ReadonlySet<Tag> {
 	switch (script) {
-		case "deva":
-			return devanagari;
+		case "hang":
+			return hangul;
 		case "khmr":
 			return khmer;
 		case "mymr":
 			return myanmar;
-		case "thai":
-		case "lao ":
-			return thaiLao;
 	}
 	const scriptTag = script.padEnd(4, " ");
 	if (usesSyriac(scriptTag)) return syriac;
-	switch (scriptTag.toLowerCase()) {
-		case "arab":
-		case "mand":
-		case "nko ":
-		case "nkoo":
-			return arabic;
-	}
 	if (usesMongolian(scriptTag)) return mongolian;
+	const name = scriptTag.toLowerCase();
+	if (
+		name === "arab" ||
+		name === "mand" ||
+		name === "nko " ||
+		name === "nkoo" ||
+		joiningUseScripts.has(name)
+	)
+		return arabic;
 	if (usesTibetan(scriptTag)) return tibetan;
+	if (usesUSE(scriptTag)) return universal;
 	if (usesEthiopic(scriptTag)) return ethiopic;
 	if (usesGeorgian(scriptTag)) return georgian;
 	return defaults;
 }
 
-function withOverrides(base: ReadonlySet<Tag>, overrides: ShapeFeature[]) {
+function withOverrides(
+	base: ReadonlySet<Tag>,
+	overrides: ShapeFeature[],
+	directional?: ReadonlySet<Tag>,
+	includeFractions = false,
+) {
 	const enabled = new Set(base);
+	if (directional) for (const feature of directional) enabled.add(feature);
+	if (includeFractions)
+		for (const feature of fractionFeatures.keys()) enabled.add(feature);
 	for (const feature of overrides) {
 		if (feature.enabled) enabled.add(feature.tag);
 		else enabled.delete(feature.tag);
@@ -220,11 +260,12 @@ function getCacheKey(
 	direction: "ltr" | "rtl",
 	userFeatures: ShapeFeature[],
 	axisCoords: number[] | null,
+	vertical: boolean,
 ): string {
 	// With a fixed-width script, the language needs no length field.
 	// These keys have at least six characters and start with a sign.
 	// Script-only keys have four or five. Framed keys start with a digit.
-	if (script.length === 4 && !userFeatures.length && !axisCoords) {
+	if (!vertical && script.length === 4 && !userFeatures.length && !axisCoords) {
 		if (!language) return direction === "ltr" ? script : `${script}|`;
 		return direction === "ltr"
 			? `+${script}${language}`
@@ -234,7 +275,7 @@ function getCacheKey(
 	// Tags can contain separators. Frame the two strings by length, then
 	// keep feature tags numeric and in order because the last setting wins.
 	const lang = language ?? "";
-	let key = `${script.length}:${lang.length}:${script}${lang}${direction}|`;
+	let key = `${script.length}:${lang.length}:${script}${lang}${direction}${vertical ? "v" : ""}|`;
 	for (const feature of userFeatures)
 		key += `${feature.tag}:${feature.enabled ? 1 : 0},`;
 
@@ -260,12 +301,15 @@ export function getOrCreateShapePlan(
 		!font.gpos?.featureVariations
 	)
 		axisCoords = null;
+	const vertical =
+		userFeatures.length > 0 && isVerticalFeatureList(userFeatures);
 	const cacheKey = getCacheKey(
 		script,
 		language,
 		direction,
 		userFeatures,
 		axisCoords,
+		vertical,
 	);
 
 	const cache = shapePlanCache.get(font);
@@ -281,6 +325,7 @@ export function getOrCreateShapePlan(
 		direction,
 		userFeatures,
 		axisCoords,
+		vertical,
 	);
 
 	if (!cache) {
@@ -327,44 +372,97 @@ function createShapePlanInternal(
 	script: string,
 	language: string | null,
 	direction: "ltr" | "rtl",
-	userFeatures: ShapeFeature[] = [],
-	axisCoords: number[] | null = null,
+	userFeatures: ShapeFeature[],
+	axisCoords: number[] | null,
+	vertical: boolean,
 ): ShapePlan {
 	const scriptTag = tag(script.padEnd(4, " "));
 	const languageTag = language ? tag(language.padEnd(4, " ")) : null;
 
-	const base = defaultFeatures(script);
+	const familyTag = getShapingScriptTag(scriptTag);
+	const base = modernIndicTags.has(familyTag)
+		? indic
+		: defaultFeatures(
+				familyTag === scriptTag ? script : tagToString(familyTag),
+			);
 	const enabledFeatures = userFeatures.length
 		? withOverrides(base, userFeatures)
 		: base;
+	const vert = enabledFeatures.has(vertTag);
+	const gsub = font.gsub;
+	const gpos = font.gpos;
+	const globalGsubVert =
+		vert && gsub ? findFeatureIndex(gsub.featureList, vertTag) : -1;
+	const globalGposVert =
+		vertical && vert && gpos ? findFeatureIndex(gpos.featureList, vertTag) : -1;
+	const directional = vertical
+		? undefined
+		: direction === "rtl"
+			? rtlFeatures
+			: ltrFeatures;
+	const cfarMask =
+		base === khmer && userFeatures.every(({ tag }) => tag !== cfarTag)
+			? KhmerFeatureMask.cfar
+			: 0;
+	const rtlmFallback =
+		directional === rtlFeatures &&
+		userFeatures.every(({ tag }) => tag !== rtlmTag);
+	const fractions = { userFeatures, active: 0, automatic: 0 };
+	const fractionEnabledFeatures =
+		gsub || gpos
+			? withOverrides(base, userFeatures, undefined, true)
+			: enabledFeatures;
 
 	// Collect GSUB lookups (with feature variations support)
 	const gsubLookups = collectLookups(
 		font,
-		font.gsub,
+		gsub,
 		scriptTag,
 		languageTag,
-		enabledFeatures,
+		gsub && directional
+			? withOverrides(base, userFeatures, directional, true)
+			: fractionEnabledFeatures,
 		axisCoords,
-		script === "deva" || script === "mymr" ? indicStages : undefined,
+		base === indic || familyTag === mymrTag
+			? indicStages
+			: base === universal
+				? useStages
+				: base === khmer
+					? khmerStages
+					: undefined,
+		globalGsubVert,
+		{ directional, rtlmFallback, cfarMask },
+		fractions,
 	) as LookupEntry<AnyGsubLookup>[];
 
 	// Collect GPOS lookups (with feature variations support)
 	const gposLookups = collectLookups(
 		font,
-		font.gpos,
+		gpos,
 		scriptTag,
 		languageTag,
-		enabledFeatures,
+		fractionEnabledFeatures,
 		axisCoords,
+		undefined,
+		globalGposVert,
+		undefined,
+		fractions,
 	) as LookupEntry<AnyGposLookup>[];
 
 	// Nested contextual lookups reference the global lookup list, not just the
 	// top-level feature-selected subset collected above.
 	const nested: NonNullable<ShapePlan[typeof nestedLookups]> = {
-		gsub: font.gsub,
-		gpos: font.gpos,
+		gsub,
+		gpos,
 	};
+	const active = fractions.active;
+	if (
+		active & FractionMask.Slash ||
+		(active & FractionMask.Digits) === FractionMask.Digits
+	)
+		nested.automaticFractions = fractions.automatic;
+	if (vert && globalGsubVert < 0 && globalGposVert < 0)
+		nested.verticalFallback = true;
 	if (axisCoords?.length && gposLookups.length) {
 		// A face can be retuned after its plan is cached. Keep this plan's
 		// coordinates and resolve only the variation indices actually used.
@@ -387,7 +485,7 @@ function createShapePlanInternal(
 	let gsubLookupMap: ShapePlan["gsubLookupMap"] | undefined;
 	let gposLookupMap: ShapePlan["gposLookupMap"] | undefined;
 
-	return {
+	const plan: ShapePlan = {
 		script: scriptTag,
 		language: languageTag,
 		direction,
@@ -400,8 +498,14 @@ function createShapePlanInternal(
 			return gsubLookupMap;
 		},
 		set gsubLookupMap(value: ShapePlan["gsubLookupMap"]) {
-			gsubLookupMap = value;
-			nested.gsub = null;
+			if (Object.isFrozen(plan) || Object.isFrozen(this))
+				throw new TypeError("Frozen shape plan");
+			if (this !== plan) {
+				defineInheritedLayoutValue(this, "gsubLookupMap", value);
+			} else {
+				gsubLookupMap = value;
+				nested.gsub = null;
+			}
 		},
 		get gposLookupMap() {
 			gposLookupMap ??= buildLookupMap(font.gpos);
@@ -409,20 +513,67 @@ function createShapePlanInternal(
 			return gposLookupMap;
 		},
 		set gposLookupMap(value: ShapePlan["gposLookupMap"]) {
-			gposLookupMap = value;
-			nested.gpos = null;
+			if (Object.isFrozen(plan) || Object.isFrozen(this))
+				throw new TypeError("Frozen shape plan");
+			if (this !== plan) {
+				defineInheritedLayoutValue(this, "gposLookupMap", value);
+			} else {
+				gposLookupMap = value;
+				nested.gpos = null;
+			}
 		},
 	};
+	nested.gsubMapGetter = Object.getOwnPropertyDescriptor(
+		plan,
+		"gsubLookupMap",
+	)!.get;
+	nested.gposMapGetter = Object.getOwnPropertyDescriptor(
+		plan,
+		"gposLookupMap",
+	)!.get;
+	return plan;
 }
 
-const devaTag = tag("deva");
+const hangTag = tag("hang");
+// The block order also identifies signs whose Script property is Inherited.
+const modernIndicTags = new Map([
+	[tag("deva"), tag("dev2")],
+	[tag("beng"), tag("bng2")],
+	[tag("guru"), tag("gur2")],
+	[tag("gujr"), tag("gjr2")],
+	[tag("orya"), tag("ory2")],
+	[tag("taml"), tag("tml2")],
+	[tag("telu"), tag("tel2")],
+	[tag("knda"), tag("knd2")],
+	[tag("mlym"), tag("mlm2")],
+]);
+export const indicScripts = Array.from(modernIndicTags.keys(), tagToString);
 const mymrTag = tag("mymr");
+const khmrTag = tag("khmr");
+const cfarTag = tag("cfar");
 const arabTag = tag("arab");
-const phagTag = tag("phag");
+const hebrTag = tag("hebr");
+const joiningUseTags = new Set(
+	Array.from(joiningUseScripts, (name) => tag(name)),
+);
 const ccmpTag = tag("ccmp");
 const loclTag = tag("locl");
-const dev2Tag = tag("dev2");
 const mym2Tag = tag("mym2");
+const modernScriptFamilies = new Map<Tag, Tag>([
+	[mym2Tag, mymrTag],
+	...Array.from(
+		modernIndicTags,
+		([family, modern]) => [modern, family] as const,
+	),
+]);
+
+// Both OpenType versions use the same script preprocessing. Keep the
+// requested tag for layout record selection and public plan metadata.
+export function getShapingScriptTag(scriptTag: Tag): Tag {
+	return (scriptTag & 0xff) === 0x32
+		? (modernScriptFamilies.get(scriptTag) ?? scriptTag)
+		: scriptTag;
+}
 const defaultTag = tag("DFLT");
 const latnTag = tag("latn");
 
@@ -434,66 +585,181 @@ const joiningForms = new Map([
 	[tag("init"), ArabicFeatureMask.Init],
 ]);
 
+const syriacTag = tag("syrc");
+const joiningScripts = new Set([
+	arabTag,
+	...joiningUseTags,
+	tag("nko "),
+	tag("mand"),
+	tag("mong"),
+]);
+const syriacForms = new Map([
+	...joiningForms,
+	[tag("fin2"), ArabicFeatureMask.Fin2],
+	[tag("fin3"), ArabicFeatureMask.Fin3],
+	[tag("med2"), ArabicFeatureMask.Med2],
+]);
+
 const myanmarForms = new Map([[tag("blwf"), MyanmarFeatureMask.blwf]]);
 
+// Joining substitutions run after composition and before ligatures.
+const joiningFeatureStages = new Map([
+	[ccmpTag, 3],
+	[loclTag, 3],
+	...["isol", "fina", "fin2", "fin3", "medi", "med2", "init"].map(
+		(name, i) => [tag(name), i + 4] as const,
+	),
+]);
+const requiredLigatureStage = 11;
+const contextualStage = 12;
+const rcltTag = tag("rclt");
+
+const hangulForms = new Map([
+	[tag("ljmo"), HangulFeatureMask.ljmo],
+	[tag("vjmo"), HangulFeatureMask.vjmo],
+	[tag("tjmo"), HangulFeatureMask.tjmo],
+]);
+
 const indicForms = new Map([
+	[tag("init"), IndicFeatureMask.init],
 	[tag("half"), IndicFeatureMask.half],
 	[tag("rphf"), IndicFeatureMask.rphf],
 ]);
 
-// Basic shaping features run in script order. Presentation features
-// share a final stage and run in font lookup order.
-const indicStages = [
-	"locl",
-	"ccmp",
-	"nukt",
-	"akhn",
-	"rphf",
-	"rkrf",
-	"pref",
-	"blwf",
-	"half",
-	"abvf",
-	"pstf",
-	"vatu",
-	"cjct",
-].map((f) => tag(f));
-function collectLookups(
+// Composition and localization share font lookup order. Other basic
+// shaping features run in script order before presentation features.
+const indicStages = new Map([
+	[loclTag, 2],
+	[ccmpTag, 2],
+	...[
+		"nukt",
+		"akhn",
+		"rphf",
+		"rkrf",
+		"pref",
+		"blwf",
+		"abvf",
+		"half",
+		"pstf",
+		"vatu",
+		"cjct",
+	].map((f, i) => [tag(f), i + 3] as const),
+]);
+// Khmer basic forms share font order, before presentation forms.
+const khmerStages = new Map(
+	["locl", "ccmp", "pref", "blwf", "abvf", "pstf", "cfar"].map(
+		(name) => [tag(name), 2] as const,
+	),
+);
+// USE groups normalization and basic forms separately in font order.
+// Reph and pre-base substitutions each have their own stage in between.
+const prefTag = tag("pref");
+const rphfTag = tag("rphf");
+const useStages = new Map([
+	[tag("locl"), 2],
+	[tag("ccmp"), 2],
+	[tag("nukt"), 2],
+	[tag("akhn"), 2],
+	[rphfTag, 3],
+	[prefTag, 4],
+	[tag("rkrf"), 5],
+	[tag("abvf"), 5],
+	[tag("blwf"), 5],
+	[tag("half"), 5],
+	[tag("pstf"), 5],
+	[tag("vatu"), 5],
+	[tag("cjct"), 5],
+]);
+
+function hasPositioningRclt(
 	font: Font,
-	gsub: GsubTable | GposTable | null,
 	scriptTag: Tag,
 	languageTag: Tag | null,
-	enabledFeatures: ReadonlySet<Tag>,
-	axisCoords: number[] | null,
-	stages?: Tag[],
-): LookupEntry<unknown>[] {
-	if (!gsub) return [];
-	const forms =
-		scriptTag === devaTag
-			? indicForms
-			: stages && scriptTag === mymrTag
-				? myanmarForms
-				: scriptTag === arabTag || scriptTag === phagTag
-					? joiningForms
-					: undefined;
-
-	// Find script
-	const modernTag =
-		scriptTag === devaTag ? dev2Tag : scriptTag === mymrTag ? mym2Tag : null;
+): boolean {
+	const gpos = font.gpos;
+	if (!gpos) return false;
 	const script = preferredScript(
-		gsub.scriptList,
-		modernTag ?? scriptTag,
-		modernTag ? scriptTag : undefined,
+		gpos.scriptList,
+		scriptTag,
+		undefined,
 		defaultTag,
 		latnTag,
 	);
-	if (!script) return [];
+	const language = script && findLangSys(script, languageTag);
+	return (
+		language !== null &&
+		hasFeatureTag(gpos.featureList, language.featureIndices, rcltTag)
+	);
+}
 
-	// Find language system
-	const langSys = findLangSys(script, languageTag);
-	if (!langSys) return [];
-	if (langSys.requiredFeatureIndex === 0xffff && !langSys.featureIndices.length)
+function collectLookups(
+	font: Font,
+	gsub: GsubTable | GposTable | null,
+	requestedTag: Tag,
+	languageTag: Tag | null,
+	enabledFeatures: ReadonlySet<Tag>,
+	axisCoords: number[] | null,
+	stages?: ReadonlyMap<Tag, number>,
+	globalVert = -1,
+	options?: {
+		directional?: ReadonlySet<Tag>;
+		rtlmFallback: boolean;
+		cfarMask: number;
+	},
+	fractions?: {
+		userFeatures: ShapeFeature[];
+		active: number;
+		automatic: number;
+	},
+): LookupEntry<unknown>[] {
+	if (!gsub) return [];
+	const scriptTag = getShapingScriptTag(requestedTag);
+	const modernIndic = modernIndicTags.get(scriptTag);
+	const manualJoinerFeatures = modernIndic
+		? indic
+		: scriptTag === khmrTag
+			? khmer
+			: undefined;
+	const forms =
+		scriptTag === hangTag
+			? hangulForms
+			: modernIndic
+				? indicForms
+				: stages && scriptTag === mymrTag
+					? myanmarForms
+					: scriptTag === syriacTag
+						? syriacForms
+						: joiningScripts.has(scriptTag)
+							? joiningForms
+							: undefined;
+
+	// Find script
+	const modernTag = scriptTag === mymrTag ? mym2Tag : modernIndic;
+	const script = preferredScript(
+		gsub.scriptList,
+		modernTag ?? scriptTag,
+		modernTag && modernTag !== requestedTag ? scriptTag : undefined,
+		defaultTag,
+		latnTag,
+	);
+	// A font can provide vert outside the selected script and language.
+	const langSys = script && findLangSys(script, languageTag);
+	const featureIndices = langSys?.featureIndices ?? [];
+	const required = langSys?.requiredFeatureIndex ?? 0xffff;
+	if (required === 0xffff && !featureIndices.length && globalVert < 0)
 		return [];
+
+	const stageJoining =
+		!!options?.directional &&
+		(scriptTag === arabTag ||
+			(scriptTag === syriacTag &&
+				script !== findScript(gsub.scriptList, defaultTag)));
+	// A language with rclt keeps calt and liga in the same stage,
+	// even when the caller disables rclt or it only occurs in GPOS.
+	const separateCalt =
+		stageJoining &&
+		!hasFeatureTag(gsub.featureList, featureIndices, rcltTag) &&
+		!hasPositioningRclt(font, scriptTag, languageTag);
 
 	// Get feature variations substitutions if applicable
 	const featureVariations = axisCoords && gsub.featureVariations;
@@ -521,17 +787,17 @@ function collectLookups(
 	}
 
 	const indexed = layoutLookups<unknown>(gsub);
-	// Stage numbers start at one. Zero sorts after all ordered stages.
-	// Use one byte per lookup in the font, including unsupported lookups.
-	let order = stages ? new Uint8Array(indexed.length) : undefined;
-	// Keep one entry per selected lookup, even when several features share it.
+	// Features in one stage share a lookup application. Another stage may
+	// see new inputs to the same lookup after substitutions have taken place.
+	const ordered: Map<number, LookupEntry<unknown>>[] = [];
+	// Most lookups belong to the final stage, which can use a dense index.
 	const entries: LookupEntry<unknown>[] = new Array(indexed.length);
 	const result: LookupEntry<unknown>[] = [];
 	// Process required lookups with the same joiner policy and stage ordering.
-	const featureIndices = langSys.featureIndices;
-	const required = langSys.requiredFeatureIndex;
-	for (let f = required === 0xffff ? 0 : -1; f < featureIndices.length; f++) {
-		const featureIndex = f < 0 ? required : featureIndices[f]!;
+	const count = featureIndices.length + (globalVert >= 0 ? 1 : 0);
+	for (let f = required === 0xffff ? 0 : -1; f < count; f++) {
+		const featureIndex = f < 0 ? required : (featureIndices[f] ?? globalVert);
+		if (featureIndex < 0) continue;
 		const featureRecord = selectedFeature(
 			gsub.featureList,
 			featureIndex,
@@ -542,79 +808,144 @@ function collectLookups(
 		const substitutedLookups = featureSubstitutions?.get(featureIndex);
 		const lookups =
 			substitutedLookups ?? featureRecord.feature.lookupListIndices;
-		const mask = f < 0 ? 0 : (forms?.get(featureRecord.featureTag) ?? 0);
 		const feature = featureRecord.featureTag;
-		// USE applies composition and localization within a syllable.
-		const perSyllable =
-			scriptTag === phagTag && (feature === ccmpTag || feature === loclTag);
-		const policy =
-			feature === markTag || feature === mkmkTag
-				? JoinerPolicy.Block
-				: feature === cligTag || feature === ligaTag || feature === rligTag
-					? JoinerPolicy.Skip
-					: feature === ccmpTag || feature === loclTag
-						? JoinerPolicy.ContextOnly
-						: undefined;
-		// Required variations run before the script stages, even when
-		// their lookup indices follow the standard lookups in the font.
-		let stage = 0;
-		if (feature === rvrnTag) {
-			order ??= new Uint8Array(indexed.length);
-			stage = 1;
-		} else if (stages) {
-			const index = stages.indexOf(feature);
-			if (index >= 0) stage = index + 2;
+		const fraction = fractions && fractionFeatures.get(feature);
+		if (fraction) fractions.active |= fraction;
+		const automaticFraction =
+			fraction &&
+			f >= 0 &&
+			!fractions.userFeatures.some(({ tag }) => tag === feature)
+				? fraction
+				: 0;
+		if (automaticFraction) fractions!.automatic |= automaticFraction;
+		const mask =
+			f < 0
+				? 0
+				: automaticFraction
+					? automaticFraction
+					: feature === rtlmTag && options?.rtlmFallback
+						? rtlmFallbackMask
+						: feature === cfarTag
+							? (options?.cfarMask ?? 0)
+							: (forms?.get(feature) ?? 0);
+		// Prefer a language-specific vertical form over the global one.
+		if (feature === vertTag) globalVert = -1;
+		// Variation substitutions precede script stages even if their
+		// lookup indices follow the standard lookups in the font.
+		const directional =
+			options && (options.directional?.has(feature) || fraction);
+		let stage =
+			feature === rvrnTag
+				? 1
+				: directional &&
+						(stages || joiningScripts.has(scriptTag) || scriptTag === syriacTag)
+					? 2
+					: (stages?.get(feature) ?? 0);
+		if (!stage && stageJoining) {
+			if (feature === rligTag && scriptTag === arabTag)
+				stage = requiredLigatureStage;
+			else if (separateCalt && (feature === caltTag || feature === rligTag))
+				stage = contextualStage;
+			else stage = joiningFeatureStages.get(feature) ?? 0;
 		}
+		// Khmer and USE confine basic substitutions to a single syllable.
+		const perSyllable =
+			(stages === khmerStages && stage === 2 && !directional) ||
+			(stages === indicStages &&
+				(feature === ccmpTag || feature === loclTag)) ||
+			(stages === useStages && stage > 1 && !directional) ||
+			(joiningUseTags.has(scriptTag) &&
+				(feature === ccmpTag || feature === loclTag));
+		const policy =
+			feature === markTag ||
+			feature === mkmkTag ||
+			(feature === cfarTag && scriptTag === khmrTag)
+				? JoinerPolicy.Block
+				: feature === caltTag ||
+						feature === cligTag ||
+						feature === ligaTag ||
+						feature === rligTag ||
+						feature === ccmpTag ||
+						feature === loclTag
+					? JoinerPolicy.Skip
+					: undefined;
+		// Fraction features precede the complex script's syllable stages.
+		const groupIndex =
+			stages && stage >= 2 ? (fraction ? 2 : stage + 1) : stage;
+		if (groupIndex) ordered[groupIndex] ??= new Map();
+		const group = ordered[groupIndex];
 		for (const index of lookups) {
 			if (index >= indexed.length) continue;
-			let entry = entries[index];
+			let entry = group ? group.get(index) : entries[index];
 			if (!entry) {
 				const lookup = indexed.get(index);
 				if (!lookup) continue;
 				entry = { index, lookup };
 				if (mask) entry.featureMask = mask;
 				if (perSyllable) entry.perSyllable = true;
-				entries[index] = entry;
-				result.push(entry);
+				if (group) group.set(index, entry);
+				else {
+					entries[index] = entry;
+					result.push(entry);
+				}
 			} else if (entry.featureMask) {
 				// An unconditional feature overrides any form restriction.
 				if (mask) entry.featureMask |= mask;
 				else delete entry.featureMask;
 			}
 			if (!perSyllable && entry.perSyllable) delete entry.perSyllable;
-			// Arabic ligatures must match a ZWJ explicitly. Contextual
-			// lookups under the same features still inspect either side of it.
-			if (policy !== undefined)
+			if (feature === markTag && scriptTag === hebrTag)
+				entry[hebrewMarkFeature] = true;
+			const lookupType = (entry.lookup as AnyGsubLookup).type;
+			if (options && lookupType === GsubLookupType.ReverseChainingSingle) {
+				// Both sides of a reverse rule are context. A manual feature
+				// keeps ZWNJ explicit even if it shares the lookup with an
+				// automatic feature in this stage.
+				if (entry.joinerPolicy !== JoinerPolicy.Block)
+					entry.joinerPolicy =
+						f >= 0 &&
+						(policy === JoinerPolicy.Block ||
+							(manualJoinerFeatures?.has(feature) && !defaults.has(feature)))
+							? JoinerPolicy.Block
+							: JoinerPolicy.Skip;
+			} else if (policy !== undefined) {
+				// Arabic ligatures must match a ZWJ explicitly. Contextual
+				// lookups under the same features still inspect either side of it.
 				entry.joinerPolicy =
 					policy === JoinerPolicy.Skip &&
 					scriptTag === arabTag &&
-					(entry.lookup as AnyGsubLookup).type === GsubLookupType.Ligature
+					lookupType === GsubLookupType.Ligature
 						? JoinerPolicy.ContextOnly
 						: policy;
-			if (order && stage && (!order[index] || stage < order[index]!))
-				order[index] = stage;
+			}
+			if (stages === indicStages && stage > 0 && stage <= 2)
+				entry.beforeReorder = true;
+			if (stages === useStages && stage) {
+				entry.beforeReorder = true;
+				if (feature === prefTag) entry.usePref = true;
+				if (feature === rphfTag) entry.useReph = true;
+			}
 		}
 	}
 
-	if (result.length < 2) return result;
 	// The index already has file order. Scan it when that costs at most
-	// eight slots per selected lookup. Sort sparse and staged plans below.
-	if (!order && entries.length <= 8 * result.length) {
-		let n = 0;
-		for (let i = 0; i < entries.length; i++) {
-			const item = entries[i];
-			if (item) result[n++] = item;
-		}
-		return result;
+	// eight slots per selected lookup. Sort sparse plans.
+	const byIndex = (a: LookupEntry<unknown>, b: LookupEntry<unknown>) =>
+		a.index - b.index;
+	if (result.length > 1) {
+		if (entries.length <= 8 * result.length) {
+			let n = 0;
+			for (let i = 0; i < entries.length; i++) {
+				const item = entries[i];
+				if (item) result[n++] = item;
+			}
+		} else result.sort(byIndex);
 	}
-	const last = (stages?.length ?? 0) + 2;
-	result.sort(
-		order
-			? (a, b) =>
-					(order[a.index] || last) - (order[b.index] || last) ||
-					a.index - b.index
-			: (a, b) => a.index - b.index,
-	);
-
-	return result;
+	if (!ordered.length) return result;
+	const planned: LookupEntry<unknown>[] = [];
+	for (const group of ordered) {
+		if (!group) continue;
+		for (const entry of [...group.values()].sort(byIndex)) planned.push(entry);
+	}
+	return planned.concat(result);
 }

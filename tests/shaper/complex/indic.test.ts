@@ -691,8 +691,10 @@ describe("indic shaper", () => {
 				expect(getMatraPosition(0x0ccc)).toBe(MatraPosition.PostBase);
 			});
 
-			test("Oriya pre-base matra", () => {
-				expect(getMatraPosition(0x0b3f)).toBe(MatraPosition.PreBase);
+			test("Odia pre-base and above-base matras", () => {
+				expect(getMatraPosition(0x0b47)).toBe(MatraPosition.PreBase);
+				expect(getMatraPosition(0x0b3f)).toBe(MatraPosition.AboveBase);
+				expect(getMatraPosition(0x0b56)).toBe(MatraPosition.AboveBase);
 			});
 
 			test("Oriya below-base matras", () => {

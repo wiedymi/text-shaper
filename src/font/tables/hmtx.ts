@@ -59,17 +59,16 @@ export function parseHmtx(
 
 /** Get advance width for a glyph */
 export function getAdvanceWidth(hmtx: HmtxTable, glyphId: GlyphId): number {
-	if (glyphId < hmtx.hMetrics.length) {
-		return hmtx.hMetrics[glyphId]?.advanceWidth;
-	}
-	// Use last advanceWidth for remaining glyphs
-	return hmtx.hMetrics[hmtx.hMetrics.length - 1]?.advanceWidth;
+	if (!Number.isInteger(glyphId)) return 0;
+	// The last width is shared by all trailing glyphs.
+	const index = Math.min(glyphId, hmtx.hMetrics.length - 1);
+	return hmtx.hMetrics[index]?.advanceWidth ?? 0;
 }
 
 /** Get left side bearing for a glyph */
 export function getLeftSideBearing(hmtx: HmtxTable, glyphId: GlyphId): number {
 	if (glyphId < hmtx.hMetrics.length) {
-		return hmtx.hMetrics[glyphId]?.lsb;
+		return hmtx.hMetrics[glyphId]?.lsb ?? 0;
 	}
 	const idx = glyphId - hmtx.hMetrics.length;
 	return hmtx.leftSideBearings[idx] ?? 0;

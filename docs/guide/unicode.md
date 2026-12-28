@@ -4,7 +4,7 @@ A code point is a Unicode value. A grapheme cluster is a group of code points th
 
 ## Bidirectional Text (UAX #9)
 
-Use `detectDirection` for the base direction. `getEmbeddings` returns levels and paragraph ranges. `getVisualOrder` returns indices for display.
+Use `detectDirection` for the base direction. `getEmbeddings` returns levels and paragraph ranges. `getVisualOrder` returns indices for display. The levels, ranges, and visual order use UTF-16 offsets, like JavaScript string indices. A supplementary code point has two levels with the same value.
 
 ```typescript
 import { detectDirection, Direction, getEmbeddings, getVisualOrder } from "text-shaper";
@@ -41,6 +41,8 @@ For full Unicode normalization, call `String.normalize` before shaping. This let
 
 `analyzeLineBreaks` returns break opportunities and character classes. To fit text into a given width, also measure the advances of the shaped glyphs.
 
+Use the original text for line analysis when shaping can merge characters or change their order. `analyzeLineBreaksForGlyphs` reads one code point per glyph in array order. A flag ligature, for example, retains only the first of its two regional indicators.
+
 ```typescript
 import { analyzeLineBreaks } from "text-shaper";
 
@@ -50,21 +52,23 @@ console.log(breaks, classes);
 
 ## Text Segmentation (UAX #29)
 
-Use the string helpers for text. Pass an array of code points to the lower-level boundary functions. A JavaScript string index counts UTF-16 units, so an emoji can occupy two indices.
+Use `splitGraphemes` and `splitUnicodeWords` for the Unicode 17 default rules. Pass an array of code points to the lower-level boundary functions. A JavaScript string index counts UTF-16 units, so an emoji can occupy two indices.
 
 ```typescript
 import {
-  countGraphemes, splitGraphemes, splitWords,
-  findGraphemeBoundaries, findWordBoundaries
+  countGraphemes, splitGraphemes, splitUnicodeWords,
+  findGraphemeBoundaries, findUnicodeWordBoundaries
 } from "text-shaper";
 
-const text = "Hi 👋🏽";
+const text = "A:B 3.14 👋🏽";
 const points = Array.from(text, char => char.codePointAt(0)!);
 console.log(countGraphemes(text), splitGraphemes(text));
-console.log(splitWords(text));
+console.log(splitUnicodeWords(text)); // ["A:B", "3.14", "👋🏽"]
 console.log(findGraphemeBoundaries(points).boundaries);
-console.log(findWordBoundaries(points).boundaries);
+console.log(findUnicodeWordBoundaries(points).boundaries);
 ```
+
+For the original word boundary behavior, use `splitWords` or `findWordBoundaries`.
 
 ### Sentence Segmentation
 

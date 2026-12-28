@@ -58,8 +58,10 @@ if (!path) throw new Error("Glyph has no outline");
 const svgPath = pathToSVG(path);
 
 console.log(svgPath);
-// "M100 200 L150 200 Q175 200 175 225 L175 300 Z"
 ```
+
+By default, `pathToSVG` flips Y and multiplies coordinates by 10 before
+rounding. Account for that factor in the `viewBox` or SVG transform.
 
 ### Single Glyph SVG
 
@@ -265,11 +267,11 @@ async function renderMultilineText(
   return lines;
 }
 
-const font = await Font.fromFile("font.ttf");
+const font = await Font.fromFile("tests/fixtures/Inter-Regular.woff2");
 const lines = await renderMultilineText(
   "The quick brown fox jumps over the lazy dog",
   font,
-  300,
+  132,
   16
 );
 
@@ -301,7 +303,7 @@ const svg = char(font, "A")
   .toSVG();
 
 // Canvas rendering
-const path = glyph(font, glyphId)?.scale(2);
+const path = glyph(font, glyphId)?.scale(48 / font.unitsPerEm);
 path?.toCanvas(ctx, {
   offsetX: 100,
   offsetY: 200,
@@ -309,10 +311,11 @@ path?.toCanvas(ctx, {
 });
 
 // Combining multiple glyphs
-const h = glyph(font, font.glyphId("H".charCodeAt(0))!)?.translate(0, 0);
-const i = glyph(font, font.glyphId("i".charCodeAt(0))!)?.translate(50, 0);
+const hGlyphId = font.glyphIdForChar("H");
+const h = glyph(font, hGlyphId);
+const i = char(font, "i")?.translate(font.advanceWidth(hGlyphId), 0);
 if (h && i) {
-  const combined = combine(h, i).scale(2).toSVG();
+  const combined = combine(h, i).toSVGElement({ fontSize: 48 });
 }
 ```
 
@@ -350,12 +353,17 @@ const stroked = glyph(font, glyphId)
 
 // Shadow effect
 const glyphPath = glyph(font, glyphId)?.scale(2);
-const shadow = glyphPath?.clone()
+if (!glyphPath) throw new Error("Glyph not found");
+const shadow = glyphPath.clone()
   .translate(4, 4)
   .rasterizeAuto({ padding: 20 })
   .cascadeBlur(8);
-const main = glyphPath?.rasterizeAuto({ padding: 20 });
-const result = shadow?.composite(main!).toRGBA();
+const main = glyphPath.rasterizeAuto({ padding: 20 });
+
+// Place the main glyph relative to the shadow bitmap's top-left corner.
+const x = main.bearingX - shadow.bearingX;
+const y = shadow.bearingY - main.bearingY;
+const result = shadow.composite(main, x, y).toRGBA();
 ```
 
 See the [Fluent API Reference](/api/fluent) for complete documentation.
@@ -369,17 +377,22 @@ See the [Fluent API Reference](/api/fluent) for complete documentation.
 - Pre-generate SVGs for static text
 
 ```typescript
+import { createPath2D, getGlyphPath, type Font, type GlyphPath } from "text-shaper";
+
 // Glyph cache example
 class GlyphCache {
-  private cache = new Map<number, Path2D>();
+  private cache = new WeakMap<GlyphPath, Path2D>();
 
-  getPath2D(font: Font, glyphId: number): Path2D {
-    if (!this.cache.has(glyphId)) {
-      const path = getGlyphPath(font, glyphId);
-      const path2d = createPath2D(path);
-      this.cache.set(glyphId, path2d);
-    }
-    return this.cache.get(glyphId)!;
+  getPath2D(font: Font, glyphId: number): Path2D | null {
+    const path = getGlyphPath(font, glyphId);
+    if (!path) return null;
+
+    const cached = this.cache.get(path);
+    if (cached) return cached;
+
+    const path2d = createPath2D(path);
+    this.cache.set(path, path2d);
+    return path2d;
   }
 }
 ```

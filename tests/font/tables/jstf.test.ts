@@ -440,7 +440,7 @@ describe("JSTF table", () => {
 			expect(priority?.shrinkageEnableGsub?.lookupIndices).toEqual([0, 2, 5]);
 		});
 
-		test("parses empty JstfModList when offset is 0", () => {
+		test("returns null for JstfModList when offset is 0", () => {
 			const buffer = new ArrayBuffer(100);
 			const view = new DataView(buffer);
 
@@ -461,19 +461,15 @@ describe("JSTF table", () => {
 			view.setUint16(20, 4, false);
 
 			// JstfPriority at 22 - all offsets are 0
-			// Note: Due to implementation detail, offset 0 means offset+0 which points to start of priority table
-			// This results in empty arrays rather than null (parsing 10 zero uint16s as lookupCount=0)
-			// Already zero-initialized by ArrayBuffer
 
 			const reader = new Reader(buffer);
 			const jstf = parseJstf(reader);
 
 			const priority = jstf.scripts[0]?.defaultLangSys?.priorities[0];
-			// These will be empty arrays, not null, due to how offset 0 is handled
-			expect(priority?.shrinkageEnableGsub?.lookupIndices).toEqual([]);
-			expect(priority?.shrinkageDisableGsub?.lookupIndices).toEqual([]);
-			expect(priority?.shrinkageEnableGpos?.lookupIndices).toEqual([]);
-			expect(priority?.shrinkageDisableGpos?.lookupIndices).toEqual([]);
+			expect(priority?.shrinkageEnableGsub).toBeNull();
+			expect(priority?.shrinkageDisableGsub).toBeNull();
+			expect(priority?.shrinkageEnableGpos).toBeNull();
+			expect(priority?.shrinkageDisableGpos).toBeNull();
 		});
 
 		test("parses empty JstfModList", () => {
@@ -636,7 +632,7 @@ describe("JSTF table", () => {
 			expect(priority?.extensionJstfMax?.lookupIndices).toEqual([5, 7]);
 		});
 
-		test("parses empty JstfMax when offset is 0", () => {
+		test("returns null for JstfMax when offset is 0", () => {
 			const buffer = new ArrayBuffer(100);
 			const view = new DataView(buffer);
 
@@ -657,15 +653,13 @@ describe("JSTF table", () => {
 			view.setUint16(20, 4, false);
 
 			// JstfPriority at 22 - all offsets are 0
-			// Note: Due to implementation, offset 0 results in empty arrays, not null
-			// Already zero-initialized by ArrayBuffer
 
 			const reader = new Reader(buffer);
 			const jstf = parseJstf(reader);
 
 			const priority = jstf.scripts[0]?.defaultLangSys?.priorities[0];
-			expect(priority?.shrinkageJstfMax?.lookupIndices).toEqual([]);
-			expect(priority?.extensionJstfMax?.lookupIndices).toEqual([]);
+			expect(priority?.shrinkageJstfMax).toBeNull();
+			expect(priority?.extensionJstfMax).toBeNull();
 		});
 
 		test("parses empty JstfMax", () => {
@@ -1340,4 +1334,24 @@ describe("JSTF table", () => {
 			);
 		});
 	});
+});
+
+test("unused priority offsets do not parse the priority itself as a lookup list", () => {
+	const view = new DataView(new ArrayBuffer(46));
+	// Single script, default language and one priority.
+	view.setUint16(0, 1);
+	view.setUint16(4, 1);
+	view.setUint32(6, 0x61726162);
+	view.setUint16(10, 12);
+	view.setUint16(14, 6);
+	view.setUint16(18, 1);
+	view.setUint16(20, 4);
+	// Only shrinkageEnableGsub is present.
+	view.setUint16(22, 20);
+	view.setUint16(42, 1);
+	view.setUint16(44, 7);
+	const priority = parseJstf(new Reader(view)).scripts[0]!.defaultLangSys!.priorities[0]!;
+	expect(priority.shrinkageEnableGsub?.lookupIndices).toEqual([7]);
+	expect(priority.shrinkageDisableGsub).toBeNull();
+	expect(priority.extensionJstfMax).toBeNull();
 });

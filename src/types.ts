@@ -50,7 +50,7 @@ export enum GlyphClass {
 	Component = 4,
 }
 
-/** Feature specification for shaping */
+/** OpenType feature record with a value and range. Use ShapeFeature with shape and shapeInto. */
 export interface Feature {
 	tag: Tag;
 	value: number;
@@ -69,7 +69,7 @@ export interface GlyphInfo {
 	glyphId: GlyphId;
 	cluster: number;
 	mask: number;
-	/** Unicode codepoint (before shaping) */
+	/** Code point associated with this glyph. Shaping can replace or add code points. */
 	codepoint: number;
 }
 

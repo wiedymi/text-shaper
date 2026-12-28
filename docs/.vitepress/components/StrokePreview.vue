@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, watch, onMounted, nextTick } from "vue";
+import { parseHexColor } from "./preview-color.ts";
 
 const props = defineProps<{
 	font: any;
@@ -38,7 +39,8 @@ async function renderStroke() {
 			PixelMode,
 		} = await import("text-shaper");
 
-		const codepoint = character.value.codePointAt(0) || 0;
+		const codepoint = character.value.codePointAt(0);
+		if (codepoint === undefined) return;
 		const glyphId = props.font.glyphId(codepoint);
 
 		if (glyphId === 0 && codepoint !== 0) {
@@ -120,13 +122,6 @@ async function renderStroke() {
 		// Create RGBA result bitmap
 		const result = createBitmap(width, height, PixelMode.RGBA);
 
-		// Parse colors
-		const parseHex = (hex: string) => [
-			parseInt(hex.slice(1, 3), 16),
-			parseInt(hex.slice(3, 5), 16),
-			parseInt(hex.slice(5, 7), 16),
-		];
-
 		// Rasterize and composite
 		if (showStroke.value) {
 			// Rasterize outer stroke
@@ -151,7 +146,7 @@ async function renderStroke() {
 
 			// Create stroke mask: outer - inner
 			const strokeMask = createBitmap(width, height, PixelMode.Gray);
-			const [sr, sg, sb] = parseHex(strokeColor.value);
+			const [sr, sg, sb] = parseHexColor(strokeColor.value);
 
 			for (let y = 0; y < height; y++) {
 				for (let x = 0; x < width; x++) {
@@ -192,7 +187,7 @@ async function renderStroke() {
 				flipY: true,
 			});
 
-			const [fr, fg, fb] = parseHex(fillColor.value);
+			const [fr, fg, fb] = parseHexColor(fillColor.value);
 
 			for (let y = 0; y < height; y++) {
 				for (let x = 0; x < width; x++) {
@@ -348,7 +343,7 @@ onMounted(() => {
 		<template v-else>
 			<div v-if="error" class="error">{{ error }}</div>
 
-			<div class="preview-section">
+			<div v-show="character && !error" class="preview-section">
 				<label>Stroke Preview</label>
 				<div class="canvas-container">
 					<canvas ref="canvas"></canvas>

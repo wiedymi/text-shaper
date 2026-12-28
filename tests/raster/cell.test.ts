@@ -45,6 +45,31 @@ describe("raster/cell", () => {
 		});
 
 		describe("setClip", () => {
+			test("checks a repeated cell again after the clip changes", () => {
+				const buffer = new CellBuffer();
+				buffer.setBandBounds(0, 1);
+				buffer.setClip(0, 0, 1, 1);
+				buffer.setCurrentCellPixel(1, 0);
+				buffer.setClip(0, 0, 2, 1);
+				buffer.setCurrentCellPixel(1, 0);
+				buffer.addArea(10, 1);
+				expect(buffer.getArea()).toBe(10);
+
+				buffer.setClip(0, 0, 1, 1);
+				buffer.setCurrentCellPixel(1, 0);
+				buffer.addArea(10, 1);
+				expect(buffer.getCellsForRow(0)[0]?.area).toBe(10);
+			});
+
+			test("clips distant subpixels before allocating any cell", () => {
+				const buffer = new CellBuffer();
+				buffer.setBandBounds(0, 1);
+				buffer.setClip(0, 0, 1, 1);
+				buffer.setCurrentCell(2 ** 32, 0);
+				buffer.setCurrentCell(0, -(2 ** 32));
+				expect(buffer.getCellCount()).toBe(0);
+			});
+
 			test("sets clipping bounds", () => {
 				const buffer = new CellBuffer();
 				buffer.setClip(0, 0, 100, 100);
@@ -503,6 +528,12 @@ describe("raster/cell", () => {
 	});
 
 	describe("coverageToGray", () => {
+		test("clamps a widened cell sum without wrapping", () => {
+			for (const area of [2 ** 32, -(2 ** 32)]) {
+				expect(coverageToGray(area)).toBe(255);
+			}
+		});
+
 		test("converts zero area to zero", () => {
 			expect(coverageToGray(0)).toBe(0);
 		});

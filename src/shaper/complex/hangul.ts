@@ -1,5 +1,6 @@
+import type { UnicodeBuffer } from "../../buffer/unicode-buffer.ts";
 import type { Font } from "../../font/font.ts";
-import type { GlyphInfo } from "../../types.ts";
+import { BufferFlags, ClusterLevel, type GlyphInfo } from "../../types.ts";
 
 /**
  * Hangul shaper for Korean text
@@ -38,6 +39,10 @@ const JAMO_EXT_B_END = 0xd7fb;
  */
 export function isHangulSyllable(cp: number): boolean {
 	return cp >= HANGUL_BASE && cp <= HANGUL_END;
+}
+
+export function isHangulTone(cp: number): boolean {
+	return cp === 0x302e || cp === 0x302f;
 }
 
 /**
@@ -135,6 +140,13 @@ export enum HangulSyllableType {
  * Get the syllable type of a codepoint
  */
 export function getHangulSyllableType(cp: number): HangulSyllableType {
+	// Old Korean letters and fillers can join a syllable even when there
+	// is no precomposed character for the sequence.
+	if (cp >= JAMO_L_BASE && cp <= 0x11ff) {
+		if (cp < 0x1160) return HangulSyllableType.LeadingJamo;
+		if (cp <= JAMO_T_BASE) return HangulSyllableType.VowelJamo;
+		return HangulSyllableType.TrailingJamo;
+	}
 	if (isJamoL(cp)) return HangulSyllableType.LeadingJamo;
 	if (isJamoV(cp)) return HangulSyllableType.VowelJamo;
 	if (isJamoT(cp)) return HangulSyllableType.TrailingJamo;
@@ -162,9 +174,14 @@ export const HangulFeatureMask = {
 /**
  * Setup Hangul masks for feature application
  */
-export function setupHangulMasks(infos: GlyphInfo[]): void {
-	for (let i = 0; i < infos.length; i++) {
+export function setupHangulMasks(
+	infos: GlyphInfo[],
+	start = 0,
+	mergeClusters = false,
+): void {
+	for (let i = start; i < infos.length; i++) {
 		const info = infos[i]!;
+		if (mergeClusters) info.cluster = infos[start]!.cluster;
 		const type = getHangulSyllableType(info.codepoint);
 
 		switch (type) {
@@ -190,47 +207,117 @@ export function setupHangulMasks(infos: GlyphInfo[]): void {
  */
 export function normalizeHangul(
 	infos: GlyphInfo[],
-	font?: Pick<Font, "glyphId">,
+	font?: Pick<Font, "glyphId"> & Partial<Pick<Font, "advanceWidth">>,
+	mergeClusters = false,
+	context?: UnicodeBuffer,
 ): GlyphInfo[] {
 	const result: GlyphInfo[] = [];
+	let syllableStart = -1;
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i];
 		if (!info) continue;
 		const cp = info.codepoint;
-		const next = infos[i + 1]?.codepoint;
-		let composed: number | null = null;
-		let consumed = 2;
-		if (next !== undefined && isJamoL(cp) && isJamoV(next)) {
-			const third = infos[i + 2]?.codepoint;
-			if (third !== undefined && isJamoT(third)) {
-				composed = composeHangul(cp, next, third);
-				consumed = 3;
+		if (isHangulTone(cp) && info.glyphId && font?.advanceWidth) {
+			// A spacing tone belongs to the left of the syllable. A zero-width
+			// tone is already designed to overprint from the right.
+			const spacing = font.advanceWidth(info.glyphId) !== 0;
+			if (syllableStart >= 0) {
+				if (spacing) {
+					if (context?.clusterLevel !== ClusterLevel.Characters) {
+						info.cluster = result[syllableStart]!.cluster;
+						for (let j = syllableStart + 1; j < result.length; j++)
+							result[j]!.cluster = info.cluster;
+					}
+					result.splice(syllableStart, 0, info);
+				} else result.push(info);
 			} else {
-				composed = composeHangul(cp, next);
+				const id =
+					!((context?.flags ?? 0) & BufferFlags.DoNotInsertDottedCircle) &&
+					font.glyphId(0x25cc);
+				if (id) {
+					const circle = { ...info, codepoint: 0x25cc, glyphId: id };
+					if (spacing) result.push(info, circle);
+					else result.push(circle, info);
+				} else result.push(info);
 			}
-		} else if (
-			next !== undefined &&
-			next > JAMO_T_BASE &&
-			next < JAMO_T_BASE + JAMO_T_COUNT &&
-			isHangulSyllable(cp) &&
-			(cp - HANGUL_BASE) % JAMO_T_COUNT === 0
-		) {
-			// Every LV syllable is followed by its 27 modern trailing forms.
-			composed = cp + (next - JAMO_T_BASE);
+			syllableStart = -1;
+			continue;
 		}
-		if (composed !== null) {
-			const glyphId = font ? font.glyphId(composed) : info.glyphId;
-			if (!font || glyphId) {
-				result.push({
-					glyphId,
-					cluster: info.cluster,
-					mask: info.mask,
-					codepoint: composed,
-				});
-				i += consumed - 1;
+		const type = getHangulSyllableType(cp);
+		const next = infos[i + 1];
+		const pair =
+			type === HangulSyllableType.LeadingJamo &&
+			next &&
+			getHangulSyllableType(next.codepoint) === HangulSyllableType.VowelJamo;
+		const tail = pair
+			? infos[i + 2]
+			: type === HangulSyllableType.LVSyllable
+				? next
+				: undefined;
+		const trailing =
+			tail &&
+			getHangulSyllableType(tail.codepoint) === HangulSyllableType.TrailingJamo
+				? tail
+				: undefined;
+		const start = result.length;
+		syllableStart = start;
+		if (pair || trailing) {
+			// Marks following the last Jamo already share its cluster. Keep
+			// them with the syllable even if that Jamo is composed away.
+			const last = (trailing ?? next)!.cluster;
+			if (mergeClusters && last !== info.cluster) {
+				const end = i + (pair && trailing ? 3 : 2);
+				for (
+					let j = i + 1;
+					j < infos.length && (j < end || infos[j]!.cluster === last);
+					j++
+				)
+					infos[j]!.cluster = info.cluster;
+			}
+			const composed = pair
+				? composeHangul(cp, next.codepoint, trailing?.codepoint)
+				: trailing!.codepoint < JAMO_T_BASE + JAMO_T_COUNT
+					? cp + (trailing!.codepoint - JAMO_T_BASE)
+					: null;
+			if (composed !== null) {
+				const glyphId = font ? font.glyphId(composed) : info.glyphId;
+				if (!font || glyphId) {
+					result.push({ ...info, glyphId, codepoint: composed });
+					i += pair && trailing ? 2 : 1;
+					continue;
+				}
+			}
+			if (pair) {
+				result.push(info, next);
+				i++;
+				if (trailing) {
+					result.push(trailing);
+					i++;
+				}
+				setupHangulMasks(result, start);
 				continue;
 			}
 		}
+		// Keep the original glyph unless all of its parts are available.
+		// A supported LV can also need this fallback when followed by a T.
+		if (font && isHangulSyllable(cp) && (!info.glyphId || trailing)) {
+			const parts = decomposeHangul(cp);
+			for (const codepoint of parts) {
+				const glyphId = font.glyphId(codepoint);
+				if (!glyphId) break;
+				result.push({ ...info, glyphId, codepoint });
+			}
+			if (result.length - start === parts.length) {
+				if (trailing) {
+					result.push(trailing);
+					i++;
+				}
+				setupHangulMasks(result, start);
+				continue;
+			}
+			result.length = start;
+		}
+		if (!info.glyphId || !isHangulSyllable(cp)) syllableStart = -1;
 		result.push(info);
 	}
 	return result;

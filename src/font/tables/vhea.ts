@@ -20,7 +20,7 @@ export interface VheaTable {
 	minTopSideBearing: FWord;
 	/** Minimum bottom side bearing */
 	minBottomSideBearing: FWord;
-	/** Maximum y extent (yMax - yMin) */
+	/** Font-wide max(tsb + (yMax - yMin)), where tsb is the top side bearing. */
 	yMaxExtent: FWord;
 	/** Caret slope rise (for vertical text) */
 	caretSlopeRise: int16;
@@ -39,7 +39,12 @@ export interface VheaTable {
  */
 export function parseVhea(reader: Reader): VheaTable {
 	const majorVersion = reader.uint16();
-	const minorVersion = reader.uint16();
+	const encodedMinorVersion = reader.uint16();
+	// OpenType encodes version 1.1 as 0x00011000.
+	const minorVersion =
+		majorVersion === 1 && encodedMinorVersion === 0x1000
+			? 1
+			: encodedMinorVersion;
 	const ascender = reader.fword();
 	const descender = reader.fword();
 	const lineGap = reader.fword();

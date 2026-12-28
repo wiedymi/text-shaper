@@ -1,4 +1,5 @@
 import { describe, expect, test, beforeAll } from "bun:test";
+import { Reader } from "../../../src/font/binary/reader.ts";
 import { Font } from "../../../src/font/font.ts";
 import {
 	parseStat,
@@ -616,6 +617,42 @@ describe("getAxisValueNumber", () => {
 });
 
 describe("matchAxisValue", () => {
+	for (const [side, min, nominal, max, outside, excluded] of [
+		["lower", -0x80000000, 16, 24 * 65536, -50000, 25],
+		["upper", 24 * 65536, 72, 0x7fffffff, 50000, 23],
+	] as const) {
+		test(`matches the ${side} open-ended STAT range from its on-disk bound`, () => {
+			const data = new DataView(new ArrayBuffer(52));
+			data.setUint16(0, 1);
+			data.setUint16(2, 2);
+			data.setUint16(4, 8);
+			data.setUint16(6, 1);
+			data.setUint32(8, 20);
+			data.setUint16(12, 1);
+			data.setUint32(14, 28);
+			data.setUint16(18, 2);
+			data.setUint32(20, 0x6f70737a); // opsz
+			data.setUint16(24, 256);
+			data.setUint16(28, 4);
+			data.setUint16(32, 2);
+			data.setUint16(38, 257);
+			data.setInt32(40, nominal * 65536);
+			data.setInt32(44, min);
+			data.setInt32(48, max);
+
+			const value = parseStat(new Reader(data)).axisValues[0]!;
+			expect(value).toMatchObject({
+				rangeMinValue: min / 65536,
+				rangeMaxValue: max / 65536,
+			});
+			expect(matchAxisValue(value, new Map([[0, outside]]))).toBe(true);
+			expect(matchAxisValue(value, new Map([[0, 24]]))).toBe(true);
+			expect(matchAxisValue(value, new Map([[0, excluded]]))).toBe(false);
+			expect(matchAxisValue(value, new Map([[0, NaN]]))).toBe(false);
+			expect(matchAxisValue(value, new Map())).toBe(false);
+		});
+	}
+
 	test("matches format 1 exact value", () => {
 		const axisValue: AxisValueFormat1 = {
 			format: 1,

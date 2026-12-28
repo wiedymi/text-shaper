@@ -18,6 +18,7 @@ const systemFonts = ref<{ family: string; fullName: string; postscriptName: stri
 const hasLocalFontAccess = ref(false)
 const dragOver = ref(false)
 const fontFilter = ref('')
+let requestId = 0
 
 const filteredSystemFonts = computed(() => {
   if (!fontFilter.value) return systemFonts.value
@@ -29,26 +30,47 @@ onMounted(() => {
   hasLocalFontAccess.value = 'queryLocalFonts' in window
 })
 
-async function loadDemoFont() {
-  if (!selectedDemo.value) return
-
-  const font = demoFonts.find(f => f.name === selectedDemo.value)
-  if (!font) return
-
+async function runRequest<T>(
+  load: () => Promise<T>,
+  apply: (result: T) => void,
+  errorMessage: string,
+  onFailure?: () => void,
+) {
+  const id = ++requestId
   loading.value = true
   error.value = ''
 
   try {
-    const { Font } = await import('text-shaper')
-    const response = await fetch(font.path)
-    const buffer = await response.arrayBuffer()
-    const loadedFont = await Font.loadAsync(buffer)
-    emit('fontLoaded', loadedFont, font.name)
+    const result = await load()
+    if (id === requestId) apply(result)
   } catch (e) {
-    error.value = `Failed to load font: ${e}`
+    if (id === requestId) {
+      error.value = `${errorMessage}: ${e}`
+      onFailure?.()
+    }
   } finally {
-    loading.value = false
+    if (id === requestId) loading.value = false
   }
+}
+
+function loadDemoFont() {
+  const font = demoFonts.find(f => f.name === selectedDemo.value)
+  if (!font) {
+    requestId++
+    loading.value = false
+    error.value = ''
+    return
+  }
+
+  return runRequest(
+    async () => {
+      const { Font } = await import('text-shaper')
+      return Font.fromURL(font.path)
+    },
+    loadedFont => emit('fontLoaded', loadedFont, font.name),
+    'Failed to load font',
+    () => { selectedDemo.value = '' },
+  )
 }
 
 async function handleFileDrop(e: DragEvent) {
@@ -66,70 +88,60 @@ async function handleFileInput(e: Event) {
   const file = input.files?.[0]
   if (!file) return
 
+  input.value = ''
   await loadFontFile(file)
 }
 
-async function loadFontFile(file: File) {
-  loading.value = true
-  error.value = ''
-
-  try {
-    const { Font } = await import('text-shaper')
-    const buffer = await file.arrayBuffer()
-    const loadedFont = await Font.loadAsync(buffer)
-    emit('fontLoaded', loadedFont, file.name)
-  } catch (e) {
-    error.value = `Failed to load font: ${e}`
-  } finally {
-    loading.value = false
-  }
+function loadFontFile(file: File) {
+  selectedDemo.value = ''
+  return runRequest(
+    async () => {
+      const { Font } = await import('text-shaper')
+      return Font.loadAsync(await file.arrayBuffer())
+    },
+    loadedFont => {
+      emit('fontLoaded', loadedFont, file.name)
+    },
+    'Failed to load font',
+  )
 }
 
-async function querySystemFonts() {
+function querySystemFonts() {
   if (!hasLocalFontAccess.value) return
 
-  loading.value = true
-  error.value = ''
-
-  try {
-    // @ts-ignore - Local Font Access API
-    const fonts = await window.queryLocalFonts()
-    systemFonts.value = fonts.map((f: any) => ({
-      family: f.family,
-      fullName: f.fullName,
-      postscriptName: f.postscriptName,
-    }))
-  } catch (e) {
-    error.value = `Failed to access system fonts: ${e}`
-  } finally {
-    loading.value = false
-  }
+  return runRequest(
+    async () => {
+      // @ts-ignore - Local Font Access API
+      const fonts = await window.queryLocalFonts()
+      return fonts.map((f: any) => ({
+        family: f.family,
+        fullName: f.fullName,
+        postscriptName: f.postscriptName,
+      }))
+    },
+    fonts => { systemFonts.value = fonts },
+    'Failed to access system fonts',
+  )
 }
 
-async function loadSystemFont(postscriptName: string, fullName: string) {
-  loading.value = true
-  error.value = ''
+function loadSystemFont(postscriptName: string, fullName: string) {
+  selectedDemo.value = ''
+  return runRequest(
+    async () => {
+      // @ts-ignore - Local Font Access API
+      const fonts = await window.queryLocalFonts({ postscriptNames: [postscriptName] })
+      if (fonts.length === 0) throw new Error('Font not found')
 
-  try {
-    // @ts-ignore - Local Font Access API
-    const fonts = await window.queryLocalFonts({ postscriptNames: [postscriptName] })
-    if (fonts.length === 0) {
-      throw new Error('Font not found')
-    }
-
-    const fontData = fonts[0]
-    const blob = await fontData.blob()
-    const buffer = await blob.arrayBuffer()
-
-    const { Font } = await import('text-shaper')
-    const loadedFont = await Font.loadAsync(buffer)
-    emit('fontLoaded', loadedFont, fullName)
-    systemFonts.value = []
-  } catch (e) {
-    error.value = `Failed to load system font: ${e}`
-  } finally {
-    loading.value = false
-  }
+      const blob = await fonts[0].blob()
+      const { Font } = await import('text-shaper')
+      return Font.loadAsync(await blob.arrayBuffer())
+    },
+    loadedFont => {
+      emit('fontLoaded', loadedFont, fullName)
+      systemFonts.value = []
+    },
+    'Failed to load system font',
+  )
 }
 
 function handleDragOver(e: DragEvent) {
@@ -167,7 +179,7 @@ function handleDragLeave() {
       >
         <input
           type="file"
-          accept=".ttf,.otf,.woff,.woff2"
+          accept=".ttf,.otf,.ttc,.otc,.woff2"
           @change="handleFileInput"
           class="file-input"
         />
@@ -188,14 +200,15 @@ function handleDragLeave() {
           v-model="fontFilter"
         />
         <div class="font-list-scroll">
-          <div
+          <button
             v-for="font in filteredSystemFonts"
             :key="font.postscriptName"
+            type="button"
             class="system-font-item"
             @click="loadSystemFont(font.postscriptName, font.fullName)"
           >
             {{ font.fullName }}
-          </div>
+          </button>
         </div>
       </div>
     </div>
@@ -306,13 +319,21 @@ function handleDragLeave() {
 }
 
 .system-font-item {
+  display: block;
+  width: 100%;
   padding: 8px 12px;
   cursor: pointer;
   font-size: 14px;
+  text-align: left;
 }
 
 .system-font-item:hover {
   background: var(--vp-c-bg-soft);
+}
+
+.system-font-item:focus-visible {
+  outline: 2px solid var(--vp-c-brand);
+  outline-offset: -2px;
 }
 
 .loading {

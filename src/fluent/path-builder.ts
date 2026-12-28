@@ -25,37 +25,47 @@ import {
 	strokePath,
 } from "../raster/stroker.ts";
 import { condensePath, emboldenPath, obliquePath } from "../raster/synth.ts";
-import { FillRule, PixelMode } from "../raster/types.ts";
+import { PixelMode } from "../raster/types.ts";
 import {
 	clonePath,
 	combinePaths,
 	computeControlBox,
+	computeDrawableTightBounds,
 	computeTightBounds,
+	createPointProjection,
+	hasPathSegments,
 	identity2D,
-	identity3x3,
 	type Matrix2D,
 	type Matrix3x3,
 	multiply2D,
 	multiply3x3,
+	multiplyProjections,
 	perspectiveMatrix,
+	projectPositionedOutline,
 	rotate2D,
 	scale2D,
 	shear2D,
 	transformOutline2D,
-	transformOutline3D,
+	transformPoint2D,
 	translate2D,
 } from "../render/outline-transform.ts";
 import {
 	createPath2D,
+	escapeSVGAttribute,
 	type GlyphPath,
+	type GlyphPathSizeMode,
 	getGlyphPath,
 	getGlyphPathAtSize,
-	type GlyphPathSizeMode,
 	getGlyphPathWithVariation,
+	includeSVGMiters,
+	isNonePaint,
+	OutlineFlags,
 	pathToCanvas,
 	pathToCanvasWithMatrix,
-	pathToCanvasWithMatrix3D,
 	pathToSVG,
+	projectedPathToCanvas,
+	SVG_SCALE,
+	svgStrokeRadius,
 } from "../render/path.ts";
 import type { GlyphId } from "../types.ts";
 import { BitmapBuilder } from "./bitmap-builder.ts";
@@ -68,6 +78,25 @@ import type {
 	TransformState,
 } from "./types.ts";
 
+function isIdentity2D(m: Matrix2D): boolean {
+	return (
+		m[0] === 1 &&
+		m[1] === 0 &&
+		m[2] === 0 &&
+		m[3] === 1 &&
+		m[4] === 0 &&
+		m[5] === 0
+	);
+}
+
+function affine3x3(m: Matrix2D): Matrix3x3 {
+	return [
+		[m[0], m[2], m[4]],
+		[m[1], m[3], m[5]],
+		[0, 0, 1],
+	];
+}
+
 /**
  * PathBuilder provides a fluent interface for path transformations and rendering
  */
@@ -76,6 +105,9 @@ export class PathBuilder {
 		private readonly _path: GlyphPath,
 		private readonly _transform: TransformState,
 		private readonly _font: Font | null,
+		private readonly _afterProjection?: Matrix2D,
+		private readonly _previousProjection?: PathBuilder,
+		private readonly _leadingAffine = false,
 	) {}
 
 	// === Static Factory Methods ===
@@ -107,7 +139,7 @@ export class PathBuilder {
 		return new PathBuilder(
 			path,
 			{ matrix2D: identity2D(), matrix3D: null },
-			font,
+			null, // Coordinates are already in pixels.
 		);
 	}
 
@@ -143,12 +175,20 @@ export class PathBuilder {
 	 * Combine multiple PathBuilders into one
 	 */
 	static combine(...builders: PathBuilder[]): PathBuilder {
-		const paths = builders.map((b) => b.toPath());
-		const combined = combinePaths(paths);
+		const paths: GlyphPath[] = [];
+		let font: Font | null | undefined;
+		for (const builder of builders) {
+			if (!builder._path.commands.length) continue;
+			if (hasPathSegments(builder._path)) {
+				font =
+					font === undefined || font === builder._font ? builder._font : null;
+			}
+			paths.push(builder.toPath());
+		}
 		return new PathBuilder(
-			combined,
+			combinePaths(paths),
 			{ matrix2D: identity2D(), matrix3D: null },
-			null,
+			font ?? null,
 		);
 	}
 
@@ -158,36 +198,21 @@ export class PathBuilder {
 	 * Scale uniformly or non-uniformly
 	 */
 	scale(sx: number, sy: number = sx): PathBuilder {
-		const newMatrix = multiply2D(this._transform.matrix2D, scale2D(sx, sy));
-		return new PathBuilder(
-			this._path,
-			{ ...this._transform, matrix2D: newMatrix },
-			this._font,
-		);
+		return this.matrix(scale2D(sx, sy));
 	}
 
 	/**
 	 * Translate by offset
 	 */
 	translate(dx: number, dy: number): PathBuilder {
-		const newMatrix = multiply2D(this._transform.matrix2D, translate2D(dx, dy));
-		return new PathBuilder(
-			this._path,
-			{ ...this._transform, matrix2D: newMatrix },
-			this._font,
-		);
+		return this.matrix(translate2D(dx, dy));
 	}
 
 	/**
 	 * Rotate by angle in radians around origin
 	 */
 	rotate(angle: number): PathBuilder {
-		const newMatrix = multiply2D(this._transform.matrix2D, rotate2D(angle));
-		return new PathBuilder(
-			this._path,
-			{ ...this._transform, matrix2D: newMatrix },
-			this._font,
-		);
+		return this.matrix(rotate2D(angle));
 	}
 
 	/**
@@ -201,15 +226,7 @@ export class PathBuilder {
 	 * Shear/skew transformation
 	 */
 	shear(shearX: number, shearY: number): PathBuilder {
-		const newMatrix = multiply2D(
-			this._transform.matrix2D,
-			shear2D(shearX, shearY),
-		);
-		return new PathBuilder(
-			this._path,
-			{ ...this._transform, matrix2D: newMatrix },
-			this._font,
-		);
+		return this.matrix(shear2D(shearX, shearY));
 	}
 
 	/**
@@ -224,7 +241,23 @@ export class PathBuilder {
 	 * Apply custom 2D affine matrix
 	 */
 	matrix(m: Matrix2D): PathBuilder {
-		const newMatrix = multiply2D(this._transform.matrix2D, m);
+		// A translation folded into a projection is multiplied by the
+		// original w, which may differ from the divisor after clamping.
+		if (this._transform.matrix3D) {
+			const afterProjection: Matrix2D = this._afterProjection
+				? multiply2D(m, this._afterProjection)
+				: [...m];
+			// An identity must not split two consecutive projections.
+			return new PathBuilder(
+				this._path,
+				this._transform,
+				this._font,
+				isIdentity2D(afterProjection) ? undefined : afterProjection,
+				this._previousProjection,
+				this._leadingAffine,
+			);
+		}
+		const newMatrix = multiply2D(m, this._transform.matrix2D);
 		return new PathBuilder(
 			this._path,
 			{ ...this._transform, matrix2D: newMatrix },
@@ -249,18 +282,30 @@ export class PathBuilder {
 	 * Apply 3x3 perspective matrix
 	 */
 	perspective(m: Matrix3x3): PathBuilder {
-		const newMatrix3D = this._transform.matrix3D
-			? multiply3x3(this._transform.matrix3D, m)
-			: m;
+		const [[a, c, tx], [b, d, ty], [u, v, w]] = m;
+		const affine = u === 0 && v === 0 && w > 0;
+		if (this._transform.matrix3D && affine) {
+			return this.matrix([a / w, b / w, c / w, d / w, tx / w, ty / w]);
+		}
+		// Keep affine placement separate from the projection that follows it.
+		// An affine product of real projections still belongs to their stage.
+		const separate = this._afterProjection !== undefined || this._leadingAffine;
+		const previous = separate ? null : this._transform.matrix3D;
+		const newMatrix3D = previous
+			? multiplyProjections(m, previous)
+			: (m.map((row) => [...row]) as Matrix3x3);
 		return new PathBuilder(
 			this._path,
 			{ ...this._transform, matrix3D: newMatrix3D },
 			this._font,
+			undefined,
+			separate ? this : this._previousProjection,
+			affine,
 		);
 	}
 
 	/**
-	 * Create perspective with vanishing point
+	 * Translate by the negative vanishing point coordinates times the strength.
 	 */
 	perspectiveVanish(
 		vanishingPointX: number,
@@ -413,11 +458,21 @@ export class PathBuilder {
 	}
 
 	/**
-	 * Get the accumulated 3D transform matrix (if any)
+	 * Get the accumulated 3D matrix coefficients, before clamped division.
 	 */
 	getTransformMatrix3D(): Matrix3x3 | null {
 		if (!this._transform.matrix3D) return null;
-		return this._transform.matrix3D.map((row) => [...row]) as Matrix3x3;
+		const stages = this.projectionStages();
+		let product: Matrix3x3 | null = null;
+		while (stages.length) {
+			const stage = stages.pop()!;
+			const matrix = stage._transform.matrix3D!;
+			product = product ? multiply3x3(matrix, product) : matrix;
+			if (stage._afterProjection) {
+				product = multiply3x3(affine3x3(stage._afterProjection), product);
+			}
+		}
+		return product!.map((row) => [...row]) as Matrix3x3;
 	}
 
 	// === Rasterization (Transition to BitmapBuilder) ===
@@ -434,7 +489,7 @@ export class PathBuilder {
 			offsetX = 0,
 			offsetY = 0,
 			pixelMode = PixelMode.Gray,
-			fillRule = FillRule.NonZero,
+			fillRule,
 			flipY = true,
 		} = options;
 
@@ -449,7 +504,8 @@ export class PathBuilder {
 			flipY,
 		});
 
-		return BitmapBuilder.fromBitmap(bitmap);
+		const result = BitmapBuilder.adoptBitmapWithBearing(bitmap, 0, 0);
+		return options.padding ? result.pad(options.padding) : result;
 	}
 
 	/**
@@ -461,15 +517,13 @@ export class PathBuilder {
 			padding = 1,
 			scale = 1,
 			pixelMode = PixelMode.Gray,
-			fillRule = FillRule.NonZero,
+			fillRule,
 			flipY = true,
 		} = options ?? {};
 
 		const bounds = getPathBounds(transformedPath, scale, flipY);
 		if (!bounds) {
-			// Empty path - return 1x1 empty bitmap
-			const { createBitmap } = require("../raster/types.ts");
-			return BitmapBuilder.fromBitmap(createBitmap(1, 1, pixelMode));
+			return BitmapBuilder.create(1, 1, pixelMode);
 		}
 
 		const width = bounds.maxX - bounds.minX + padding * 2;
@@ -511,7 +565,7 @@ export class PathBuilder {
 			offsetX = 0,
 			offsetY = 0,
 			pixelMode = PixelMode.Gray,
-			fillRule = FillRule.NonZero,
+			fillRule,
 			flipY = true,
 		} = options;
 
@@ -526,7 +580,8 @@ export class PathBuilder {
 			flipY,
 		});
 
-		return BitmapBuilder.fromBitmap(bitmap);
+		const result = BitmapBuilder.adoptBitmapWithBearing(bitmap, 0, 0);
+		return options.padding ? result.pad(options.padding) : result;
 	}
 
 	/**
@@ -553,16 +608,14 @@ export class PathBuilder {
 
 		const bounds = getPathBounds(transformedPath, scale, flipY);
 		if (!bounds) {
-			const { createBitmap } = require("../raster/types.ts");
-			return BitmapBuilder.fromBitmap(createBitmap(1, 1, PixelMode.Gray));
+			return BitmapBuilder.create(1, 1, PixelMode.Gray);
 		}
 
-		const width = bounds.maxX - bounds.minX + padding * 2 + spread * 2;
-		const height = bounds.maxY - bounds.minY + padding * 2 + spread * 2;
+		const extra = Math.ceil((padding + spread) * 2);
+		const width = bounds.maxX - bounds.minX + extra;
+		const height = bounds.maxY - bounds.minY + extra;
 		const offsetX = -bounds.minX + padding + spread;
-		const offsetY = flipY
-			? bounds.maxY + padding + spread
-			: -bounds.minY + padding + spread;
+		const offsetY = -bounds.minY + padding + spread;
 
 		const bitmap = renderSdf(transformedPath, {
 			width,
@@ -605,16 +658,14 @@ export class PathBuilder {
 
 		const bounds = getPathBounds(transformedPath, scale, flipY);
 		if (!bounds) {
-			const { createBitmap } = require("../raster/types.ts");
-			return BitmapBuilder.fromBitmap(createBitmap(1, 1, PixelMode.LCD));
+			return BitmapBuilder.create(1, 1, PixelMode.LCD);
 		}
 
-		const width = bounds.maxX - bounds.minX + padding * 2 + spread * 2;
-		const height = bounds.maxY - bounds.minY + padding * 2 + spread * 2;
+		const extra = Math.ceil((padding + spread) * 2);
+		const width = bounds.maxX - bounds.minX + extra;
+		const height = bounds.maxY - bounds.minY + extra;
 		const offsetX = -bounds.minX + padding + spread;
-		const offsetY = flipY
-			? bounds.maxY + padding + spread
-			: -bounds.minY + padding + spread;
+		const offsetY = -bounds.minY + padding + spread;
 
 		const bitmap = renderMsdf(transformedPath, {
 			width,
@@ -636,7 +687,7 @@ export class PathBuilder {
 	// === Direct Output (applies transforms) ===
 
 	/**
-	 * Convert to SVG path data string
+	 * Convert to SVG path data with integer coordinates at 10 times the requested scale.
 	 */
 	toSVG(options?: SVGOptions): string {
 		const { flipY = true, scale = 1 } = options ?? {};
@@ -662,39 +713,60 @@ export class PathBuilder {
 		} = options ?? {};
 
 		const transformed = this.applyTransformToPath();
-		const bounds = computeTightBounds(transformed);
+		// Apply the same scale in the same order as pathToSVG at half steps.
+		const scale =
+			(this._font ? fontSize / this._font.unitsPerEm : 1) * SVG_SCALE;
+		// Rounding each control point can move a curve past its original
+		// extrema. Measure the same integer coordinates we serialize. The
+		// transformed commands are private copies, even for the identity.
+		for (const cmd of transformed.commands) {
+			if (cmd.type === "Z") continue;
+			cmd.x = Math.round(cmd.x * scale);
+			cmd.y = Math.round(-cmd.y * scale);
+			if (cmd.type === "Q" || cmd.type === "C") {
+				cmd.x1 = Math.round(cmd.x1 * scale);
+				cmd.y1 = Math.round(-cmd.y1 * scale);
+			}
+			if (cmd.type === "C") {
+				cmd.x2 = Math.round(cmd.x2 * scale);
+				cmd.y2 = Math.round(-cmd.y2 * scale);
+			}
+		}
+		const bounds = hasPathSegments(transformed)
+			? computeDrawableTightBounds(transformed)
+			: computeTightBounds(transformed);
+		const pad = svgStrokeRadius(stroke, strokeWidth) * SVG_SCALE;
+		const box = {
+			xMin: Math.floor(bounds.xMin) - pad,
+			yMin: Math.floor(bounds.yMin) - pad,
+			xMax: Math.ceil(bounds.xMax) + pad,
+			yMax: Math.ceil(bounds.yMax) + pad,
+		};
+		if (pad) includeSVGMiters(box, transformed, pad, (x, y) => ({ x, y }));
+		const width = Math.ceil((box.xMax - box.xMin) / SVG_SCALE);
+		const height = Math.ceil((box.yMax - box.yMin) / SVG_SCALE);
+		// Round only the canvas size. A smaller viewBox would enlarge the ink.
+		const viewBox = [
+			box.xMin,
+			box.yMin,
+			width * SVG_SCALE,
+			height * SVG_SCALE,
+		].join(" ");
 
-		const scale = this._font ? fontSize / this._font.unitsPerEm : 1;
-		const scaledPath =
-			scale !== 1
-				? transformOutline2D(transformed, scale2D(scale, scale))
-				: transformed;
-		const scaledBounds =
-			scale !== 1
-				? {
-						xMin: bounds.xMin * scale,
-						yMin: bounds.yMin * scale,
-						xMax: bounds.xMax * scale,
-						yMax: bounds.yMax * scale,
-					}
-				: bounds;
-
-		const strokePadding = stroke ? strokeWidth / 2 : 0;
-		const width = Math.ceil(
-			scaledBounds.xMax - scaledBounds.xMin + strokePadding * 2,
-		);
-		const height = Math.ceil(
-			scaledBounds.yMax - scaledBounds.yMin + strokePadding * 2,
-		);
-		const viewBox = `${scaledBounds.xMin - strokePadding} ${-scaledBounds.yMax - strokePadding} ${scaledBounds.xMax - scaledBounds.xMin + strokePadding * 2} ${scaledBounds.yMax - scaledBounds.yMin + strokePadding * 2}`;
-
-		const pathData = pathToSVG(scaledPath, { flipY: true, scale: 1 });
+		const pathData = pathToSVG(transformed, {
+			flipY: false,
+			scale: 1 / SVG_SCALE,
+		});
+		const fillRule =
+			(transformed.flags ?? 0) & OutlineFlags.EvenOddFill
+				? ' fill-rule="evenodd"'
+				: "";
 		const strokeAttr = stroke
-			? ` stroke="${stroke}" stroke-width="${strokeWidth}"`
+			? ` stroke="${escapeSVGAttribute(stroke)}" stroke-width="${strokeWidth * SVG_SCALE}"`
 			: "";
 
 		return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${viewBox}">
-  <path d="${pathData}" fill="${fill}"${strokeAttr}/>
+  <path d="${pathData}" fill="${escapeSVGAttribute(fill)}"${fillRule}${strokeAttr}/>
 </svg>`;
 	}
 
@@ -714,24 +786,62 @@ export class PathBuilder {
 
 		ctx.beginPath();
 
-		if (this._transform.matrix3D) {
-			// Use 3D matrix rendering
-			const combined = this.combinedMatrix3D(scale, offsetX, offsetY);
-			pathToCanvasWithMatrix3D(ctx, this._path, combined, { flipY });
-		} else if (this.hasTransform2D()) {
-			// Use 2D matrix rendering
-			const combined = this.combinedMatrix2D(scale, offsetX, offsetY);
-			pathToCanvasWithMatrix(ctx, this._path, combined, { flipY });
+		const { matrix2D, matrix3D } = this._transform;
+		if (this._previousProjection) {
+			pathToCanvas(ctx, this.applyTransformToPath(), {
+				flipY,
+				scale,
+				offsetX,
+				offsetY,
+			});
+		} else if (matrix3D) {
+			// Canvas offsets must follow division by the clamped w. Baking
+			// them into the matrix would multiply them by the original w.
+			const project = createPointProjection(matrix3D);
+			projectedPathToCanvas(ctx, this._path, (x, y) => {
+				const placed = transformPoint2D(x, y, matrix2D);
+				const projected = project(placed.x, placed.y);
+				const p = this._afterProjection
+					? transformPoint2D(projected.x, projected.y, this._afterProjection)
+					: projected;
+				p.x = p.x * scale + offsetX;
+				p.y = (flipY ? -p.y : p.y) * scale + offsetY;
+				return p;
+			});
+		} else if (!isIdentity2D(matrix2D)) {
+			const canvas: Matrix2D = [
+				scale,
+				0,
+				0,
+				flipY ? -scale : scale,
+				offsetX,
+				offsetY,
+			];
+			const combined = multiply2D(canvas, matrix2D);
+			if (combined.every(Number.isFinite)) {
+				pathToCanvasWithMatrix(ctx, this._path, combined, { flipY: false });
+			} else {
+				// A combined coefficient can overflow before it reaches a small coordinate.
+				pathToCanvas(ctx, this.applyTransformToPath(), {
+					flipY,
+					scale,
+					offsetX,
+					offsetY,
+				});
+			}
 		} else {
-			// No transform - use simple rendering
 			pathToCanvas(ctx, this._path, { flipY, scale, offsetX, offsetY });
 		}
 
-		if (fill !== "none") {
+		if (!isNonePaint(fill)) {
 			ctx.fillStyle = fill;
-			ctx.fill();
+			ctx.fill(
+				(this._path.flags ?? 0) & OutlineFlags.EvenOddFill
+					? "evenodd"
+					: "nonzero",
+			);
 		}
-		if (stroke) {
+		if (stroke && strokeWidth > 0 && !isNonePaint(stroke)) {
 			ctx.strokeStyle = stroke;
 			ctx.lineWidth = strokeWidth;
 			ctx.stroke();
@@ -766,6 +876,9 @@ export class PathBuilder {
 					: null,
 			},
 			this._font,
+			this._afterProjection,
+			this._previousProjection,
+			this._leadingAffine,
 		);
 	}
 
@@ -775,79 +888,45 @@ export class PathBuilder {
 	 * Apply accumulated transforms to path
 	 */
 	private applyTransformToPath(): GlyphPath {
-		if (this._transform.matrix3D) {
-			// Convert 2D matrix to 3x3 and combine with perspective
-			const m2d = this._transform.matrix2D;
-			const affine3x3: Matrix3x3 = [
-				[m2d[0], m2d[2], m2d[4]],
-				[m2d[1], m2d[3], m2d[5]],
-				[0, 0, 1],
-			];
-			const combined = multiply3x3(this._transform.matrix3D, affine3x3);
-			return transformOutline3D(this._path, combined);
+		const { matrix2D, matrix3D } = this._transform;
+		if (!matrix3D) return transformOutline2D(this._path, matrix2D);
+		if (!this._previousProjection) {
+			return this.projectPath(this._path, matrix2D);
 		}
-		return transformOutline2D(this._path, this._transform.matrix2D);
+		const stages = this.projectionStages();
+		let path = stages.pop()!.projectPath(this._path, matrix2D);
+		while (stages.length) path = stages.pop()!.projectPath(path);
+		return path;
+	}
+
+	private projectionStages(): PathBuilder[] {
+		const stages: PathBuilder[] = [];
+		let stage: PathBuilder | undefined = this;
+		while (stage) {
+			stages.push(stage);
+			stage = stage._previousProjection;
+		}
+		return stages;
+	}
+
+	private projectPath(path: GlyphPath, matrix2D?: Matrix2D): GlyphPath {
+		const projected = projectPositionedOutline(
+			path,
+			this._transform.matrix3D!,
+			matrix2D && affine3x3(matrix2D),
+		);
+		return this._afterProjection
+			? transformOutline2D(projected, this._afterProjection)
+			: projected;
 	}
 
 	/**
 	 * Check if there's any non-identity transform
 	 */
 	private hasTransform(): boolean {
-		return this.hasTransform2D() || this._transform.matrix3D !== null;
-	}
-
-	/**
-	 * Check if 2D matrix is non-identity
-	 */
-	private hasTransform2D(): boolean {
-		const m = this._transform.matrix2D;
 		return (
-			m[0] !== 1 ||
-			m[1] !== 0 ||
-			m[2] !== 0 ||
-			m[3] !== 1 ||
-			m[4] !== 0 ||
-			m[5] !== 0
+			this._transform.matrix3D !== null ||
+			!isIdentity2D(this._transform.matrix2D)
 		);
-	}
-
-	/**
-	 * Combine accumulated 2D transform with render options
-	 */
-	private combinedMatrix2D(
-		scale: number,
-		offsetX: number,
-		offsetY: number,
-	): Matrix2D {
-		const m = this._transform.matrix2D;
-		return [
-			m[0] * scale,
-			m[1] * scale,
-			m[2] * scale,
-			m[3] * scale,
-			m[0] * offsetX + m[2] * offsetY + m[4] * scale,
-			m[1] * offsetX + m[3] * offsetY + m[5] * scale,
-		];
-	}
-
-	/**
-	 * Combine accumulated transforms into 3x3 matrix with render options
-	 */
-	private combinedMatrix3D(
-		scale: number,
-		offsetX: number,
-		offsetY: number,
-	): Matrix3x3 {
-		const m2d = this._transform.matrix2D;
-		const m3d = this._transform.matrix3D ?? identity3x3();
-
-		// Combine: scale -> 2D transform -> 3D perspective -> offset
-		const affine3x3: Matrix3x3 = [
-			[m2d[0] * scale, m2d[2] * scale, m2d[4] * scale + offsetX],
-			[m2d[1] * scale, m2d[3] * scale, m2d[5] * scale + offsetY],
-			[0, 0, 1],
-		];
-
-		return multiply3x3(m3d, affine3x3);
 	}
 }

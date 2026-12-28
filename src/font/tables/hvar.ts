@@ -63,6 +63,7 @@ export interface DeltaSetIndexMap {
  * Parse HVAR table
  */
 export function parseHvar(reader: Reader): HvarTable {
+	const tableStart = reader.offset;
 	const majorVersion = reader.uint16();
 	const minorVersion = reader.uint16();
 	const itemVariationStoreOffset = reader.offset32();
@@ -72,23 +73,25 @@ export function parseHvar(reader: Reader): HvarTable {
 
 	// Parse item variation store
 	const itemVariationStore = parseItemVariationStore(
-		reader.sliceFrom(itemVariationStoreOffset),
+		reader.sliceFrom(tableStart + itemVariationStoreOffset),
 	);
 
 	// Parse mappings
 	const advanceWidthMapping =
 		advanceWidthMappingOffset !== 0
-			? parseDeltaSetIndexMap(reader.sliceFrom(advanceWidthMappingOffset))
+			? parseDeltaSetIndexMap(
+					reader.sliceFrom(tableStart + advanceWidthMappingOffset),
+				)
 			: null;
 
 	const lsbMapping =
 		lsbMappingOffset !== 0
-			? parseDeltaSetIndexMap(reader.sliceFrom(lsbMappingOffset))
+			? parseDeltaSetIndexMap(reader.sliceFrom(tableStart + lsbMappingOffset))
 			: null;
 
 	const rsbMapping =
 		rsbMappingOffset !== 0
-			? parseDeltaSetIndexMap(reader.sliceFrom(rsbMappingOffset))
+			? parseDeltaSetIndexMap(reader.sliceFrom(tableStart + rsbMappingOffset))
 			: null;
 
 	return {
@@ -102,6 +105,7 @@ export function parseHvar(reader: Reader): HvarTable {
 }
 
 export function parseItemVariationStore(reader: Reader): ItemVariationStore {
+	const storeStart = reader.offset;
 	const format = reader.uint16();
 	const variationRegionListOffset = reader.offset32();
 	const itemVariationDataCount = reader.uint16();
@@ -113,7 +117,7 @@ export function parseItemVariationStore(reader: Reader): ItemVariationStore {
 	}
 
 	// Parse variation regions
-	const regionReader = reader.sliceFrom(variationRegionListOffset);
+	const regionReader = reader.sliceFrom(storeStart + variationRegionListOffset);
 	const axisCount = regionReader.uint16();
 	const regionCount = regionReader.uint16();
 
@@ -139,13 +143,22 @@ export function parseItemVariationStore(reader: Reader): ItemVariationStore {
 	const aliases = new Set<number>();
 	for (let i = 0; i < itemVariationDataOffsets.length; i++) {
 		const offset = itemVariationDataOffsets[i]!;
+		if (!offset) {
+			// A null offset has no deltas. Preserve later outer indices.
+			itemVariationData.push({
+				itemCount: 0,
+				regionIndexes: [],
+				deltaSets: [],
+			});
+			continue;
+		}
 		const cached = shared.get(offset);
 		if (cached) {
 			aliases.add(offset);
 			itemVariationData.push(cached);
 			continue;
 		}
-		const dataReader = reader.sliceFrom(offset);
+		const dataReader = reader.sliceFrom(storeStart + offset);
 		const itemCount = dataReader.uint16();
 		const wordDeltaCount = dataReader.uint16();
 		const regionIndexCount = dataReader.uint16();
@@ -209,7 +222,16 @@ export function parseItemVariationStore(reader: Reader): ItemVariationStore {
 					return value;
 				},
 				set(next: ItemVariationData) {
-					value = next;
+					if (Object.isFrozen(itemVariationData))
+						throw new TypeError("Frozen item variation data");
+					if (this === itemVariationData) value = next;
+					else
+						Object.defineProperty(this, i, {
+							value: next,
+							writable: true,
+							configurable: true,
+							enumerable: true,
+						});
 				},
 			});
 		}
@@ -217,7 +239,7 @@ export function parseItemVariationStore(reader: Reader): ItemVariationStore {
 	return { format, variationRegions, itemVariationData };
 }
 
-function parseDeltaSetIndexMap(reader: Reader): DeltaSetIndexMap {
+export function parseDeltaSetIndexMap(reader: Reader): DeltaSetIndexMap {
 	const format = reader.uint8();
 	const entryFormat = reader.uint8();
 	const mapCount = format === 0 ? reader.uint16() : reader.uint32();
@@ -240,74 +262,65 @@ function parseDeltaSetIndexMap(reader: Reader): DeltaSetIndexMap {
 	return { format, mapCount, entryFormat, innerIndexBitCount, mapData };
 }
 
-/**
- * Calculate scalar for a variation region given axis coordinates
- */
+/** OpenType variation interpolation ignores invalid axes and zero peaks. */
+export function calculateAxisScalar(
+	start: number,
+	peak: number,
+	end: number,
+	coord: number,
+): number {
+	if (peak === 0 || start > peak || peak > end || (start < 0 && end > 0))
+		return 1;
+	if (coord < start || coord > end) return 0;
+	if (coord === peak) return 1;
+	return coord < peak
+		? (coord - start) / (peak - start)
+		: (end - coord) / (end - peak);
+}
+
+/** Calculate the scalar for a variation region, including CFF2 regions. */
 export function calculateRegionScalar(
-	region: VariationRegion,
-	coords: number[], // Normalized axis coordinates [-1, 1]
+	region: VariationRegion | { axes: RegionAxisCoordinates[] },
+	coords: number[],
 	singlePrecision = false,
 ): number {
-	let scalar = 1.0;
-
-	for (let i = 0; i < region.regionAxes.length && i < coords.length; i++) {
-		const axis = region.regionAxes[i];
-		const coord = coords[i];
-		if (axis === undefined || coord === undefined) continue;
-
-		// Ignore invalid regions.
-		if (axis.startCoord > axis.peakCoord || axis.peakCoord > axis.endCoord) {
-			continue;
-		}
-
-		// Ignore axes that explicitly cross zero with a non-zero peak.
-		if (axis.startCoord < 0 && axis.endCoord > 0 && axis.peakCoord !== 0) {
-			continue;
-		}
-
-		// A zero peak means this axis does not participate in the region.
-		if (axis.peakCoord === 0) {
-			continue;
-		}
-
-		// Outside the region.
-		if (coord < axis.startCoord || coord > axis.endCoord) {
-			return 0;
-		}
-
-		if (coord === axis.peakCoord) {
-			continue;
-		}
-
-		const factor =
-			coord < axis.peakCoord
-				? (coord - axis.startCoord) / (axis.peakCoord - axis.startCoord)
-				: (axis.endCoord - coord) / (axis.endCoord - axis.peakCoord);
+	const axes = "regionAxes" in region ? region.regionAxes : region.axes;
+	let scalar = 1;
+	for (let i = 0; i < axes.length; i++) {
+		const axis = axes[i];
+		if (!axis) continue;
+		const factor = calculateAxisScalar(
+			axis.startCoord,
+			axis.peakCoord,
+			axis.endCoord,
+			coords[i] ?? 0,
+		);
+		if (factor === 0) return 0;
 		scalar = singlePrecision
 			? Math.fround(scalar * Math.fround(factor))
 			: scalar * factor;
 	}
-
 	return scalar;
 }
 
 /**
- * Get delta for a glyph from HVAR using a specific mapping
+ * Get a horizontal or vertical metric delta using a specific mapping
  */
-function getDeltaFromMapping(
-	hvar: HvarTable,
+export function getDeltaFromMapping(
+	table: { itemVariationStore: ItemVariationStore },
 	glyphId: GlyphId,
 	coords: number[],
 	mapping: DeltaSetIndexMap | null,
 ): number {
+	if (!Number.isInteger(glyphId)) return 0;
 	// A shortened map repeats its last entry. Only an absent map uses
 	// the glyph ID directly as the inner index.
 	if (!mapping)
-		return variationDelta(hvar.itemVariationStore, 0, glyphId, coords);
+		return variationDelta(table.itemVariationStore, 0, glyphId, coords);
 	const entries = mapping.mapData;
 	const entry = entries[Math.min(glyphId, entries.length - 1)];
 	return entry
-		? variationDelta(hvar.itemVariationStore, entry.outer, entry.inner, coords)
+		? variationDelta(table.itemVariationStore, entry.outer, entry.inner, coords)
 		: 0;
 }
 

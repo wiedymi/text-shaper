@@ -34,7 +34,7 @@ export function divFix(value: number, divisor: number): number {
 		b = -b;
 		sign = -sign;
 	}
-	const result = Math.floor((a * 0x10000 + (b >> 1)) / b);
+	const result = Math.floor((a * 0x10000 + Math.floor(b / 2)) / b);
 	return sign < 0 ? -result : result;
 }
 

@@ -115,6 +115,10 @@ if (contours) {
 
 Convert path commands to SVG path data string.
 
+The function flips Y by default and writes integer coordinates at 10 times
+the requested scale. Set the SVG `viewBox` in the same units, or divide the
+path coordinates by 10 with an SVG transform.
+
 ```typescript
 function pathToSVG(
   path: GlyphPath,
@@ -139,7 +143,12 @@ Generate a complete SVG element for a glyph.
 function glyphToSVG(
   font: Font,
   glyphId: GlyphId,
-  options?: { fontSize?: number; fill?: string }
+  options?: {
+    fontSize?: number;
+    fill?: string;
+    stroke?: string;
+    strokeWidth?: number;
+  }
 ): string | null
 ```
 
@@ -228,6 +237,10 @@ function shapedTextToSVG(
   options?: {
     fontSize?: number;
     fill?: string;
+    stroke?: string;
+    strokeWidth?: number;
+    lineCap?: "butt" | "round" | "square";
+    lineJoin?: "miter" | "round" | "bevel";
     matrix?: Matrix2D;       // 2D transform (path data)
     matrix3D?: Matrix3x3;    // 3D perspective (path data)
     useNativeTransform?: boolean; // Use SVG transform attr instead
@@ -239,7 +252,7 @@ function shapedTextToSVG(
 ```typescript
 import { Font, UnicodeBuffer, shape, glyphBufferToShapedGlyphs, shapedTextToSVG } from "text-shaper";
 
-const font = await Font.fromFile("font.ttf");
+const font = await Font.fromURL("/font.ttf");
 const buffer = new UnicodeBuffer();
 buffer.addStr("Hello");
 
@@ -259,7 +272,14 @@ function shapedTextToSVGWithVariation(
   font: Font,
   glyphs: ShapedGlyph[],
   axisCoords: number[],
-  options?: { fontSize?: number; fill?: string }
+  options?: {
+    fontSize?: number;
+    fill?: string;
+    stroke?: string;
+    strokeWidth?: number;
+    lineCap?: "butt" | "round" | "square";
+    lineJoin?: "miter" | "round" | "bevel";
+  }
 ): string
 ```
 
@@ -291,10 +311,10 @@ const path = getGlyphPath(font, glyphId);
 if (path && ctx) {
   ctx.beginPath();
   pathToCanvas(ctx, path, {
-    scale: 0.1,
+    scale: 48 / font.unitsPerEm,
     flipY: true,
-    offsetX: 100,
-    offsetY: 100
+    offsetX: 20,
+    offsetY: 60
   });
   ctx.fill();
 }
@@ -320,7 +340,11 @@ function createPath2D(
 ```typescript
 const path = getGlyphPath(font, glyphId);
 if (path) {
-  const path2d = createPath2D(path, { scale: 0.1, flipY: true });
+  const path2d = createPath2D(path, {
+    scale: 48 / font.unitsPerEm,
+    offsetX: 20,
+    offsetY: 60
+  });
   ctx.fill(path2d);
 }
 ```
@@ -344,9 +368,10 @@ import { translate2D, getGlyphPath, pathToCanvasWithMatrix, rotate2D, scale2D, m
 
 const path = getGlyphPath(font, glyphId);
 if (path && ctx) {
+  const s = 48 / font.unitsPerEm;
   const matrix = multiply2D(
-    multiply2D(rotate2D(Math.PI / 4), scale2D(0.1, 0.1)),
-    translate2D(100, 100)
+    translate2D(100, 100),
+    multiply2D(rotate2D(Math.PI / 4), scale2D(s, s))
   );
   ctx.beginPath();
   pathToCanvasWithMatrix(ctx, path, matrix);
@@ -394,6 +419,7 @@ function applyMatrixToContext(
 ```typescript
 ctx.save();
 applyMatrixToContext(ctx, rotate2D(Math.PI / 6));
+ctx.beginPath();
 pathToCanvas(ctx, path);  // Rendered with rotation
 ctx.fill();
 ctx.restore();
@@ -415,6 +441,8 @@ function renderShapedText(
     fill?: string;
     stroke?: string;
     strokeWidth?: number;
+    lineCap?: CanvasLineCap;
+    lineJoin?: CanvasLineJoin;
     matrix?: Matrix2D;     // 2D transform for glyph coordinates
     matrix3D?: Matrix3x3;  // 3D perspective (takes precedence over matrix)
   }
@@ -451,7 +479,16 @@ function renderShapedTextWithVariation(
   font: Font,
   glyphs: ShapedGlyph[],
   axisCoords: number[],
-  options?: { fontSize?: number; x?: number; y?: number; fill?: string }
+  options?: {
+    fontSize?: number;
+    x?: number;
+    y?: number;
+    fill?: string;
+    stroke?: string;
+    strokeWidth?: number;
+    lineCap?: CanvasLineCap;
+    lineJoin?: CanvasLineJoin;
+  }
 ): void
 ```
 
@@ -504,7 +541,7 @@ import {
 
 async function renderText() {
   // Load font
-  const font = await Font.fromFile("font.ttf");
+  const font = await Font.fromURL("/font.ttf");
 
   // Create buffer and add text
   const buffer = new UnicodeBuffer();
@@ -536,7 +573,7 @@ async function renderText() {
   });
 
   document.body.appendChild(canvas);
-  document.body.innerHTML += svg;
+  document.body.insertAdjacentHTML("beforeend", svg);
 }
 
 renderText();
@@ -551,11 +588,11 @@ import {
   UnicodeBuffer,
   shape,
   glyphBufferToShapedGlyphs,
-  renderShapedText
+  renderShapedTextWithVariation
 } from "text-shaper";
 
 async function renderVariableText() {
-  const font = await Font.fromFile("variable.ttf");
+  const font = await Font.fromURL("/variable.ttf");
 
   // Create face with weight=700
   const face = new Face(font, { wght: 700 });
@@ -567,16 +604,21 @@ async function renderVariableText() {
   const glyphs = glyphBufferToShapedGlyphs(shaped);
 
   const canvas = document.createElement("canvas");
+  canvas.width = 800;
+  canvas.height = 200;
   const ctx = canvas.getContext("2d");
 
   if (ctx) {
-    renderShapedText(ctx, font, glyphs, {
+    renderShapedTextWithVariation(ctx, font, glyphs, face.normalizedCoords, {
       fontSize: 72,
       x: 50,
       y: 100
     });
   }
+  document.body.appendChild(canvas);
 }
+
+renderVariableText();
 ```
 
 ## Outline Transforms
@@ -631,17 +673,24 @@ function scale2D(sx: number, sy: number): Matrix2D
 function rotate2D(angle: number): Matrix2D
 function shear2D(shx: number, shy: number): Matrix2D
 
-// 3D perspective
+// Translation in a 3×3 matrix
 function perspectiveMatrix(
-  fov: number,
-  aspect: number,
-  near: number,
-  far: number
+  vanishingPointX: number,
+  vanishingPointY: number,
+  strength: number
 ): Matrix3x3
 
 // Matrix multiplication
 function multiply2D(a: Matrix2D, b: Matrix2D): Matrix2D
 function multiply3x3(a: Matrix3x3, b: Matrix3x3): Matrix3x3
+```
+
+`perspectiveMatrix` uses the point and strength to calculate a translation.
+
+```typescript
+import { perspectiveMatrix } from "text-shaper";
+
+const matrix = perspectiveMatrix(100, 100, 0.01); // Moves points by (−1, −1).
 ```
 
 ### Point Transforms
@@ -667,14 +716,22 @@ function transformPoint3x3(
 function scaleOutline(
   path: GlyphPath,
   scaleX: number,
-  scaleY: number
+  scaleY?: number
 ): GlyphPath
 
-// Scale by power of 2 (optimized)
-function scaleOutlinePow2(path: GlyphPath, level: number): GlyphPath
+// Scale each axis by 2 raised to the corresponding exponent
+function scaleOutlinePow2(
+  path: GlyphPath,
+  scaleOrdX: number,
+  scaleOrdY: number
+): GlyphPath
 
-// Rotate 90° counter-clockwise
-function rotateOutline90(path: GlyphPath): GlyphPath
+// Rotate 90° counter-clockwise, then apply optional offsets
+function rotateOutline90(
+  path: GlyphPath,
+  offsetX?: number,
+  offsetY?: number
+): GlyphPath
 
 // General rotation
 function rotateOutline(path: GlyphPath, angle: number): GlyphPath
@@ -696,6 +753,12 @@ function transformOutline3D(path: GlyphPath, m: Matrix3x3): GlyphPath
 function italicizeOutline(path: GlyphPath, slant: number): GlyphPath
 ```
 
+```typescript
+import { scaleOutlinePow2 } from "text-shaper";
+
+const doubled = scaleOutlinePow2(path, 1, 1);
+```
+
 ### Bounds Computation
 
 ```typescript
@@ -712,8 +775,14 @@ function computeTightBounds(path: GlyphPath): BoundingBox
 // Deep clone a path
 function clonePath(path: GlyphPath): GlyphPath
 
-// Combine multiple paths into one
-function combinePaths(...paths: GlyphPath[]): GlyphPath
+// Combine an array of paths into one
+function combinePaths(paths: GlyphPath[]): GlyphPath
+```
+
+```typescript
+import { combinePaths, translateOutline } from "text-shaper";
+
+const combined = combinePaths([path, translateOutline(path, 20, 0)]);
 ```
 
 ### Example: Text Effects
@@ -725,7 +794,7 @@ import {
   scale2D,
   rotate2D,
   multiply2D,
-  rasterizePath
+  PathBuilder
 } from "text-shaper";
 
 // Rotate and scale a glyph
@@ -737,11 +806,9 @@ if (path) {
   );
 
   const transformed = transformOutline2D(path, transform);
-  const bitmap = rasterizePath(transformed, {
-    width: 200,
-    height: 200,
-    scale: 0.1
-  });
+  const bitmap = PathBuilder.fromPath(transformed)
+    .rasterizeAuto({ scale: 128 / font.unitsPerEm, padding: 4 })
+    .toBitmap();
 }
 ```
 
@@ -749,7 +816,7 @@ if (path) {
 
 ```typescript
 import {
-	pathToCanvas,
+  pathToCanvas,
   getGlyphPath,
   pathToCanvasWithMatrix,
   pathToCanvasWithMatrix3D,
@@ -762,16 +829,18 @@ import {
 } from "text-shaper";
 
 const canvas = document.createElement("canvas");
-canvas.width = 400;
-canvas.height = 200;
+canvas.width = 660;
+canvas.height = 220;
 const ctx = canvas.getContext("2d");
 
 const path = getGlyphPath(font, glyphId);
 if (path && ctx) {
+  const scale = 120 / font.unitsPerEm;
+
   // Method 1: Transform path data directly (2D)
   const matrix = multiply2D(
-    translate2D(100, 100),
-    multiply2D(rotate2D(Math.PI / 4), scale2D(0.1, 0.1))
+    translate2D(85, 150),
+    multiply2D(rotate2D(Math.PI / 6), scale2D(scale, scale))
   );
   ctx.beginPath();
   pathToCanvasWithMatrix(ctx, path, matrix);
@@ -780,18 +849,21 @@ if (path && ctx) {
 
   // Method 2: Transform path data with 3D perspective
   const perspective: Matrix3x3 = [
-    [0.1, 0, 250],      // Scale X + translate X
-    [0, 0.1, 100],      // Scale Y + translate Y
-    [0.0005, 0, 1]      // Perspective effect
+    [scale, 0, 0],
+    [0, scale, 0],
+    [0.4 / font.unitsPerEm, 0, 1]
   ];
+  ctx.save();
+  ctx.translate(280, 150);
   ctx.beginPath();
   pathToCanvasWithMatrix3D(ctx, path, perspective);
   ctx.fillStyle = "red";
   ctx.fill();
+  ctx.restore();
 
   // Method 3: Use native canvas transform (2D only)
   ctx.save();
-  applyMatrixToContext(ctx, multiply2D(translate2D(350, 100), scale2D(0.1, 0.1)));
+  applyMatrixToContext(ctx, multiply2D(translate2D(485, 150), scale2D(scale, scale)));
   ctx.beginPath();
   pathToCanvas(ctx, path);
   ctx.fillStyle = "green";
@@ -831,7 +903,7 @@ if (path) {
   const perspectivePath = pathToSVGWithMatrix3D(path, perspective);
 
   // Method 3: Use native SVG transform attribute
-  const pathData = pathToSVG(path);
+  const pathData = pathToSVG(path, { scale: 0.1 }); // Cancel the 10× path-data scale.
   const transformAttr = matrixToSVGTransform(scale);
 
   // Generate SVG
@@ -861,7 +933,7 @@ import {
   type Matrix3x3
 } from "text-shaper";
 
-const font = await Font.fromFile("font.ttf");
+const font = await Font.fromURL("/font.ttf");
 const buffer = new UnicodeBuffer();
 buffer.addStr("Hello");
 
@@ -870,6 +942,8 @@ const glyphs = glyphBufferToShapedGlyphs(shaped);
 
 // Canvas with 2D rotation
 const canvas = document.createElement("canvas");
+canvas.width = 400;
+canvas.height = 240;
 const ctx = canvas.getContext("2d");
 if (ctx) {
   renderShapedText(ctx, font, glyphs, {
@@ -894,6 +968,7 @@ if (ctx) {
     matrix3D: perspective
   });
 }
+document.body.appendChild(canvas);
 
 // SVG with matrix transform in path data
 const svg1 = shapedTextToSVG(font, glyphs, {

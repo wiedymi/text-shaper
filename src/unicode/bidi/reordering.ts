@@ -23,8 +23,11 @@ export function getReorderSegments(
 	end?: number,
 ): Array<[number, number]> {
 	const strLen = string.length;
-	const startPos = Math.max(0, start == null ? 0 : +start);
-	const endPos = Math.min(strLen - 1, end == null ? strLen - 1 : +end);
+	let startPos = Math.max(0, Math.trunc(start ?? 0));
+	let endPos = Math.min(strLen - 1, Math.trunc(end ?? strLen - 1));
+	// Leave a character in place if only one UTF-16 unit is in the range.
+	if (startPos > 0 && string.codePointAt(startPos - 1)! > 0xffff) startPos++;
+	if (string.codePointAt(endPos)! > 0xffff) endPos--;
 
 	const segments: Array<[number, number]> = [];
 	for (let i = 0; i < embeddingLevelsResult.paragraphs.length; i++) {
@@ -41,10 +44,13 @@ export function getReorderSegments(
 			// 3.4 L1.4: Reset any sequence of whitespace characters and/or isolate formatting characters at the
 			// end of the line to the paragraph level.
 			for (let i = lineEnd; i >= lineStart; i--) {
-				const char = string[i];
-				if (char === undefined) break;
-				if (!(getBidiCharType(char) & TRAILING_TYPES)) break;
+				// A retained boundary neutral can occupy two UTF-16 units.
+				const pair = i > lineStart && string.codePointAt(i - 1)! > 0xffff;
+				const char = pair ? string.slice(i - 1, i + 1) : string[i];
+				if (char === undefined || !(getBidiCharType(char) & TRAILING_TYPES))
+					break;
 				lineLevels[i - lineStart] = paragraph.level;
+				if (pair) lineLevels[--i - lineStart] = paragraph.level;
 			}
 
 			// L2. From the highest level found in the text to the lowest odd level on each line, including intermediate levels
@@ -55,6 +61,11 @@ export function getReorderSegments(
 				const level = lineLevels[i] ?? 0;
 				if (level > maxLevel) maxLevel = level;
 				if (level < minOddLevel) minOddLevel = level | 1;
+				// L2 reverses both units of a pair together once per level
+				// down to an odd level. Pre-flip pairs at odd levels only.
+				const index = lineStart + i;
+				if (level & 1 && string.codePointAt(index)! > 0xffff)
+					segments.push([index, index + 1]);
 			}
 			for (let lvl = maxLevel; lvl >= minOddLevel; lvl--) {
 				for (let i = 0; i < lineLevels.length; i++) {
@@ -92,7 +103,7 @@ export function getReorderedString(
 	end?: number,
 ): string {
 	const indices = getReorderedIndices(string, embedLevelsResult, start, end);
-	const chars = [...string];
+	const chars = new Array<string>(indices.length);
 	for (let i = 0; i < indices.length; i++) {
 		const charIndex = indices[i] ?? 0;
 		const level = embedLevelsResult.levels[charIndex] ?? 0;
@@ -130,14 +141,10 @@ export function getReorderedIndices(
 	// Reverse each segment in order
 	for (let i = 0; i < segments.length; i++) {
 		const segment = segments[i]!;
-		const segStart = segment[0];
-		const segEnd = segment[1];
-		const slice = indices.slice(segStart, segEnd + 1);
-		for (let j = slice.length; j--; ) {
-			const val = slice[j];
-			if (val !== undefined) {
-				indices[segEnd - j] = val;
-			}
+		for (let a = segment[0], b = segment[1]; a < b; a++, b--) {
+			const value = indices[a]!;
+			indices[a] = indices[b]!;
+			indices[b] = value;
 		}
 	}
 	return indices;

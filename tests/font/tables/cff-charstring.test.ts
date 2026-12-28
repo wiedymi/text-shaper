@@ -745,6 +745,34 @@ describe("CFF CharString Interpreter", () => {
 			expect(result).toBeDefined();
 		});
 
+		for (const call of [10, 29]) {
+			test(`Type 2 return resumes the caller immediately after opcode ${call}`, () => {
+				const cff = createMockCffTable([
+					Uint8Array.of(139, 139, 21, 32, call, 144, 7, 14),
+					Uint8Array.of(33, call, 189, 139, 139, 21, 14),
+				]);
+				const subrs = [
+					Uint8Array.of(149, 6, 11, 144, 7, 11), // Move right 10, return before the vertical line.
+					Uint8Array.of(11, 149, 11), // Return before pushing a spurious width.
+				];
+				if (call === 10) cff.localSubrs[0] = subrs;
+				else cff.globalSubrs = subrs;
+
+				const contour = executeCffCharString(cff, 0)?.[0];
+				expect({
+					points: contour?.map(({ x, y }) => [x, y]),
+					width: getCffGlyphWidth(cff, 1),
+				}).toEqual({
+					points: [
+						[0, 0],
+						[10, 0],
+						[10, 5],
+					],
+					width: 50,
+				});
+			});
+		}
+
 		test("handles return operator (11)", () => {
 			const charstring = new Uint8Array([
 				11, // return (no-op at top level)
@@ -1008,6 +1036,36 @@ describe("CFF CharString Interpreter", () => {
 			expect(result).toBeDefined();
 		});
 
+		test.each([
+			["mul", 24, [255, 0, 0, 0, 1], [255, 0, 0, 128, 0]],
+			["div", 12, [149], [141]],
+		] as const)("%s rounds signed underflow to zero", (_name, op, tiny, tie) => {
+			const sign = [
+				[255, 0, 0, 0, 1], // The smallest positive 16.16 value.
+				[255, 255, 255, 255, 255], // Its negative.
+			];
+			for (const value of sign) {
+				for (const [operand, expectedX] of [[tiny, 40], [tie, 80]] as const) {
+					const charString = Uint8Array.of(
+						219, 179, 139, // ifelse candidates 80, 40 and the eq operand 0
+						...value, ...operand, 12, op,
+						12, 15, 139, 12, 22, // eq followed by ifelse against 0
+						139, 21, // rmoveto(x, 0)
+						159, 139, 129, 159, 5, // rlineto(20, 0, -10, 20)
+						14, // endchar
+					);
+					const cff = createMockCffTable([charString]);
+					expect(executeCffCharString(cff, 0)).toEqual([
+						[
+							{ x: expectedX, y: 0, onCurve: true },
+							{ x: expectedX + 20, y: 0, onCurve: true },
+							{ x: expectedX + 10, y: 20, onCurve: true },
+						],
+					]);
+				}
+			}
+		});
+
 		test("handles neg operator (12, 14)", () => {
 			const charstring = new Uint8Array([
 				139 + 10, // 10
@@ -1192,6 +1250,35 @@ describe("CFF CharString Interpreter", () => {
 			expect(result).toBeDefined();
 		});
 
+		test("a negative Type 2 index copies the top operand", () => {
+			// 15 -1 index rmoveto 20 hlineto endchar
+			const cff = createMockCffTable([
+				Uint8Array.of(154, 138, 12, 29, 21, 159, 6, 14),
+			]);
+			expect(executeCffCharString(cff, 0)?.[0]).toEqual([
+				{ x: 15, y: 15, onCurve: true },
+				{ x: 35, y: 15, onCurve: true },
+			]);
+		});
+
+		for (const [shift, x, y] of [
+			[1, 30, 10],
+			[-1, 20, 30],
+		] as const) {
+			test(`Type 2 roll by ${shift} rotates the line offsets`, () => {
+				// 0 0 rmoveto 10 20 30 3 shift roll hlineto endchar
+				const operands = [149, 159, 169, 142, 139 + shift];
+				const cff = createMockCffTable([
+					Uint8Array.of(139, 139, 21, ...operands, 12, 30, 6, 14),
+				]);
+				expect(executeCffCharString(cff, 0)?.[0]?.[2]).toEqual({
+					x,
+					y,
+					onCurve: true,
+				});
+			});
+		}
+
 		test("handles roll operator (12, 30)", () => {
 			const charstring = new Uint8Array([
 				139 + 10, // 10
@@ -1292,6 +1379,21 @@ describe("CFF CharString Interpreter", () => {
 	});
 
 	describe("executeCff2CharString", () => {
+		for (const op of [[11], [14], [2], [12, 10], [12, 39]]) {
+			test(`CFF2 clears operands and resumes after unsupported operator ${op}`, () => {
+				const cff2 = createMockCff2Table([
+					Uint8Array.of(139, 139, 21, 32, 10, 144, 7),
+				]);
+				cff2.fdArray[0]!.localSubrs = [Uint8Array.of(159, 143, ...op, 149, 6)];
+				const contour = executeCff2CharString(cff2, 0)?.[0];
+				expect(contour?.map(({ x, y }) => [x, y])).toEqual([
+					[0, 0],
+					[10, 0],
+					[10, 5],
+				]);
+			});
+		}
+
 		test("executes CFF2 charstring successfully", () => {
 			const charstring = new Uint8Array([
 				139 + 0,

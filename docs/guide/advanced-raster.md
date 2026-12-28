@@ -9,7 +9,7 @@ Signed distance fields enable smooth GPU text rendering at any scale. Instead of
 GPU shaders can sample this distance field with anti-aliasing at any scale, unlike traditional bitmaps which become pixelated when scaled.
 
 ```typescript
-import { Font, getGlyphPath, renderSdf, PixelMode } from "text-shaper";
+import { Font, getGlyphPath, renderSdf } from "text-shaper";
 
 const font = await Font.fromFile("font.ttf");
 const glyphId = font.glyphId(0x41);
@@ -20,10 +20,10 @@ if (!path) throw new Error("Glyph has no outline");
 const sdf = renderSdf(path, {
   width: 64,
   height: 64,
-  scale: 0.05,      // Font units to pixels
+  scale: 40 / font.unitsPerEm,
   spread: 8,        // Distance range in pixels
   offsetX: 8,
-  offsetY: 56,
+  offsetY: 48,
   flipY: true,
 });
 
@@ -36,7 +36,7 @@ The `spread` parameter controls the distance range. A spread of 8 means:
 - 128 = on the outline edge
 - 255 = 8 pixels inside the outline
 
-Larger spread values provide smoother gradients but require larger textures.
+Leave at least `spread` pixels around the outline to store the full distance range.
 
 ## Synthetic Effects
 
@@ -85,7 +85,9 @@ const bitmap = rasterizePath(bold, {
 });
 ```
 
-The emboldening algorithm flattens bezier curves to polygons and offsets them outward. For production use with curves preserved, use the stroker.
+Both `emboldenPath` and `strokePath` flatten the source curves before offsetting
+the outline. Round joins and caps in `strokePath` can add new curves. To keep the
+original curves when drawing a stroke, use an SVG `stroke` or the Canvas `stroke()` method.
 
 ### Condensed/Extended
 
@@ -207,9 +209,12 @@ const mono = convertBitmap(bitmap, PixelMode.Mono);
 // Monochrome to grayscale
 const gray = convertBitmap(mono, PixelMode.Gray);
 
-// Grayscale to LCD subpixel
+// Grayscale to three-channel LCD layout
 const lcd = convertBitmap(bitmap, PixelMode.LCD);
 ```
+
+This conversion copies grayscale coverage into all three channels. Use
+`rasterizeLcd` on the outline to sample each subpixel separately.
 
 ### Bitmap Blending
 
@@ -230,7 +235,7 @@ if (glyph1 && glyph2) {
 }
 ```
 
-Blending uses additive alpha blending for grayscale bitmaps.
+This adds grayscale source coverage to the destination, scaled by opacity.
 
 ### Other Bitmap Operations
 
@@ -249,23 +254,26 @@ const resized = resizeBitmap(bitmap, 128, 128);
 Post-process bitmaps with blur for effects like glow and soft shadows.
 
 ```typescript
-import { createBitmap, PixelMode, rasterizeGlyph, blurBitmap, copyBitmap, blendBitmap } from "text-shaper";
+import { createBitmap, PixelMode, rasterizeGlyph, blurBitmap, padBitmap, blendBitmap } from "text-shaper";
 
 // Rasterize glyph
 const result = rasterizeGlyph(font, glyphId, 48);
 
 if (result) {
-  // Create glow effect
-  const glow = copyBitmap(result.bitmap);
-  blurBitmap(glow, 8, "gaussian"); // Soft blur
+  const radius = 8;
+  const padding = Math.ceil(2 * radius);
+  const padded = padBitmap(result.bitmap, padding, padding, padding, padding);
+  const glow = blurBitmap(padded, radius, "gaussian");
 
   const output = createBitmap(128, 128, PixelMode.Gray);
-  const x = 16, y = 16;
-  // Composite: glow behind original
-  blendBitmap(output, glow, x - 4, y - 4, 0.5);      // Offset glow
-  blendBitmap(output, result.bitmap, x, y, 1.0);     // Sharp text on top
+  const x = 24, y = 24;
+  // Place the glow four pixels up and left of the glyph.
+  blendBitmap(output, glow, x - padding - 4, y - padding - 4, 0.5);
+  blendBitmap(output, result.bitmap, x, y, 1.0);
 }
 ```
+
+The padding gives the Gaussian blur room to extend past the glyph's bitmap.
 
 ### Gaussian vs Box Blur
 
@@ -273,14 +281,16 @@ if (result) {
 - **Box**: Uniform averaging, faster. Good for motion blur or when speed matters.
 
 ```typescript
-import { blurBitmap } from "text-shaper";
+import { blurBitmap, copyBitmap } from "text-shaper";
 
 // Gaussian blur - smooth and natural
-blurBitmap(bitmap, 5, "gaussian");
+const gaussian = blurBitmap(copyBitmap(bitmap), 5, "gaussian");
 
 // Box blur - faster but less smooth
-blurBitmap(bitmap, 5, "box");
+const box = blurBitmap(copyBitmap(bitmap), 5, "box");
 ```
+
+Use the returned bitmap. Mono inputs return a new Gray bitmap.
 
 The blur radius controls the spread. Higher values create softer, more diffuse effects but require more computation.
 
@@ -311,16 +321,17 @@ const gradient: Gradient = {
 const bitmap = rasterizePathWithGradient(path, gradient, {
   width: 100,
   height: 100,
-  scale: 0.1,
+  scale: 56 / font.unitsPerEm,
   offsetX: 10,
-  offsetY: 80,
+  offsetY: 70,
+  flipY: true,
 });
 ```
 
 ### Radial Gradient
 
 ```typescript
-const radial = {
+const radial: Gradient = {
   type: "radial",
   cx: 50,
   cy: 50,
@@ -334,9 +345,10 @@ const radial = {
 const bitmap = rasterizePathWithGradient(path, radial, {
   width: 100,
   height: 100,
-  scale: 0.1,
+  scale: 56 / font.unitsPerEm,
   offsetX: 10,
-  offsetY: 80,
+  offsetY: 70,
+  flipY: true,
 });
 ```
 
@@ -428,39 +440,26 @@ const fillBitmap = rasterizePath(path, {
 ### GPU SDF Text Rendering
 
 ```typescript
-import { Font, shape, UnicodeBuffer, getGlyphPath, renderSdf } from "text-shaper";
+import { Font, shape, UnicodeBuffer, glyph, type Bitmap } from "text-shaper";
 
 const font = await Font.fromFile("font.ttf");
 const buffer = new UnicodeBuffer().addStr("Hello");
 const shaped = shape(font, buffer);
 
-// Generate SDF atlas
-const sdfAtlas = new Map();
-const atlasSize = 512;
-const glyphSize = 64;
-const cols = Math.floor(atlasSize / glyphSize);
+// Generate one SDF bitmap per glyph ID.
+const sdfAtlas = new Map<number, Bitmap>();
 
 for (let i = 0; i < shaped.length; i++) {
   const glyphId = shaped.infos[i].glyphId;
 
-  if (!sdfAtlas.has(glyphId)) {
-    const path = getGlyphPath(font, glyphId);
-    if (!path) continue;
-    const sdf = renderSdf(path, {
-      width: glyphSize,
-      height: glyphSize,
-      scale: glyphSize / font.unitsPerEm,
-      spread: 8,
-      offsetX: 8,
-      offsetY: glyphSize - 8,
-      flipY: true,
-    });
-
-    sdfAtlas.set(glyphId, sdf);
-  }
+  if (sdfAtlas.has(glyphId)) continue;
+  const sdf = glyph(font, glyphId)
+    ?.toSdfAuto({ scale: 48 / font.unitsPerEm, spread: 8 })
+    .toBitmap();
+  if (sdf) sdfAtlas.set(glyphId, sdf);
 }
 
-// Upload to GPU texture and render with SDF shader
+// Upload each bitmap as a single-channel texture.
 ```
 
 ### Bold Weight Adjustment

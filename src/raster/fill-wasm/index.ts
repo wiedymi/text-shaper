@@ -114,6 +114,9 @@ export function fillGlyphGrayWasm(
 ): boolean {
 	if (!enabled || forceDisabled || !fillFn || !memory) return false;
 	if (width <= 0 || height <= 0) return false;
+	// One line can add up to 2 × 256² units to a cell. Let the scalar
+	// rasterizer widen its sums if the i32 kernel could overflow.
+	if (cmdCount >= 16384) return false;
 
 	let p = heapBase;
 	const cmdOff = p;

@@ -13,13 +13,13 @@ import {
 	runGlyphProgram,
 	setCodeRange,
 } from "./interpreter.ts";
-import { roundToGrid } from "./rounding.ts";
 import { scaleFUnits } from "./scale.ts";
 import {
 	CodeRange,
 	createExecContext,
 	createGlyphZone,
 	type ExecContext,
+	type Point,
 } from "./types.ts";
 
 /**
@@ -34,6 +34,11 @@ export interface HintingEngine {
 	cvtOriginal?: Int32Array;
 	/** Scaled CVT baseline after prep */
 	cvtBase?: Int32Array;
+	/** PREP runs with the render target and hint mode visible to GETINFO. */
+	preparedMode?: ExecContext["renderMode"];
+	preparedLightMode?: boolean;
+	/** Per-size storage, before glyph instructions write to it. */
+	storageBase?: Int32Array;
 	/** Has fpgm been executed */
 	fpgmExecuted: boolean;
 	/** Current ppem (prep needs re-run if this changes) */
@@ -88,10 +93,18 @@ export function createHintingEngine(
 	};
 }
 
+function resetDefinitions(engine: HintingEngine): void {
+	engine.fpgmExecuted = false;
+	for (const def of engine.ctx.FDefs) def.active = false;
+	for (const def of engine.ctx.IDefs) def.active = false;
+}
+
 /**
  * Load font program (fpgm table)
  */
 export function loadFontProgram(engine: HintingEngine, fpgm: Uint8Array): void {
+	resetDefinitions(engine);
+	engine.cvtBase = undefined;
 	setCodeRange(engine.ctx, CodeRange.Font, fpgm);
 }
 
@@ -99,6 +112,17 @@ export function loadFontProgram(engine: HintingEngine, fpgm: Uint8Array): void {
  * Load CVT program (prep table)
  */
 export function loadCVTProgram(engine: HintingEngine, prep: Uint8Array): void {
+	// PREP can override font definitions. Their offsets belong to the old
+	// bytecode, so reconstruct the font definitions before the next size.
+	const { codeRanges, FDefs, IDefs } = engine.ctx;
+	if (
+		codeRanges.has(CodeRange.CVT) &&
+		(FDefs.some((def) => def.active && def.range === CodeRange.CVT) ||
+			IDefs.some((def) => def.active && def.range === CodeRange.CVT))
+	) {
+		resetDefinitions(engine);
+	}
+	engine.cvtBase = undefined;
 	setCodeRange(engine.ctx, CodeRange.CVT, prep);
 }
 
@@ -110,7 +134,7 @@ export function executeFontProgram(engine: HintingEngine): string | null {
 
 	engine.ctx.error = null;
 	runFontProgram(engine.ctx);
-	engine.fpgmExecuted = true;
+	engine.fpgmExecuted = engine.ctx.error === null;
 
 	return engine.ctx.error;
 }
@@ -123,19 +147,36 @@ export function setSize(
 	ppem: number,
 	pointSize: number,
 ): string | null {
+	return prepareSize(engine, ppem, pointSize, (ppem * 64) / engine.unitsPerEM);
+}
+
+/** Prepare using a 26.6 scale that can differ from the interpreter's ppem. */
+export function prepareSize(
+	engine: HintingEngine,
+	ppem: number,
+	pointSize: number,
+	scale: number,
+): string | null {
 	// Always run fpgm first if not done
 	if (!engine.fpgmExecuted) {
 		const fpgmError = executeFontProgram(engine);
 		if (fpgmError) return fpgmError;
 	}
 
-	// Skip prep if size hasn't changed
-	if (engine.currentPpem === ppem) return null;
+	const scaleFix = Math.round(scale * 0x10000);
+	if (
+		engine.currentPpem === ppem &&
+		(ppem === 0 ||
+			(engine.cvtBase &&
+				engine.ctx.scaleFix === scaleFix &&
+				engine.ctx.pointSize === pointSize * 64 &&
+				engine.preparedMode === engine.ctx.renderMode &&
+				engine.preparedLightMode === engine.ctx.lightMode))
+	)
+		return null;
 
-	// Calculate scale factor: font units to 26.6 pixels
-	// scale = ppem / unitsPerEM * 64 (for 26.6 format)
-	engine.ctx.scale = (ppem * 64) / engine.unitsPerEM;
-	engine.ctx.scaleFix = Math.round(engine.ctx.scale * 0x10000);
+	engine.ctx.scale = scale;
+	engine.ctx.scaleFix = scaleFix;
 	engine.ctx.ppem = ppem;
 	engine.ctx.pointSize = pointSize * 64;
 	engine.ctx.grayscale =
@@ -147,8 +188,15 @@ export function setSize(
 	// Run prep program
 	engine.ctx.error = null;
 	runCVTProgram(engine.ctx);
+	if (engine.ctx.error) {
+		engine.cvtBase = undefined;
+		return engine.ctx.error;
+	}
 	engine.currentPpem = ppem;
+	engine.preparedMode = engine.ctx.renderMode;
+	engine.preparedLightMode = engine.ctx.lightMode;
 	engine.cvtBase = new Int32Array(engine.ctx.cvt);
+	engine.storageBase = engine.ctx.storage.slice();
 
 	return engine.ctx.error;
 }
@@ -218,6 +266,47 @@ export function hintGlyph(
 	engine: HintingEngine,
 	outline: GlyphOutline,
 ): HintedGlyph {
+	const {
+		left: _left,
+		right: _right,
+		top: _top,
+		bottom: _bottom,
+		...result
+	} = hintGlyphWithMetrics(engine, outline);
+	return result;
+}
+
+// Preserve 26.6 design precision through scaling, then round to 26.6 pixels.
+function scaleVariablePoint(value: number, scaleFix: number): number {
+	return Math.floor((scaleFUnits(Math.round(value * 64), scaleFix) + 32) / 64);
+}
+
+// A component can supply all four fitted metrics to its parent.
+interface PhantomMetrics {
+	left: number;
+	right: number;
+	top: Point;
+	bottom: Point;
+}
+
+// FreeType's grayscale subpixel interpreter centers both vertical phantoms.
+export function verticalPhantomX(ctx: ExecContext, advance: number): number {
+	return ctx.lightMode && ctx.renderMode === "gray"
+		? Math.trunc(advance / 2)
+		: 0;
+}
+
+export function hintGlyphWithMetrics(
+	engine: HintingEngine,
+	outline: GlyphOutline & {
+		horizontalOrigin?: number;
+		horizontalEnd?: number;
+		verticalOrigin?: number;
+	},
+	source?: "variable" | PhantomMetrics,
+): HintedGlyph & PhantomMetrics {
+	const variable = source === "variable";
+	const assembled = variable ? undefined : source;
 	const ctx = engine.ctx;
 	const nPoints = outline.xCoords.length;
 	const nContours = outline.contourEnds.length;
@@ -231,71 +320,100 @@ export function hintGlyph(
 	zone.nContours = nContours;
 
 	// Scale and copy point coordinates
+	const scalePoint = variable ? scaleVariablePoint : scaleFUnits;
 	for (let i = 0; i < nPoints; i++) {
-		const x = scaleFUnits(outline.xCoords[i], ctx.scaleFix);
-		const y = scaleFUnits(outline.yCoords[i], ctx.scaleFix);
+		const x = assembled
+			? outline.xCoords[i]
+			: scalePoint(outline.xCoords[i], ctx.scaleFix);
+		const y = assembled
+			? outline.yCoords[i]
+			: scalePoint(outline.yCoords[i], ctx.scaleFix);
 
 		zone.org[i].x = x;
 		zone.org[i].y = y;
 		zone.cur[i].x = x;
 		zone.cur[i].y = y;
-		zone.orus[i].x = outline.xCoords[i];
-		zone.orus[i].y = outline.yCoords[i];
-		zone.tags[i] = outline.flags[i];
+		zone.orus[i].x = variable
+			? Math.round(outline.xCoords[i])
+			: outline.xCoords[i];
+		zone.orus[i].y = variable
+			? Math.round(outline.yCoords[i])
+			: outline.yCoords[i];
+		// The coordinate encoding bits in glyf overlap the interpreter's touch flags.
+		zone.tags[i] = outline.flags[i] & 1;
 	}
 
 	// Set up phantom points (for horizontal/vertical metrics)
 	// Point n: origin (xMin - lsb, 0)
 	// Point n+1: advance width point (origin.x + advanceWidth, 0)
-	// Point n+2: top origin (0, yMax + tsb) - for vertical
-	// Point n+3: bottom point (0, top - advanceHeight) - for vertical
+	// Point n+2: top origin (verticalX, yMax + tsb)
+	// Point n+3: bottom point (verticalX, top - advanceHeight)
 
 	// Calculate xMin from outline for phantom point positioning
 	let xMin = Infinity;
+	let yMax = -Infinity;
 	for (let i = 0; i < nPoints; i++) {
-		if (outline.xCoords[i] < xMin) xMin = outline.xCoords[i];
+		if (zone.orus[i].x < xMin) xMin = zone.orus[i].x;
+		if (zone.orus[i].y > yMax) yMax = zone.orus[i].y;
 	}
 	if (!Number.isFinite(xMin)) xMin = 0;
+	if (!Number.isFinite(yMax)) yMax = 0;
 
 	const lsb = outline.lsb ?? 0;
 	const advW = outline.advanceWidth ?? 0;
+	const origin = outline.horizontalOrigin ?? xMin - lsb;
+	const end = outline.horizontalEnd ?? origin + advW;
 
 	// Phantom point 0: horizontal origin
-	const pp0x = scaleFUnits(xMin - lsb, ctx.scaleFix);
+	const pp0x = assembled?.left ?? scalePoint(origin, ctx.scaleFix);
 	zone.org[nPoints].x = pp0x;
 	zone.org[nPoints].y = 0;
 	zone.cur[nPoints].x = pp0x;
 	zone.cur[nPoints].y = 0;
-	zone.orus[nPoints].x = xMin - lsb;
+	zone.orus[nPoints].x =
+		assembled?.left ?? (variable ? Math.round(origin) : origin);
 	zone.orus[nPoints].y = 0;
 	zone.tags[nPoints] = 0;
 
 	// Phantom point 1: advance width
-	const pp1x = scaleFUnits(xMin - lsb + advW, ctx.scaleFix);
+	const pp1x = assembled?.right ?? scalePoint(end, ctx.scaleFix);
 	zone.org[nPoints + 1].x = pp1x;
 	zone.org[nPoints + 1].y = 0;
 	zone.cur[nPoints + 1].x = pp1x;
 	zone.cur[nPoints + 1].y = 0;
-	zone.orus[nPoints + 1].x = xMin - lsb + advW;
+	zone.orus[nPoints + 1].x =
+		assembled?.right ?? (variable ? Math.round(end) : end);
 	zone.orus[nPoints + 1].y = 0;
 	zone.tags[nPoints + 1] = 0;
 
-	// Phantom points 2 & 3: vertical metrics (simplified - set to 0)
+	// Only use a vertical origin when vertical metrics are supplied.
+	const verticalX = verticalPhantomX(ctx, advW);
+	// For a font, the origin uses the original glyf header's yMax, before
+	// variation or component fitting. A raw outline can instead supply a TSB.
+	const verticalY =
+		outline.verticalOrigin ??
+		(outline.tsb === undefined && outline.advanceHeight === undefined
+			? 0
+			: yMax + (outline.tsb ?? 0));
 	for (let i = nPoints + 2; i < totalPoints; i++) {
-		zone.org[i].x = 0;
-		zone.org[i].y = 0;
-		zone.cur[i].x = 0;
-		zone.cur[i].y = 0;
-		zone.orus[i].x = 0;
-		zone.orus[i].y = 0;
-		zone.tags[i] = 0;
+		const first = i === nPoints + 2;
+		const point = first ? assembled?.top : assembled?.bottom;
+		const x = point?.x ?? verticalX;
+		const y =
+			point?.y ??
+			(first ? verticalY : verticalY - (outline.advanceHeight ?? 0));
+		zone.orus[i].x = x;
+		zone.orus[i].y = variable ? Math.round(y) : y;
+		zone.org[i].x = zone.cur[i].x = point ? x : scaleFUnits(x, ctx.scaleFix);
+		zone.org[i].y = zone.cur[i].y = point ? y : scalePoint(y, ctx.scaleFix);
 	}
 
-	// Round phantom points to grid (matches FreeType behavior).
-	zone.cur[nPoints].x = roundToGrid(zone.cur[nPoints].x, 0);
-	zone.cur[nPoints + 1].x = roundToGrid(zone.cur[nPoints + 1].x, 0);
-	zone.cur[nPoints + 2].y = roundToGrid(zone.cur[nPoints + 2].y, 0);
-	zone.cur[nPoints + 3].y = roundToGrid(zone.cur[nPoints + 3].y, 0);
+	// Pixel grid rounding during loading sends negative ties toward +infinity.
+	zone.cur[nPoints].x = Math.round(pp0x / 64) * 64;
+	zone.cur[nPoints + 1].x = Math.round(pp1x / 64) * 64;
+	for (let i = nPoints + 2; i < totalPoints; i++) {
+		zone.cur[i].y = Math.round(zone.cur[i].y / 64) * 64;
+	}
 
 	// Copy contour ends
 	for (let i = 0; i < nContours; i++) {
@@ -308,42 +426,50 @@ export function hintGlyph(
 	ctx.zp1 = zone;
 	ctx.zp2 = zone;
 
-	// Reset twilight zone
-	ctx.twilight.nPoints = ctx.twilight.org.length;
-	for (let i = 0; i < ctx.twilight.nPoints; i++) {
-		ctx.twilight.org[i].x = 0;
-		ctx.twilight.org[i].y = 0;
-		ctx.twilight.cur[i].x = 0;
-		ctx.twilight.cur[i].y = 0;
-		ctx.twilight.tags[i] = 0;
-	}
-
-	// Run glyph instructions
+	// PREP initializes the twilight zone once per size. Keep its points here.
 	ctx.isComposite = outline.isComposite ?? false;
-	ctx.backwardCompatibility = ctx.lightMode ? 0x4 : 0;
+	ctx.backwardCompatibility =
+		ctx.lightMode && !(ctx.defaultGS.instructControl & 4) ? 4 : 0;
 	if (engine.cvtBase) {
 		ctx.cvt.set(engine.cvtBase);
 	}
+	if (engine.storageBase) ctx.storage.set(engine.storageBase);
 	ctx.error = null;
-	if ((ctx.GS.instructControl & 1) !== 0) {
-		// INSTCTRL bit 0: inhibit grid-fitting (skip glyph instructions).
-	} else if (outline.instructions.length > 0) {
+	const inhibitGridFitting = (ctx.defaultGS.instructControl & 1) !== 0;
+	if (!inhibitGridFitting && outline.instructions.length > 0) {
 		runGlyphProgram(ctx, outline.instructions);
 	}
 
-	// Extract results
+	// Outlines without a bearing retain their input coordinate space.
+	// Otherwise measure from the left phantom, using the unrounded origin
+	// when the program or the rendering mode suppresses horizontal fitting.
+	const keepMetrics = inhibitGridFitting || ctx.backwardCompatibility;
+	const left = keepMetrics ? pp0x : zone.cur[nPoints].x;
+	const right = keepMetrics ? pp1x : zone.cur[nPoints + 1].x;
+	const vertical = keepMetrics ? zone.org : zone.cur;
+	const originX = assembled || outline.lsb !== undefined ? left : 0;
+	let flags = outline.flags;
 	const xCoords = new Array<number>(nPoints);
 	const yCoords = new Array<number>(nPoints);
 
 	for (let i = 0; i < nPoints; i++) {
-		xCoords[i] = zone.cur[i]?.x;
+		// Publish on-curve changes without leaking the interpreter's touch bits.
+		if ((zone.tags[i]! ^ flags[i]!) & 1) {
+			if (flags === outline.flags) flags = new Uint8Array(flags);
+			flags[i] ^= 1;
+		}
+		xCoords[i] = zone.cur[i].x - originX;
 		yCoords[i] = zone.cur[i]?.y;
 	}
 
 	return {
+		left,
+		right,
+		top: vertical[nPoints + 2],
+		bottom: vertical[nPoints + 3],
 		xCoords,
 		yCoords,
-		flags: outline.flags,
+		flags,
 		contourEnds: outline.contourEnds,
 		error: ctx.error,
 	};

@@ -104,6 +104,21 @@ export function EIF(_ctx: ExecContext): void {
 	// Nothing to do - just a marker
 }
 
+function jump(ctx: ExecContext, offset: number): void {
+	// Offsets are relative to the opcode. IP has already advanced by one.
+	const target = ctx.IP - 1 + offset;
+	// An active definition ends just after ENDF. Jumping past it would
+	// skip the return to the caller even if still inside the font program.
+	if (
+		ctx.callStackTop &&
+		target >= ctx.callStack[ctx.callStackTop - 1]!.def.end
+	) {
+		ctx.error = "Jump past ENDF";
+		return;
+	}
+	ctx.IP = target;
+}
+
 /** JMPR - Jump relative */
 export function JMPR(ctx: ExecContext): void {
 	const offset = ctx.stack[--ctx.stackTop];
@@ -112,9 +127,7 @@ export function JMPR(ctx: ExecContext): void {
 		ctx.stackTop++;
 		return;
 	}
-	// Jump is relative to the current instruction address.
-	// IP is already advanced by one, so subtract 1 to match TT semantics.
-	ctx.IP += offset - 1;
+	jump(ctx, offset);
 }
 
 /** JROT - Jump relative on true */
@@ -127,9 +140,7 @@ export function JROT(ctx: ExecContext): void {
 		return;
 	}
 
-	if (condition) {
-		ctx.IP += offset - 1;
-	}
+	if (condition) jump(ctx, offset);
 }
 
 /** JROF - Jump relative on false */
@@ -142,9 +153,7 @@ export function JROF(ctx: ExecContext): void {
 		return;
 	}
 
-	if (!condition) {
-		ctx.IP += offset - 1;
-	}
+	if (!condition) jump(ctx, offset);
 }
 
 /** FDEF - Define function */
@@ -168,10 +177,7 @@ export function FDEF(ctx: ExecContext): void {
 		ctx.error = `FDEF: too many function definitions`;
 		return;
 	}
-	def.id = funcNum;
-	def.start = ctx.IP;
-	def.active = true;
-	def.range = ctx.currentRange;
+	const start = ctx.IP;
 
 	// Skip to ENDF
 	while (ctx.IP < ctx.codeSize) {
@@ -180,6 +186,10 @@ export function FDEF(ctx: ExecContext): void {
 
 		if (opcode === 0x2d) {
 			// ENDF
+			def.id = funcNum;
+			def.start = start;
+			def.active = true;
+			def.range = ctx.currentRange;
 			def.end = ctx.IP;
 			return;
 		}
@@ -340,20 +350,22 @@ export function IDEF(ctx: ExecContext): void {
 		return;
 	}
 
-	if (opcode < 0 || opcode >= ctx.maxIDefs) {
+	if (opcode < 0 || opcode > 0xff) {
 		ctx.error = `IDEF: invalid opcode ${opcode}`;
 		return;
 	}
 
-	const def = ctx.IDefs[opcode];
+	// maxIDefs counts definitions, not the largest legal opcode.
+	const def =
+		ctx.IDefs.find((entry) => entry?.active && entry.opcode === opcode) ??
+		(opcode < ctx.IDefs.length && !ctx.IDefs[opcode]?.active
+			? ctx.IDefs[opcode]
+			: ctx.IDefs.find((entry) => entry && !entry.active));
 	if (!def) {
 		ctx.error = `IDEF: no slot for opcode ${opcode}`;
 		return;
 	}
-	def.opcode = opcode;
-	def.start = ctx.IP;
-	def.active = true;
-	def.range = ctx.currentRange;
+	const start = ctx.IP;
 
 	// Skip to ENDF
 	while (ctx.IP < ctx.codeSize) {
@@ -362,6 +374,10 @@ export function IDEF(ctx: ExecContext): void {
 
 		if (op === 0x2d) {
 			// ENDF
+			def.opcode = opcode;
+			def.start = start;
+			def.active = true;
+			def.range = ctx.currentRange;
 			def.end = ctx.IP;
 			return;
 		}

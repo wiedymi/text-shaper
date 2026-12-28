@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { ref, computed, watch, onMounted, nextTick } from 'vue'
+import { parseHexColor } from './preview-color.ts'
 
 const props = defineProps<{
 	font: any
@@ -16,6 +17,13 @@ const blurRadius = ref(4)
 const blurRadiusY = ref(4)
 const blurType = ref<'gaussian' | 'box' | 'cascade' | 'adaptive'>('gaussian')
 const asymmetricBlur = ref(false)
+
+const supportsAsymmetricBlur = computed(() => blurType.value === 'cascade' || blurType.value === 'adaptive')
+const usesAsymmetricBlur = computed(() => supportsAsymmetricBlur.value && asymmetricBlur.value)
+const blurName = computed(() => blurType.value.charAt(0).toUpperCase() + blurType.value.slice(1))
+const blurRadiusLabel = computed(() =>
+	usesAsymmetricBlur.value ? `${blurRadius.value} × ${blurRadiusY.value}` : String(blurRadius.value)
+)
 
 // Gradient controls
 const gradientType = ref<'linear' | 'radial'>('linear')
@@ -41,14 +49,6 @@ const colorPresets = [
 	{ name: 'Black → White', start: '#000000', end: '#ffffff' },
 ]
 
-// Parse hex color to RGBA tuple
-function parseColor(hex: string): [number, number, number, number] {
-	const r = parseInt(hex.slice(1, 3), 16)
-	const g = parseInt(hex.slice(3, 5), 16)
-	const b = parseInt(hex.slice(5, 7), 16)
-	return [r, g, b, 255]
-}
-
 async function renderEffect() {
 	if (!props.font || !canvas.value) {
 		bitmapInfo.value = null
@@ -60,6 +60,7 @@ async function renderEffect() {
 	try {
 		const {
 			rasterizeGlyph,
+			BitmapBuilder,
 			getGlyphPath,
 			blurBitmap,
 			copyBitmap,
@@ -70,7 +71,11 @@ async function renderEffect() {
 			adaptiveBlur,
 		} = await import('text-shaper')
 
-		const codepoint = character.value.codePointAt(0) || 0
+		const codepoint = character.value.codePointAt(0)
+		if (codepoint === undefined) {
+			bitmapInfo.value = null
+			return
+		}
 		const glyphId = props.font.glyphId(codepoint)
 
 		if (glyphId === 0 && codepoint !== 0) {
@@ -82,6 +87,8 @@ async function renderEffect() {
 		let bitmap: any
 		let bearingX = 0
 		let bearingY = 0
+		const radiusX = blurRadius.value
+		const radiusY = usesAsymmetricBlur.value ? blurRadiusY.value : radiusX
 
 		if (effectType.value === 'blur') {
 			// Rasterize normally, then blur
@@ -100,18 +107,17 @@ async function renderEffect() {
 			bearingX = result.bearingX
 			bearingY = result.bearingY
 
-			// Copy and blur based on type
-			const copy = copyBitmap(result.bitmap)
-			const radiusX = blurRadius.value
-			const radiusY = asymmetricBlur.value ? blurRadiusY.value : blurRadius.value
-
-			if (blurType.value === 'cascade') {
-				bitmap = cascadeBlur(copy, radiusX, radiusY)
-			} else if (blurType.value === 'adaptive') {
-				bitmap = adaptiveBlur(copy, radiusX, radiusY)
+			if (supportsAsymmetricBlur.value) {
+				const glyph = BitmapBuilder.adoptRasterizedGlyph(result)
+				const blurred = blurType.value === 'cascade'
+					? glyph.cascadeBlur(radiusX, radiusY)
+					: glyph.adaptiveBlur(radiusX, radiusY)
+				const rendered = blurred.intoRasterizedGlyph()
+				bitmap = rendered.bitmap
+				bearingX = rendered.bearingX
+				bearingY = rendered.bearingY
 			} else {
-				// gaussian or box - use blurBitmap (doesn't support asymmetric)
-				bitmap = blurBitmap(copy, blurRadius.value, blurType.value === 'gaussian')
+				bitmap = blurBitmap(copyBitmap(result.bitmap), radiusX, blurType.value === 'gaussian')
 			}
 
 		} else if (effectType.value === 'gradient') {
@@ -146,8 +152,8 @@ async function renderEffect() {
 			bearingY = Math.ceil(scaledMaxY) + padding
 
 			// Build gradient based on type (in pixel coordinates)
-			const startC = parseColor(startColor.value)
-			const endC = parseColor(endColor.value)
+			const startC = parseHexColor(startColor.value)
+			const endC = parseHexColor(endColor.value)
 
 			let gradient: any
 			if (gradientType.value === 'linear') {
@@ -229,8 +235,8 @@ async function renderEffect() {
 			bearingX = Math.floor(scaledMinX) - padding
 			bearingY = Math.ceil(scaledMaxY) + padding
 
-			const startC = parseColor(startColor.value)
-			const endC = parseColor(endColor.value)
+			const startC = parseHexColor(startColor.value)
+			const endC = parseHexColor(endColor.value)
 
 			let gradient: any
 			if (gradientType.value === 'linear') {
@@ -282,9 +288,6 @@ async function renderEffect() {
 
 			// Blur the gradient bitmap
 			const copy = copyBitmap(gradientBitmap)
-			const radiusX = blurRadius.value
-			const radiusY = asymmetricBlur.value ? blurRadiusY.value : blurRadius.value
-
 			if (blurType.value === 'cascade') {
 				bitmap = cascadeBlur(copy, radiusX, radiusY)
 			} else if (blurType.value === 'adaptive') {
@@ -461,24 +464,25 @@ function applyColorPreset(preset: { start: string; end: string }) {
 				</div>
 
 				<div class="input-row">
-					<label>Blur Radius{{ asymmetricBlur ? ' X' : '' }}: {{ blurRadius }}</label>
+					<label>Blur Radius{{ usesAsymmetricBlur ? ' X' : '' }}: {{ blurRadius }}</label>
 					<input v-model.number="blurRadius" type="range" min="0" max="50" step="0.5" />
 				</div>
 
-				<div v-if="blurType === 'cascade' || blurType === 'adaptive'" class="input-row">
+				<div v-if="supportsAsymmetricBlur" class="input-row">
 					<label class="checkbox-label">
 						<input type="checkbox" v-model="asymmetricBlur" />
 						Asymmetric (separate X/Y radii)
 					</label>
 				</div>
 
-				<div v-if="asymmetricBlur && (blurType === 'cascade' || blurType === 'adaptive')" class="input-row">
+				<div v-if="usesAsymmetricBlur" class="input-row">
 					<label>Blur Radius Y: {{ blurRadiusY }}</label>
 					<input v-model.number="blurRadiusY" type="range" min="0" max="50" step="0.5" />
 				</div>
 
 				<div class="blur-info">
-					<p v-if="blurType === 'gaussian'">Standard Gaussian blur - high quality, O(n) per pixel.</p>
+					<p v-if="effectType === 'both' && supportsAsymmetricBlur">Gradient bitmaps use Gaussian blur.</p>
+					<p v-else-if="blurType === 'gaussian'">Standard Gaussian blur - high quality, O(n) per pixel.</p>
 					<p v-else-if="blurType === 'box'">Box blur - fast, uniform kernel.</p>
 					<p v-else-if="blurType === 'cascade'">Cascade blur - O(1) per pixel using pyramid scaling. Best for large radii.</p>
 					<p v-else-if="blurType === 'adaptive'">Adaptive - uses Gaussian for small radii, Cascade for large.</p>
@@ -554,7 +558,7 @@ function applyColorPreset(preset: { start: string; end: string }) {
 		<template v-else>
 			<div v-if="error" class="error">{{ error }}</div>
 
-			<div class="preview-section">
+			<div v-show="character && !error" class="preview-section">
 				<label>Effect Preview</label>
 				<div class="canvas-container">
 					<canvas ref="canvas"></canvas>
@@ -577,8 +581,7 @@ function applyColorPreset(preset: { start: string; end: string }) {
 
 				<div v-if="bitmapInfo" class="effect-info">
 					<p v-if="effectType === 'blur'">
-						<strong>Blur:</strong> {{ blurType === 'gaussian' ? 'Gaussian' : 'Box' }} blur with radius {{ blurRadius }}.
-						Gaussian blur produces smoother results but is computationally more expensive.
+						<strong>Blur:</strong> {{ blurName }} blur with radius {{ blurRadiusLabel }}.
 					</p>
 					<p v-else-if="effectType === 'gradient'">
 						<strong>Gradient:</strong> {{ gradientType === 'linear' ? 'Linear' : 'Radial' }} gradient from
@@ -588,7 +591,7 @@ function applyColorPreset(preset: { start: string; end: string }) {
 					</p>
 					<p v-else>
 						<strong>Combined:</strong> {{ gradientType === 'linear' ? 'Linear' : 'Radial' }} gradient with
-						{{ blurType === 'gaussian' ? 'Gaussian' : 'Box' }} blur (radius {{ blurRadius }}).
+						{{ blurName }} blur (radius {{ blurRadiusLabel }}).
 					</p>
 				</div>
 			</div>

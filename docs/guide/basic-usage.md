@@ -164,15 +164,18 @@ const widthPixels = (totalWidth * pixelSize) / font.unitsPerEm;
 
 ### Mapping Glyphs to Characters
 
-Use the cluster index to map glyphs back to character positions:
+The default cluster indices count Unicode code points from zero. Use each
+index to find the source code point at the start of the glyph's cluster.
+Several code points can share one cluster.
 
 ```typescript
-const result = shape(font, buffer);
-const text = "Hello";
+const text = "A😀B";
+const result = shape(font, new UnicodeBuffer().addStr(text));
+const characters = Array.from(text);
 
 for (let i = 0; i < result.length; i++) {
 	const cluster = result.infos[i].cluster;
-	const char = text[cluster];
+	const char = characters[cluster];
 	console.log(`Glyph ${i} corresponds to character '${char}' at position ${cluster}`);
 }
 ```

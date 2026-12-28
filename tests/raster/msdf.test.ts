@@ -18,7 +18,66 @@ import {
 	flattenEdge,
 	median,
 } from "../../src/raster/msdf.ts";
+import { renderSdf } from "../../src/raster/sdf.ts";
 import { PixelMode } from "../../src/raster/types.ts";
+
+for (const [p0, p1] of [
+	[{ x: -1.5, y: -1.5 }, { x: 0.5 + Number.EPSILON, y: 0.5 + Number.EPSILON }],
+	[{ x: -2.5, y: -8.5 }, { x: 0.5 + 2 ** -51, y: 0.5 + 3 * 2 ** -51 }],
+] as const) {
+	test(`distance fields keep an exact edge just before the endpoint at ${p1.x}, ${p1.y}`, () => {
+		const path: GlyphPath = {
+			commands: [
+				{ type: "M", ...p0 },
+				{ type: "L", ...p1 },
+				{ type: "L", x: p1.x, y: p1.y + 6 },
+				{ type: "Z" },
+			],
+			bounds: null,
+		};
+		const options = { width: 1, height: 1, scale: 1, spread: 1e-17 };
+		expect(signedDistanceToLine(0.5, 0.5, p0, p1).distance).toBe(0);
+		expect(signedDistanceToLine(0.5, 0.5, p1, p0).distance).toBe(0);
+		expect(renderSdf(path, options).buffer[0]).toBe(128);
+		const [r, g, b] = renderMsdf(path, options).buffer;
+		expect(median(r!, g!, b!)).toBe(128);
+	});
+}
+
+test("the signed distance stays accurate far from a short segment", () => {
+	const p0 = { x: 0, y: 0 };
+	const p1 = { x: 1, y: 1 };
+	const offset = 1.8e15;
+	const px = 0.5 - offset;
+	const py = 0.5 + offset;
+	const expected = offset * Math.SQRT2;
+	expect(signedDistanceToLine(px, py, p0, p1).distance / expected).toBeCloseTo(1, 12);
+	expect(signedDistanceToLine(px, py, p1, p0).distance / expected).toBeCloseTo(-1, 12);
+});
+
+test("distance fields retain a tiny nonzero offset from a diagonal edge", () => {
+	const e = Number.EPSILON;
+	const p0 = { x: 0.25 - 3 * e, y: -0.25 - 3 * e };
+	const p1 = { x: 0.875 + 2 * e, y: 1.625 - 2 * e };
+	const exactArea = -e / 4 + 12 * e * e;
+	const expected = exactArea / Math.hypot(p1.x - p0.x, p1.y - p0.y);
+	const path: GlyphPath = {
+		commands: [
+			{ type: "M", ...p0 },
+			{ type: "L", ...p1 },
+			{ type: "L", x: p1.x, y: p1.y + 6 },
+			{ type: "Z" },
+		],
+		bounds: null,
+	};
+	const options = { width: 1, height: 1, scale: 1, spread: -2 * expected };
+
+	expect(signedDistanceToLine(0.5, 0.5, p0, p1).distance / expected)
+		.toBeCloseTo(1, 12);
+	expect(renderSdf(path, options).buffer[0]).toBe(64);
+	const [r, g, b] = renderMsdf(path, options).buffer;
+	expect(median(r!, g!, b!)).toBe(64);
+});
 
 describe("MSDF utilities", () => {
 	describe("median", () => {
@@ -825,22 +884,13 @@ describe("MSDF Atlas", () => {
 
 	test("glyph with no path is skipped", async () => {
 		const font = await Font.fromFile(fontPath);
-
-		// Space character (32) typically has no path
-		const spaceGlyphId = font.glyphId(32);
-		const aGlyphId = font.glyphId(65);
-
-		const glyphIds: number[] = [];
-		if (spaceGlyphId !== undefined) glyphIds.push(spaceGlyphId);
-		if (aGlyphId !== undefined) glyphIds.push(aGlyphId);
-
-		const atlas = buildMsdfAtlas(font, glyphIds, {
+		const aGlyphId = font.glyphId(65)!;
+		const atlas = buildMsdfAtlas(font, [font.numGlyphs, aGlyphId], {
 			fontSize: 32,
 			spread: 4,
 		});
 
-		// Space may or may not be included, but should not crash
-		expect(atlas.bitmap).toBeDefined();
+		expect([...atlas.glyphs.keys()]).toEqual([aGlyphId]);
 	});
 });
 

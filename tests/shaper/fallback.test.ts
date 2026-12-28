@@ -175,8 +175,13 @@ describe("fallback shaping", () => {
 			const positions = [makePos(), makePos()];
 			applyFallbackMarkPositioning(font, infos, positions);
 			expect(positions[1]!.xAdvance).toBe(0);
-			// Hebrew below vowel
-			expect(positions[1]!.yOffset).toBeLessThan(0);
+			// The vowel can already be below the baseline in the font.
+			const base = font.getGlyphBounds(infos[0]!.glyphId)!;
+			const vowel = font.getGlyphBounds(infos[1]!.glyphId)!;
+			const naturalGap = base.yMin - vowel.yMax;
+			expect(naturalGap - positions[1]!.yOffset).toBe(
+				Math.max(naturalGap, Math.trunc(font.unitsPerEm / 16)),
+			);
 		});
 
 		test("positions Arabic mark (ccc 27-33)", () => {
@@ -187,8 +192,14 @@ describe("fallback shaping", () => {
 			const positions = [makePos(), makePos()];
 			applyFallbackMarkPositioning(font, infos, positions);
 			expect(positions[1]!.xAdvance).toBe(0);
-			// Arabic above mark
-			expect(positions[1]!.yOffset).toBeGreaterThan(0);
+			// A high fatha can move down and still clear the base.
+			const base = font.getGlyphBounds(infos[0]!.glyphId)!;
+			const fatha = font.getGlyphBounds(infos[1]!.glyphId)!;
+			const gap = fatha.yMin + positions[1]!.yOffset - base.yMax;
+			expect(gap).toBeGreaterThanOrEqual(font.unitsPerEm / 16);
+			expect(gap).toBeLessThanOrEqual(
+				Math.max(font.unitsPerEm / 16, fatha.yMin - base.yMax),
+			);
 		});
 
 		test("positions Arabic kasra (ccc 29 - below)", () => {

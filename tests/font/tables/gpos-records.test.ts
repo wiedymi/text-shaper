@@ -698,3 +698,142 @@ test("simple attachment anchors preserve signed limits and respect the table bou
 	expect(() => short.baseArray).toThrow();
 	expect(short.markArray.markRecords[0]!.markAnchor.xCoordinate).toBe(-32768);
 });
+
+for (const state of ["frozen", "sealed"] as const) {
+	test(`${state} empty class pair rows preserve shallow edit semantics`, () => {
+		const lookup = __testing.parseGposLookup(words([
+			2, 0, 1, 8, 2, 16, 0, 0, 0, 0, 1, 1, 1, 1, 5,
+		]));
+		if (lookup?.type !== GposLookupType.Pair) throw new Error("expected pairs");
+		const table = lookup.subtables[0];
+		if (table?.format !== 2) throw new Error("expected class pairs");
+		const row = table.class1Records[0]!;
+		if (state === "frozen") Object.freeze(row);
+		else Object.seal(row);
+
+		const cells = row.class2Records;
+		expect(cells).toHaveLength(1);
+		const replacement = [{ value1: { xAdvance: 12 }, value2: {} }];
+		if (state === "frozen") {
+			expect(() => {
+				row.class2Records = replacement;
+			}).toThrow(TypeError);
+			expect(row.class2Records).toBe(cells);
+			cells[0]!.value1.xAdvance = 19;
+			expect(getKerning(lookup, 5, 7)?.xAdvance1).toBe(19);
+		} else {
+			row.class2Records = replacement;
+			expect(row.class2Records).toBe(replacement);
+			expect(getKerning(lookup, 5, 7)?.xAdvance1).toBe(12);
+		}
+	});
+}
+
+for (const [label, body, key] of [
+	["explicit", [1, 12, 4, 0, 1, 18, 1, 1, 5, 1, 6, -19], "pairSets"],
+	["class", [2, 18, 4, 0, 0, 0, 1, 1, -19, 1, 1, 5], "class1Records"],
+] as const) {
+	test(`a derived receiver cannot replace frozen ${label} pair records`, () => {
+		const lookup = __testing.parseGposLookup(words([2, 0, 1, 8, ...body]));
+		if (lookup?.type !== GposLookupType.Pair) throw new Error("expected pairs");
+		const table = Object.freeze(lookup.subtables[0]!);
+		const receiver = Object.seal(Object.assign(Object.create(table), { local: 0 }));
+		expect(Object.isFrozen(receiver)).toBe(false);
+		expect(getKerning(lookup, 5, 6)?.xAdvance1).toBe(-19);
+		expect(() => Reflect.set(receiver, key, [])).toThrow(TypeError);
+		expect(getKerning(lookup, 5, 6)?.xAdvance1).toBe(-19);
+		expect(Reflect.get(receiver, key)).toBe(Reflect.get(table, key));
+	});
+}
+
+test("a derived receiver can first read frozen explicit pair records", () => {
+	const lookup = __testing.parseGposLookup(
+		words([2, 0, 1, 8, 1, 12, 4, 0, 1, 18, 1, 1, 5, 1, 6, -19]),
+	);
+	if (lookup?.type !== GposLookupType.Pair) throw new Error("expected pairs");
+	const table = lookup.subtables[0];
+	if (table?.format !== 1) throw new Error("expected explicit pairs");
+	Object.freeze(table);
+	const receiver: typeof table = Object.create(table);
+	const records = receiver.pairSets;
+	expect(records).toBe(table.pairSets);
+	expect(Object.hasOwn(receiver, "pairSets")).toBe(false);
+	expect(records[0]!.pairValueRecords[0]!.value1.xAdvance).toBe(-19);
+	expect(() => {
+		receiver.pairSets = [];
+	}).toThrow(TypeError);
+	records[0]!.pairValueRecords[0]!.value1.xAdvance = 31;
+	expect(getKerning(lookup, 5, 6)?.xAdvance1).toBe(31);
+});
+
+const markWords = [
+	1, 12, 18, 1, 24, 36, 1, 1, 5, 1, 1, 6, 1, 0, 6, 1, 10, -10, 1, 4, 1,
+	25, -25,
+];
+const markLigatureWords = [...markWords.slice(0, 18), 1, 4, ...markWords.slice(18)];
+for (const [table, key] of [
+	[parseMarkBasePos(words(markWords), [0])[0]!, "baseArray"],
+	[parseMarkMarkPos(words(markWords), [0])[0]!, "mark2Array"],
+	[parseMarkLigaturePos(words(markLigatureWords), [0])[0]!, "ligatureArray"],
+] as const) {
+	test(`a derived receiver can first read frozen ${key} records`, () => {
+		const receiver = Object.create(Object.freeze(table));
+		const rows = Reflect.get(receiver, key);
+		expect(rows).toHaveLength(1);
+		expect(rows).toBe(Reflect.get(table, key));
+		expect(Object.hasOwn(receiver, key)).toBe(false);
+		expect(() => Reflect.set(receiver, key, [])).toThrow(TypeError);
+	});
+}
+
+for (const [label, body, initial] of [
+	["packed", [2, 18, 4, 0, 0, 0, 1, 1, -19, 1, 1, 5], -19],
+	["empty", [2, 16, 0, 0, 0, 0, 1, 1, 1, 1, 5], 0],
+] as const) {
+	test(`derived ${label} class pair replacements stay local`, () => {
+		const lookup = __testing.parseGposLookup(words([2, 0, 1, 8, ...body]));
+		if (lookup?.type !== GposLookupType.Pair) throw new Error("expected pairs");
+		const table = lookup.subtables[0];
+		if (table?.format !== 2) throw new Error("expected class pairs");
+		Object.seal(table);
+		const receiver: typeof table = Object.create(table);
+		const derived = { ...lookup, subtables: [receiver] };
+		const records = [
+			{ class2Records: [{ value1: { xAdvance: 31 }, value2: {} }] },
+		];
+		expect(getKerning(lookup, 5, 6)?.xAdvance1).toBe(initial);
+		expect(getKerning(derived, 5, 6)?.xAdvance1).toBe(initial);
+
+		receiver.class1Records = records;
+		expect(getKerning(lookup, 5, 6)?.xAdvance1).toBe(initial);
+		expect(getKerning(derived, 5, 6)?.xAdvance1).toBe(31);
+		expect(Object.getOwnPropertyDescriptor(receiver, "class1Records")).toEqual({
+			value: records,
+			enumerable: true,
+			configurable: true,
+			writable: true,
+		});
+		expect(receiver.class1Records).toBe(records);
+		const sealed = Object.seal(
+			Object.assign(Object.create(table), { local: 0 }),
+		);
+		expect(() => Reflect.set(sealed, "class1Records", records)).toThrow(
+			TypeError,
+		);
+		const original = table.class1Records;
+		const warm: typeof table = Object.create(table);
+		expect(warm.class1Records).toBe(original);
+		warm.class1Records = [];
+		expect(getKerning({ ...lookup, subtables: [warm] }, 5, 6)).toBeNull();
+		expect(getKerning(lookup, 5, 6)?.xAdvance1).toBe(initial);
+		const inherited: typeof table = Object.create(receiver);
+		records[0]!.class2Records[0]!.value1.xAdvance = 27;
+		expect(
+			getKerning({ ...lookup, subtables: [inherited] }, 5, 6)?.xAdvance1,
+		).toBe(27);
+		table.class1Records = [];
+		expect(getKerning(lookup, 5, 6)).toBeNull();
+		table.class1Records = original;
+		expect(getKerning(lookup, 5, 6)?.xAdvance1).toBe(initial);
+	});
+}

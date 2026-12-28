@@ -6,17 +6,24 @@
 
 import { type F26Dot6, type GraphicsState, RoundMode } from "./types.ts";
 
+function roundMagnitude(
+	distance: F26Dot6,
+	offset: F26Dot6,
+	period: F26Dot6,
+	phase = 0,
+): F26Dot6 {
+	// The magnitude of the smallest signed 26.6 value exceeds int32.
+	const steps = Math.floor((Math.abs(distance) + offset) / period);
+	if (steps < 0) return distance < 0 && phase !== 0 ? -phase : phase;
+	const value = steps * period + phase;
+	return distance < 0 ? -value : value;
+}
+
 /**
  * Round to grid (nearest integer pixel)
  */
 export function roundToGrid(distance: F26Dot6, compensation: F26Dot6): F26Dot6 {
-	if (distance >= 0) {
-		const val = (distance + compensation + 32) & -64;
-		return val < 0 ? 0 : val;
-	} else {
-		const val = -((-distance + compensation + 32) & -64);
-		return val > 0 ? 0 : val;
-	}
+	return roundMagnitude(distance, compensation + 32, 64);
 }
 
 /**
@@ -26,13 +33,7 @@ export function roundToHalfGrid(
 	distance: F26Dot6,
 	compensation: F26Dot6,
 ): F26Dot6 {
-	if (distance >= 0) {
-		const val = ((distance + compensation) & -64) + 32;
-		return val < 0 ? 32 : val;
-	} else {
-		const val = -(((-distance + compensation) & -64) + 32);
-		return val > 0 ? -32 : val;
-	}
+	return roundMagnitude(distance, compensation, 64, 32);
 }
 
 /**
@@ -42,13 +43,7 @@ export function roundToDoubleGrid(
 	distance: F26Dot6,
 	compensation: F26Dot6,
 ): F26Dot6 {
-	if (distance >= 0) {
-		const val = (distance + compensation + 16) & -32;
-		return val < 0 ? 0 : val;
-	} else {
-		const val = -((-distance + compensation + 16) & -32);
-		return val > 0 ? 0 : val;
-	}
+	return roundMagnitude(distance, compensation + 16, 32);
 }
 
 /**
@@ -58,13 +53,7 @@ export function roundDownToGrid(
 	distance: F26Dot6,
 	compensation: F26Dot6,
 ): F26Dot6 {
-	if (distance >= 0) {
-		const val = (distance + compensation) & -64;
-		return val < 0 ? 0 : val;
-	} else {
-		const val = -((-distance + compensation) & -64);
-		return val > 0 ? 0 : val;
-	}
+	return roundMagnitude(distance, compensation, 64);
 }
 
 /**
@@ -74,13 +63,7 @@ export function roundUpToGrid(
 	distance: F26Dot6,
 	compensation: F26Dot6,
 ): F26Dot6 {
-	if (distance >= 0) {
-		const val = (distance + compensation + 63) & -64;
-		return val < 0 ? 0 : val;
-	} else {
-		const val = -((-distance + compensation + 63) & -64);
-		return val > 0 ? 0 : val;
-	}
+	return roundMagnitude(distance, compensation + 63, 64);
 }
 
 /**
@@ -100,13 +83,11 @@ export function roundSuper(
 ): F26Dot6 {
 	const { period, phase, threshold } = GS;
 
-	if (distance >= 0) {
-		const val = (distance + threshold - phase + compensation) & -period;
-		return val + phase;
-	} else {
-		const val = (-distance + threshold - phase + compensation) & -period;
-		return -(val + phase);
-	}
+	const steps = Math.floor(
+		(Math.abs(distance) + threshold - phase + compensation) / period,
+	);
+	const value = Math.max(0, steps) * period + phase;
+	return distance < 0 ? -value : value;
 }
 
 /**
@@ -117,18 +98,14 @@ export function roundSuper45(
 	compensation: F26Dot6,
 	GS: GraphicsState,
 ): F26Dot6 {
-	// Same as super rounding but with 45-degree adjusted period
-	// Period is multiplied by sqrt(2)/2 ≈ 0.707
+	// A diagonal grid period is not a power of two. A bitmask would
+	// round to unrelated coordinates instead of multiples of the period.
 	const { period, phase, threshold } = GS;
-	const period45 = Math.round((period * 46) / 64); // sqrt(2)/2 ≈ 46/64
-
-	if (distance >= 0) {
-		const val = (distance + threshold - phase + compensation) & -period45;
-		return val + phase;
-	} else {
-		const val = (-distance + threshold - phase + compensation) & -period45;
-		return -(val + phase);
-	}
+	const steps = Math.trunc(
+		(Math.abs(distance) + threshold - phase + compensation) / period,
+	);
+	const value = Math.max(0, steps) * period + phase;
+	return distance < 0 ? -value : value;
 }
 
 /**
@@ -164,46 +141,23 @@ export function round(
 /**
  * Parse SROUND/S45ROUND selector byte
  */
-export function parseSuperRound(selector: number, GS: GraphicsState): void {
-	// Period selection (bits 6-7)
-	switch ((selector >> 6) & 0x03) {
-		case 0:
-			GS.period = 32; // 1/2 pixel
-			break;
-		case 1:
-			GS.period = 64; // 1 pixel
-			break;
-		case 2:
-			GS.period = 128; // 2 pixels
-			break;
-		default:
-			// Reserved
-			GS.period = 64;
-	}
-
-	// Phase selection (bits 4-5)
-	switch ((selector >> 4) & 0x03) {
-		case 0:
-			GS.phase = 0;
-			break;
-		case 1:
-			GS.phase = GS.period >> 2; // period/4
-			break;
-		case 2:
-			GS.phase = GS.period >> 1; // period/2
-			break;
-		case 3:
-			GS.phase = (GS.period * 3) >> 2; // 3*period/4
-			break;
-	}
-
-	// Threshold selection (bits 0-3)
-	const thresholdBits = selector & 0x0f;
-	if (thresholdBits === 0) {
-		GS.threshold = GS.period - 1;
-	} else {
-		GS.threshold = ((thresholdBits - 4) * GS.period) >> 3;
-	}
+export function parseSuperRound(
+	selector: number,
+	GS: GraphicsState,
+	diagonal = false,
+): void {
+	// Select period, phase and threshold in 2.14 before converting to 26.6.
+	const grid = diagonal ? 0x2d41 : 0x4000;
+	const mode = (selector >> 6) & 3;
+	const period = mode === 0 ? grid >> 1 : mode === 2 ? grid * 2 : grid;
+	const phase = ((selector >> 4) & 3) * period;
+	const threshold = selector & 15;
+	GS.period = period >> 8;
+	GS.phase = phase >> 10;
+	GS.threshold =
+		(threshold === 0
+			? period - 1
+			: Math.trunc(((threshold - 4) * period) / 8)) >> 8;
 }
 
 /**

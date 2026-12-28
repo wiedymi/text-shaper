@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { usesUSE } from "../../src/shaper/complex/use.ts";
 import {
 	Script,
 	getScript,
@@ -332,6 +333,19 @@ describe("unicode script detection", () => {
 	});
 
 	describe("isComplexScript", () => {
+		test("recognizes scripts routed to the Universal Shaping Engine", () => {
+			expect(isComplexScript(detectScript("\u{1140e}\u{11436}"))).toBe(true);
+			expect(isComplexScript(detectScript("\u1c00\u1c24\u1c28"))).toBe(true);
+			for (const script of Object.values(Script)) {
+				if (usesUSE(getScriptTag(script))) expect(isComplexScript(script)).toBe(true);
+			}
+		});
+
+		test("recognizes Mandaic and Phags-pa joining", () => {
+			expect(isComplexScript(Script.Mandaic)).toBe(true);
+			expect(isComplexScript(Script.PhagsPa)).toBe(true);
+		});
+
 		test("Arabic is complex", () => {
 			expect(isComplexScript(Script.Arabic)).toBe(true);
 		});

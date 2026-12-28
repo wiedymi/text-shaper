@@ -243,6 +243,28 @@ describe("vhea table", () => {
 			expect(vhea.numberOfVMetrics).toBe(200);
 		});
 
+		test("decodes the packed OpenType vhea version 1.1", () => {
+			const prefix = 5;
+			const view = new DataView(new ArrayBuffer(prefix + 36));
+			view.setUint32(prefix, 0x00011000);
+			view.setInt16(prefix + 4, 500);
+			view.setInt16(prefix + 6, -500);
+			view.setInt16(prefix + 8, 100);
+			view.setUint16(prefix + 20, 1);
+			view.setUint16(prefix + 34, 3);
+			const reader = new Reader(view);
+			reader.seek(prefix);
+
+			const vhea = parseVhea(reader);
+
+			expect(vhea.version).toEqual({ major: 1, minor: 1 });
+			expect([vhea.ascender, vhea.descender, vhea.lineGap]).toEqual([
+				500, -500, 100,
+			]);
+			expect(vhea.numberOfVMetrics).toBe(3);
+			expect(reader.offset).toBe(prefix + 36);
+		});
+
 		test("handles negative bearing values", () => {
 			const buffer = new ArrayBuffer(36);
 			const view = new DataView(buffer);

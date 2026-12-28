@@ -15,8 +15,17 @@
  */
 
 import type { Font } from "../font/font.ts";
-import type { GlyphPath } from "../render/path.ts";
-import { getGlyphPath } from "../render/path.ts";
+import { type GlyphPath, getGlyphPath, OutlineFlags } from "../render/path.ts";
+import { getRowOffset } from "./bitmap-utils.ts";
+import {
+	distanceToLine,
+	encodeDistance,
+	flattenEdge,
+	isPointEdge,
+	lineCross,
+	scanWinding,
+} from "./sdf.ts";
+import { resolveFontScale } from "./size.ts";
 import {
 	type Bitmap,
 	createBitmap,
@@ -25,7 +34,8 @@ import {
 	type MsdfAtlasOptions,
 	PixelMode,
 } from "./types.ts";
-import { resolveFontScale } from "./size.ts";
+
+export { flattenEdge };
 
 /**
  * A 2D point
@@ -120,43 +130,40 @@ export function signedDistanceToLine(
 	const dy = p1.y - p0.y;
 	const lenSq = dx * dx + dy * dy;
 
-	if (lenSq < 1e-10) {
-		// Degenerate segment
-		const dist = Math.sqrt((px - p0.x) ** 2 + (py - p0.y) ** 2);
-		return { distance: dist, t: 0 };
-	}
-
-	// Project point onto line
-	let t = ((px - p0.x) * dx + (py - p0.y) * dy) / lenSq;
-	t = Math.max(0, Math.min(1, t));
-
-	// Unsigned distance
-	const dist = Math.sqrt((px - p0.x - t * dx) ** 2 + (py - p0.y - t * dy) ** 2);
-
-	// Sign: use cross product to determine which side of line
-	// Cross product: (p1 - p0) x (point - p0) = dx * (py - p0.y) - dy * (px - p0.x)
-	const cross = dx * (py - p0.y) - dy * (px - p0.x);
-	const sign = cross >= 0 ? 1 : -1;
-
-	return { distance: sign * dist, t };
+	const t = lenSq
+		? Math.max(0, Math.min(1, ((px - p0.x) * dx + (py - p0.y) * dy) / lenSq))
+		: 0;
+	return { distance: distanceToLine(px, py, p0, p1, true), t };
 }
 
-/**
- * Compute unsigned distance from point to line segment (faster version)
- */
-function unsignedDistanceToLine(
-	px: number,
-	py: number,
-	p0: Point,
-	p1: Point,
-): number {
-	const dx = p1.x - p0.x;
-	const dy = p1.y - p0.y;
-	const lenSq = dx * dx + dy * dy;
-	if (lenSq < 1e-10) return Math.sqrt((px - p0.x) ** 2 + (py - p0.y) ** 2);
-	let t = ((px - p0.x) * dx + (py - p0.y) * dy) / lenSq;
-	t = Math.max(0, Math.min(1, t));
-	return Math.sqrt((px - p0.x - t * dx) ** 2 + (py - p0.y - t * dy) ** 2);
+// Curves with a stationary endpoint can need more than three updates even
+// when their geometry is a straight line. Stop as soon as t converges.
+const maxRefinements = 10;
+
+// A turn back along the control polygon can create several local minima.
+// Refine from both endpoints and from shorter intervals on those curves.
+const regularSeeds = [1 / 6, 2 / 6, 3 / 6, 4 / 6, 5 / 6];
+const turningSeeds = Array.from({ length: 13 }, (_, i) => i / 12);
+
+function distanceSeeds(p0: Point, p1: Point, p2: Point, p3?: Point): number[] {
+	const ax = p1.x - p0.x;
+	const ay = p1.y - p0.y;
+	const bx = p2.x - p1.x;
+	const by = p2.y - p1.y;
+	if (ax * bx + ay * by < 0) return turningSeeds;
+	if (p3) {
+		const cx = p3.x - p2.x;
+		const cy = p3.y - p2.y;
+		if (ax * cx + ay * cy < 0 || bx * cx + by * cy < 0) return turningSeeds;
+	}
+	return regularSeeds;
+}
+
+/** Follow the first nonzero direction when endpoint controls coincide. */
+function tangentControl(p: Point, near: Point, next: Point, far = next): Point {
+	if (near.x !== p.x || near.y !== p.y) return near;
+	if (next.x !== p.x || next.y !== p.y) return next;
+	return far;
 }
 
 /**
@@ -183,12 +190,10 @@ export function signedDistanceToQuadratic(
 	);
 	let minT = minDist === Math.sqrt((p0.x - px) ** 2 + (p0.y - py) ** 2) ? 0 : 1;
 
-	// Sample and refine with Newton-Raphson (reduced samples and iterations)
-	for (let i = 1; i < 6; i++) {
-		let t = i / 6;
-
+	// Sample and refine with Newton-Raphson
+	for (let t of distanceSeeds(p0, p1, p2)) {
 		// Newton-Raphson iterations
-		for (let iter = 0; iter < 3; iter++) {
+		for (let iter = 0; iter < maxRefinements; iter++) {
 			const ti = 1 - t;
 
 			// B(t)
@@ -207,9 +212,11 @@ export function signedDistanceToQuadratic(
 			// f'(t) = B'(t) · B'(t) + (B(t) - P) · B''(t)
 			const df = dx * dx + dy * dy + vx * 2 * ax + vy * 2 * ay;
 
-			if (Math.abs(df) < 1e-10) break;
+			if (df === 0) break;
 
+			const previous = t;
 			t = Math.max(0, Math.min(1, t - f / df));
+			if (Math.abs(t - previous) < 1e-7) break;
 		}
 
 		// Evaluate distance at this t
@@ -226,8 +233,12 @@ export function signedDistanceToQuadratic(
 
 	// Compute sign using the tangent at closest point
 	const ti = 1 - minT;
-	const tangentX = 2 * (ti * (p1.x - p0.x) + minT * (p2.x - p1.x));
-	const tangentY = 2 * (ti * (p1.y - p0.y) + minT * (p2.y - p1.y));
+	let tangentX = 2 * (ti * (p1.x - p0.x) + minT * (p2.x - p1.x));
+	let tangentY = 2 * (ti * (p1.y - p0.y) + minT * (p2.y - p1.y));
+	if (!tangentX && !tangentY && (minT === 0 || minT === 1)) {
+		tangentX = p2.x - p0.x;
+		tangentY = p2.y - p0.y;
+	}
 
 	const bx_t = ti * ti * p0.x + 2 * ti * minT * p1.x + minT * minT * p2.x;
 	const by_t = ti * ti * p0.y + 2 * ti * minT * p1.y + minT * minT * p2.y;
@@ -257,9 +268,8 @@ function unsignedDistanceToQuadratic(
 		Math.sqrt((p2.x - px) ** 2 + (p2.y - py) ** 2),
 	);
 
-	for (let i = 1; i < 6; i++) {
-		let t = i / 6;
-		for (let iter = 0; iter < 3; iter++) {
+	for (let t of distanceSeeds(p0, p1, p2)) {
+		for (let iter = 0; iter < maxRefinements; iter++) {
 			const ti = 1 - t;
 			const bx = ti * ti * p0.x + 2 * ti * t * p1.x + t * t * p2.x;
 			const by = ti * ti * p0.y + 2 * ti * t * p1.y + t * t * p2.y;
@@ -268,8 +278,10 @@ function unsignedDistanceToQuadratic(
 			const vx = bx - px;
 			const vy = by - py;
 			const df = dx * dx + dy * dy + vx * 2 * ax + vy * 2 * ay;
-			if (Math.abs(df) < 1e-10) break;
+			if (df === 0) break;
+			const previous = t;
 			t = Math.max(0, Math.min(1, t - (vx * dx + vy * dy) / df));
+			if (Math.abs(t - previous) < 1e-7) break;
 		}
 		const ti = 1 - t;
 		const dist = Math.sqrt(
@@ -301,12 +313,10 @@ export function signedDistanceToCubic(
 	);
 	let minT = minDist === Math.sqrt((p0.x - px) ** 2 + (p0.y - py) ** 2) ? 0 : 1;
 
-	// Sample and refine with Newton-Raphson (reduced samples and iterations)
-	for (let i = 1; i < 6; i++) {
-		let t = i / 6;
-
+	// Sample and refine with Newton-Raphson
+	for (let t of distanceSeeds(p0, p1, p2, p3)) {
 		// Newton-Raphson iterations
-		for (let iter = 0; iter < 3; iter++) {
+		for (let iter = 0; iter < maxRefinements; iter++) {
 			const ti = 1 - t;
 			const ti2 = ti * ti;
 			const ti3 = ti2 * ti;
@@ -343,9 +353,11 @@ export function signedDistanceToCubic(
 			// f'(t) = B'(t) · B'(t) + (B(t) - P) · B''(t)
 			const df = dx * dx + dy * dy + vx * ddx + vy * ddy;
 
-			if (Math.abs(df) < 1e-10) break;
+			if (df === 0) break;
 
+			const previous = t;
 			t = Math.max(0, Math.min(1, t - f / df));
+			if (Math.abs(t - previous) < 1e-7) break;
 		}
 
 		// Evaluate distance at this t
@@ -372,14 +384,21 @@ export function signedDistanceToCubic(
 	const ti2 = ti * ti;
 	const t2 = minT * minT;
 
-	const tangentX =
+	let tangentX =
 		3 * ti2 * (p1.x - p0.x) +
 		6 * ti * minT * (p2.x - p1.x) +
 		3 * t2 * (p3.x - p2.x);
-	const tangentY =
+	let tangentY =
 		3 * ti2 * (p1.y - p0.y) +
 		6 * ti * minT * (p2.y - p1.y) +
 		3 * t2 * (p3.y - p2.y);
+
+	if (!tangentX && !tangentY && (minT === 0 || minT === 1)) {
+		const from = minT === 0 ? p0 : tangentControl(p3, p2, p1, p0);
+		const to = minT === 1 ? p3 : tangentControl(p0, p1, p2, p3);
+		tangentX = to.x - from.x;
+		tangentY = to.y - from.y;
+	}
 
 	const ti3 = ti2 * ti;
 	const t3 = t2 * minT;
@@ -411,9 +430,8 @@ function unsignedDistanceToCubic(
 		Math.sqrt((p3.x - px) ** 2 + (p3.y - py) ** 2),
 	);
 
-	for (let i = 1; i < 6; i++) {
-		let t = i / 6;
-		for (let iter = 0; iter < 3; iter++) {
+	for (let t of distanceSeeds(p0, p1, p2, p3)) {
+		for (let iter = 0; iter < maxRefinements; iter++) {
 			const ti = 1 - t;
 			const ti2 = ti * ti;
 			const ti3 = ti2 * ti;
@@ -438,8 +456,10 @@ function unsignedDistanceToCubic(
 			const vx = bx - px;
 			const vy = by - py;
 			const df = dx * dx + dy * dy + vx * ddx + vy * ddy;
-			if (Math.abs(df) < 1e-10) break;
+			if (df === 0) break;
+			const previous = t;
 			t = Math.max(0, Math.min(1, t - (vx * dx + vy * dy) / df));
+			if (Math.abs(t - previous) < 1e-7) break;
 		}
 		const ti = 1 - t;
 		const ti2 = ti * ti;
@@ -465,32 +485,35 @@ function unsignedDistanceToCubic(
  * Get the direction vector at the start of an edge
  */
 function getEdgeStartDirection(edge: MsdfEdge): Point {
-	switch (edge.type) {
-		case "line":
-			return { x: edge.p1.x - edge.p0.x, y: edge.p1.y - edge.p0.y };
-		case "quadratic":
-			// Tangent at t=0: 2(P1 - P0)
-			return { x: 2 * (edge.p1.x - edge.p0.x), y: 2 * (edge.p1.y - edge.p0.y) };
-		case "cubic":
-			// Tangent at t=0: 3(P1 - P0)
-			return { x: 3 * (edge.p1.x - edge.p0.x), y: 3 * (edge.p1.y - edge.p0.y) };
-	}
+	const next =
+		edge.type === "line"
+			? edge.p1
+			: tangentControl(
+					edge.p0,
+					edge.p1,
+					edge.p2,
+					edge.type === "cubic" ? edge.p3 : edge.p2,
+				);
+	return { x: next.x - edge.p0.x, y: next.y - edge.p0.y };
 }
 
 /**
  * Get the direction vector at the end of an edge
  */
 function getEdgeEndDirection(edge: MsdfEdge): Point {
-	switch (edge.type) {
-		case "line":
-			return { x: edge.p1.x - edge.p0.x, y: edge.p1.y - edge.p0.y };
-		case "quadratic":
-			// Tangent at t=1: 2(P2 - P1)
-			return { x: 2 * (edge.p2.x - edge.p1.x), y: 2 * (edge.p2.y - edge.p1.y) };
-		case "cubic":
-			// Tangent at t=1: 3(P3 - P2)
-			return { x: 3 * (edge.p3.x - edge.p2.x), y: 3 * (edge.p3.y - edge.p2.y) };
-	}
+	const end =
+		edge.type === "line"
+			? edge.p1
+			: edge.type === "quadratic"
+				? edge.p2
+				: edge.p3;
+	const prev =
+		edge.type === "line"
+			? edge.p0
+			: edge.type === "quadratic"
+				? tangentControl(end, edge.p1, edge.p0)
+				: tangentControl(end, edge.p2, edge.p1, edge.p0);
+	return { x: end.x - prev.x, y: end.y - prev.y };
 }
 
 /**
@@ -498,7 +521,7 @@ function getEdgeEndDirection(edge: MsdfEdge): Point {
  */
 function normalize(v: Point): Point {
 	const len = Math.sqrt(v.x * v.x + v.y * v.y);
-	if (len < 1e-10) return { x: 0, y: 0 };
+	if (len === 0) return { x: 0, y: 0 };
 	return { x: v.x / len, y: v.y / len };
 }
 
@@ -509,22 +532,9 @@ function dot(a: Point, b: Point): number {
 	return a.x * b.x + a.y * b.y;
 }
 
-/**
- * Check if the angle between two vectors is sharp (< threshold)
- */
-function isSharpCorner(
-	dir1: Point,
-	dir2: Point,
-	threshold = Math.PI / 3,
-): boolean {
-	const n1 = normalize(dir1);
-	const n2 = normalize(dir2);
-	const cosAngle = dot(n1, n2);
-	// Angle between directions
-	const angle = Math.acos(Math.max(-1, Math.min(1, cosAngle)));
-	// If directions are similar (angle near 0 or PI), it's smooth
-	// If they're different, it's sharp
-	return angle > threshold && angle < Math.PI - threshold;
+/** A near reversal of the tangent produces an acute interior angle. */
+function isSharpCorner(dir1: Point, dir2: Point, threshold: number): boolean {
+	return dot(normalize(dir1), normalize(dir2)) < Math.cos(threshold);
 }
 
 /**
@@ -544,55 +554,38 @@ export function assignEdgeColors(contours: MsdfEdge[][]): void {
 			continue;
 		}
 
-		// Start with color 0
-		let currentColor: EdgeColor = 0;
-
-		for (let j = 0; j < contour.length; j++) {
-			const edge = contour[j]!;
-			const prevEdge = contour[(j - 1 + contour.length) % contour.length]!;
-
-			if (j === 0) {
-				// First edge starts with color 0
-				edge.color = currentColor;
-			} else {
-				// Check angle between previous edge's end and this edge's start
-				const prevDir = getEdgeEndDirection(prevEdge);
-				const currDir = getEdgeStartDirection(edge);
-
-				if (isSharpCorner(prevDir, currDir, CORNER_THRESHOLD)) {
-					// Sharp corner - switch to different color
-					currentColor = ((currentColor + 1) % 3) as EdgeColor;
-				}
-
-				edge.color = currentColor;
-			}
+		// The move point can lie in the middle of a smooth side. Start at
+		// a real corner so each side receives one color, including at close.
+		const n = contour.length;
+		const isCorner = (j: number) =>
+			isSharpCorner(
+				getEdgeEndDirection(contour[(j + n - 1) % n]!),
+				getEdgeStartDirection(contour[j]!),
+				CORNER_THRESHOLD,
+			);
+		let start = 0;
+		while (start < n && !isCorner(start)) start++;
+		if (start === n) {
+			for (const edge of contour) edge.color = 0;
+			continue;
 		}
 
-		// Check if last-to-first transition needs different colors
-		if (contour.length >= 2) {
-			const lastEdge = contour[contour.length - 1]!;
-			const firstEdge = contour[0]!;
-
-			const lastDir = getEdgeEndDirection(lastEdge);
-			const firstDir = getEdgeStartDirection(firstEdge);
-
-			if (isSharpCorner(lastDir, firstDir, CORNER_THRESHOLD)) {
-				// Need different colors at this corner
-				if (lastEdge.color === firstEdge.color) {
-					// Reassign colors to ensure difference
-					// Try to find a color different from both neighbors
-					const prevColor = contour[contour.length - 2]?.color ?? 0;
-					const _nextColor = contour[1]?.color ?? 0;
-
-					// Find a color different from prevColor for lastEdge
-					for (let c = 0; c < 3; c++) {
-						if (c !== firstEdge.color && c !== prevColor) {
-							lastEdge.color = c as EdgeColor;
-							break;
-						}
-					}
-				}
+		let color: EdgeColor = 0;
+		let lastCorner = 0;
+		for (let j = 0; j < n; j++) {
+			const index = (start + j) % n;
+			if (j && isCorner(index)) {
+				color = ((color + 1) % 3) as EdgeColor;
+				lastCorner = j;
 			}
+			contour[index]!.color = color;
+		}
+
+		// If the cycle ended back at 0, the previous side is 2. Recolor
+		// the entire final side to 1. A lone corner needs a split before it.
+		if (color === 0) {
+			for (let j = lastCorner || n - 1; j < n; j++)
+				contour[(start + j) % n]!.color = 1;
 		}
 	}
 }
@@ -617,46 +610,51 @@ function extractEdges(
 		y: flipY ? -(y * scale) + offsetY : y * scale + offsetY,
 	});
 
+	const lineTo = (p1: Point) => {
+		if (!currentPoint) return;
+		const p0 = currentPoint;
+		// Even a very short edge can cross a pixel center's scanline.
+		if (!isPointEdge(p0, p1)) {
+			currentContour.push({
+				type: "line",
+				p0,
+				p1,
+				color: 0,
+				minX: Math.min(p0.x, p1.x),
+				maxX: Math.max(p0.x, p1.x),
+				minY: Math.min(p0.y, p1.y),
+				maxY: Math.max(p0.y, p1.y),
+			});
+		}
+		currentPoint = p1;
+	};
+
+	const close = () => {
+		if (firstPoint) lineTo(firstPoint);
+		if (currentContour.length) {
+			contours.push(currentContour);
+			currentContour = [];
+		}
+	};
+
 	for (let i = 0; i < path.commands.length; i++) {
 		const cmd = path.commands[i]!;
 		switch (cmd.type) {
 			case "M":
-				// Start new contour
-				if (currentContour.length > 0) {
-					contours.push(currentContour);
-					currentContour = [];
-				}
+				close();
 				currentPoint = transform(cmd.x, cmd.y);
 				firstPoint = currentPoint;
 				break;
 
 			case "L":
-				if (currentPoint) {
-					const p1 = transform(cmd.x, cmd.y);
-					// Skip degenerate edges
-					if (
-						Math.abs(p1.x - currentPoint.x) > 1e-6 ||
-						Math.abs(p1.y - currentPoint.y) > 1e-6
-					) {
-						currentContour.push({
-							type: "line",
-							p0: currentPoint,
-							p1,
-							color: 0,
-							minX: Math.min(currentPoint.x, p1.x),
-							maxX: Math.max(currentPoint.x, p1.x),
-							minY: Math.min(currentPoint.y, p1.y),
-							maxY: Math.max(currentPoint.y, p1.y),
-						});
-					}
-					currentPoint = p1;
-				}
+				lineTo(transform(cmd.x, cmd.y));
 				break;
 
 			case "Q":
 				if (currentPoint) {
 					const p1 = transform(cmd.x1, cmd.y1);
 					const p2 = transform(cmd.x, cmd.y);
+					if (isPointEdge(currentPoint, p1, p2)) break;
 					currentContour.push({
 						type: "quadratic",
 						p0: currentPoint,
@@ -677,6 +675,7 @@ function extractEdges(
 					const p1 = transform(cmd.x1, cmd.y1);
 					const p2 = transform(cmd.x2, cmd.y2);
 					const p3 = transform(cmd.x, cmd.y);
+					if (isPointEdge(currentPoint, p1, p2, p3)) break;
 					currentContour.push({
 						type: "cubic",
 						p0: currentPoint,
@@ -694,38 +693,12 @@ function extractEdges(
 				break;
 
 			case "Z":
-				if (currentPoint && firstPoint) {
-					// Close with line if needed
-					if (
-						Math.abs(currentPoint.x - firstPoint.x) > 1e-6 ||
-						Math.abs(currentPoint.y - firstPoint.y) > 1e-6
-					) {
-						currentContour.push({
-							type: "line",
-							p0: currentPoint,
-							p1: firstPoint,
-							color: 0,
-							minX: Math.min(currentPoint.x, firstPoint.x),
-							maxX: Math.max(currentPoint.x, firstPoint.x),
-							minY: Math.min(currentPoint.y, firstPoint.y),
-							maxY: Math.max(currentPoint.y, firstPoint.y),
-						});
-					}
-					currentPoint = firstPoint;
-				}
-				if (currentContour.length > 0) {
-					contours.push(currentContour);
-					currentContour = [];
-				}
+				close();
 				break;
 		}
 	}
 
-	// Push any remaining contour
-	if (currentContour.length > 0) {
-		contours.push(currentContour);
-	}
-
+	close();
 	return contours;
 }
 
@@ -757,7 +730,7 @@ function unsignedDistanceToEdge(
 ): number {
 	switch (edge.type) {
 		case "line":
-			return unsignedDistanceToLine(px, py, edge.p0, edge.p1);
+			return distanceToLine(px, py, edge.p0, edge.p1);
 		case "quadratic":
 			return unsignedDistanceToQuadratic(px, py, edge.p0, edge.p1, edge.p2);
 		case "cubic":
@@ -773,92 +746,14 @@ function unsignedDistanceToEdge(
 }
 
 /**
- * Pre-flattened contour segments for fast inside testing
- */
-type FlatSegment = [Point, Point];
-
-/**
- * Pre-flatten contours once for reuse in inside testing
- */
-function preFlattenContours(contours: MsdfEdge[][]): FlatSegment[][] {
-	const result: FlatSegment[][] = [];
-	for (let ci = 0; ci < contours.length; ci++) {
-		const contour = contours[ci];
-		const segments: FlatSegment[] = [];
-		for (let ei = 0; ei < contour.length; ei++) {
-			const edge = contour[ei];
-			if (edge.type === "line") {
-				segments.push([edge.p0, edge.p1]);
-			} else if (edge.type === "quadratic") {
-				let prev = edge.p0;
-				for (let i = 1; i <= 4; i++) {
-					const t = i / 4;
-					const ti = 1 - t;
-					const p = {
-						x: ti * ti * edge.p0.x + 2 * ti * t * edge.p1.x + t * t * edge.p2.x,
-						y: ti * ti * edge.p0.y + 2 * ti * t * edge.p1.y + t * t * edge.p2.y,
-					};
-					segments.push([prev, p]);
-					prev = p;
-				}
-			} else {
-				let prev = edge.p0;
-				for (let i = 1; i <= 4; i++) {
-					const t = i / 4;
-					const ti = 1 - t;
-					const ti2 = ti * ti;
-					const ti3 = ti2 * ti;
-					const t2 = t * t;
-					const t3 = t2 * t;
-					const p = {
-						x:
-							ti3 * edge.p0.x +
-							3 * ti2 * t * edge.p1.x +
-							3 * ti * t2 * edge.p2.x +
-							t3 * edge.p3.x,
-						y:
-							ti3 * edge.p0.y +
-							3 * ti2 * t * edge.p1.y +
-							3 * ti * t2 * edge.p2.y +
-							t3 * edge.p3.y,
-					};
-					segments.push([prev, p]);
-					prev = p;
-				}
-			}
-		}
-		result.push(segments);
-	}
-	return result;
-}
-
-/**
- * Determine if a point is inside using pre-flattened contours (fast version)
- */
-function isPointInsideFast(
-	px: number,
-	py: number,
-	flatContours: FlatSegment[][],
-): boolean {
-	let crossings = 0;
-	for (let i = 0; i < flatContours.length; i++) {
-		const segments = flatContours[i];
-		for (let j = 0; j < segments.length; j++) {
-			const [p0, p1] = segments[j];
-			if (p0.y > py !== p1.y > py) {
-				const x = p0.x + ((p1.x - p0.x) * (py - p0.y)) / (p1.y - p0.y);
-				if (px < x) crossings++;
-			}
-		}
-	}
-	return (crossings & 1) === 1;
-}
-
-/**
  * Find minimum unsigned distance to edges with bounding box culling and early exit
  */
-function findMinDistance(px: number, py: number, edges: MsdfEdge[]): number {
-	let minDist = Infinity;
+function findMinDistance(
+	px: number,
+	py: number,
+	edges: MsdfEdge[],
+	minDist: number,
+): number {
 	for (let i = 0; i < edges.length; i++) {
 		const edge = edges[i];
 		// Bounding box culling - compute distance to bbox
@@ -866,12 +761,13 @@ function findMinDistance(px: number, py: number, edges: MsdfEdge[]): number {
 			px < edge.minX ? edge.minX - px : px > edge.maxX ? px - edge.maxX : 0;
 		const dy =
 			py < edge.minY ? edge.minY - py : py > edge.maxY ? py - edge.maxY : 0;
-		if (dx * dx + dy * dy >= minDist * minDist) continue;
+		// Equal squared distances can round together, even at an exact edge.
+		if (dx * dx + dy * dy > minDist * minDist) continue;
 
 		const d = unsignedDistanceToEdge(px, py, edge);
 		if (d < minDist) {
 			minDist = d;
-			if (d < 0.5) break; // Early exit for very close points
+			if (d === 0) break;
 		}
 	}
 	return minDist;
@@ -900,68 +796,14 @@ export function isPointInside(
 
 				// Ray casting: horizontal ray to the right
 				if (p0.y > py !== p1.y > py) {
-					const slope = (p1.x - p0.x) / (p1.y - p0.y);
-					const x = p0.x + slope * (py - p0.y);
-
-					if (px < x) {
-						crossings++;
-					}
+					const direction = p1.y > p0.y ? 1 : -1;
+					if (direction * lineCross(px, py, p0, p1) > 0) crossings++;
 				}
 			}
 		}
 	}
 
 	return (crossings & 1) === 1;
-}
-
-/**
- * Flatten an edge to points for inside testing
- */
-export function flattenEdge(edge: MsdfEdge): Point[] {
-	switch (edge.type) {
-		case "line":
-			return [edge.p0, edge.p1];
-
-		case "quadratic": {
-			const points: Point[] = [edge.p0];
-			const samples = 8;
-			for (let i = 1; i <= samples; i++) {
-				const t = i / samples;
-				const ti = 1 - t;
-				points.push({
-					x: ti * ti * edge.p0.x + 2 * ti * t * edge.p1.x + t * t * edge.p2.x,
-					y: ti * ti * edge.p0.y + 2 * ti * t * edge.p1.y + t * t * edge.p2.y,
-				});
-			}
-			return points;
-		}
-
-		case "cubic": {
-			const points: Point[] = [edge.p0];
-			const samples = 8;
-			for (let i = 1; i <= samples; i++) {
-				const t = i / samples;
-				const ti = 1 - t;
-				const ti2 = ti * ti;
-				const ti3 = ti2 * ti;
-				const t2 = t * t;
-				const t3 = t2 * t;
-				points.push({
-					x:
-						ti3 * edge.p0.x +
-						3 * ti2 * t * edge.p1.x +
-						3 * ti * t2 * edge.p2.x +
-						t3 * edge.p3.x,
-					y:
-						ti3 * edge.p0.y +
-						3 * ti2 * t * edge.p1.y +
-						3 * ti * t2 * edge.p2.y +
-						t3 * edge.p3.y,
-				});
-			}
-			return points;
-		}
-	}
 }
 
 /**
@@ -993,11 +835,12 @@ export function renderMsdf(path: GlyphPath, options: MsdfOptions): Bitmap {
 	// Assign colors to edges
 	assignEdgeColors(contours);
 
-	// Pre-flatten contours once for fast inside testing
-	const flatContours = preFlattenContours(contours);
+	const evenOdd = ((path.flags ?? 0) & OutlineFlags.EvenOddFill) !== 0;
 
 	// Flatten all edges for quick access
 	const allEdges: MsdfEdge[] = contours.flat();
+	const flatEdges = allEdges.map((edge) => flattenEdge(edge, spread));
+	const changes = new Int32Array(bitmap.width + 1);
 
 	// Group edges by color
 	const redEdges = allEdges.filter((e) => e.color === 0);
@@ -1008,38 +851,39 @@ export function renderMsdf(path: GlyphPath, options: MsdfOptions): Bitmap {
 	const rEdges = redEdges.length > 0 ? redEdges : allEdges;
 	const gEdges = greenEdges.length > 0 ? greenEdges : allEdges;
 	const bEdges = blueEdges.length > 0 ? blueEdges : allEdges;
+	// Beyond this distance both signs saturate. Skip expensive curve
+	// refinement there, including when all nearby edges have another color.
+	const limit = spread > 0 ? spread : Infinity;
 
 	// For each pixel
 	for (let y = 0; y < height; y++) {
+		const py = y + 0.5;
+		scanWinding(flatEdges, py, changes);
+		let winding = 0;
 		for (let x = 0; x < width; x++) {
 			const px = x + 0.5;
-			const py = y + 0.5;
 
 			// Find minimum distance to each color channel with bbox culling
-			const minR = findMinDistance(px, py, rEdges);
-			const minG = findMinDistance(px, py, gEdges);
-			const minB = findMinDistance(px, py, bEdges);
+			const minR = findMinDistance(px, py, rEdges, limit);
+			const minG = findMinDistance(px, py, gEdges, limit);
+			const minB = findMinDistance(px, py, bEdges, limit);
 
-			// Determine inside/outside using pre-flattened contours
-			const inside = isPointInsideFast(px, py, flatContours);
+			winding += changes[x];
+			const inside = evenOdd ? (winding & 1) !== 0 : winding !== 0;
 
 			// Correct signs based on inside/outside
 			// All distances should be positive inside, negative outside
 			const signCorrection = inside ? 1 : -1;
-			const rDist = minR * signCorrection;
-			const gDist = minG * signCorrection;
-			const bDist = minB * signCorrection;
-
-			// Encode to 0-255
-			const encode = (d: number): number => {
-				const normalized = 128 + (d / spread) * 127;
-				return Math.max(0, Math.min(255, Math.round(normalized)));
-			};
+			// Each edge contributes to two channels. The median must recover
+			// the distance to the nearest edge, even in the middle of a side.
+			const rDist = Math.min(minG, minB) * signCorrection;
+			const gDist = Math.min(minR, minB) * signCorrection;
+			const bDist = Math.min(minR, minG) * signCorrection;
 
 			const idx = y * bitmap.pitch + x * 3;
-			bitmap.buffer[idx] = encode(rDist);
-			bitmap.buffer[idx + 1] = encode(gDist);
-			bitmap.buffer[idx + 2] = encode(bDist);
+			bitmap.buffer[idx] = encodeDistance(rDist, spread);
+			bitmap.buffer[idx + 1] = encodeDistance(gDist, spread);
+			bitmap.buffer[idx + 2] = encodeDistance(bDist, spread);
 		}
 	}
 
@@ -1139,8 +983,8 @@ function packGlyphs(
 	const finalHeight = nextPowerOf2(atlasHeight);
 
 	return {
-		width: Math.min(finalWidth, maxWidth),
-		height: Math.min(finalHeight, maxHeight),
+		width: Math.min(finalWidth, Math.floor(maxWidth)),
+		height: Math.min(finalHeight, Math.floor(maxHeight)),
 		placements,
 	};
 }
@@ -1179,23 +1023,25 @@ function copyBitmapRgb(
 }
 
 /**
- * Build an MSDF texture atlas from a set of glyphs
+ * Build an MSDF texture atlas from a set of glyphs.
+ * Blank glyphs keep their advance in a 1 × 1 zero tile.
  */
 export function buildMsdfAtlas(
 	font: Font,
 	glyphIds: number[],
 	options: MsdfAtlasOptions,
 ): GlyphAtlas {
+	const padding = Math.ceil(options.padding ?? 2);
 	const {
 		fontSize,
 		sizeMode,
-		padding = 2,
 		maxWidth = 2048,
 		maxHeight = 2048,
 		spread = 4,
 	} = options;
 
 	const scale = resolveFontScale(font, fontSize, sizeMode);
+	const glyphCount = font.numGlyphs;
 
 	// First pass: render all MSDF glyphs and collect sizes
 	const glyphData: Array<{
@@ -1206,18 +1052,33 @@ export function buildMsdfAtlas(
 		advance: number;
 	}> = [];
 
-	for (let i = 0; i < glyphIds.length; i++) {
-		const glyphId = glyphIds[i]!;
+	for (const glyphId of new Set(glyphIds)) {
+		if (!Number.isInteger(glyphId) || glyphId < 0 || glyphId >= glyphCount) {
+			continue;
+		}
 		const path = getGlyphPath(font, glyphId);
-		if (!path || !path.bounds) continue;
+		if (!path) continue;
 
+		const advance = font.advanceWidth(glyphId) * scale;
 		const bounds = path.bounds;
+		if (!bounds) {
+			glyphData.push({
+				glyphId,
+				bitmap: createBitmap(1, 1, PixelMode.LCD),
+				bearingX: 0,
+				bearingY: 0,
+				advance,
+			});
+			continue;
+		}
 
 		// Calculate bitmap size with spread padding
-		const glyphWidth =
-			Math.ceil((bounds.xMax - bounds.xMin) * scale) + spread * 2;
-		const glyphHeight =
-			Math.ceil((bounds.yMax - bounds.yMin) * scale) + spread * 2;
+		const glyphWidth = Math.ceil(
+			(bounds.xMax - bounds.xMin) * scale + spread * 2,
+		);
+		const glyphHeight = Math.ceil(
+			(bounds.yMax - bounds.yMin) * scale + spread * 2,
+		);
 
 		if (glyphWidth <= 0 || glyphHeight <= 0) continue;
 
@@ -1232,7 +1093,6 @@ export function buildMsdfAtlas(
 			spread,
 		});
 
-		const advance = font.advanceWidth(glyphId) * scale;
 		const bearingX = bounds.xMin * scale - spread;
 		const bearingY = bounds.yMax * scale + spread;
 
@@ -1353,15 +1213,19 @@ export function msdfAtlasToRGB(atlas: GlyphAtlas): Uint8Array {
 	const { bitmap } = atlas;
 
 	if (bitmap.pitch === bitmap.width * 3) {
-		return bitmap.buffer;
+		const size = bitmap.pitch * bitmap.rows;
+		if (bitmap.buffer.length === size) return bitmap.buffer;
+		if (bitmap.buffer.length > size) return bitmap.buffer.subarray(0, size);
 	}
 
 	// Copy without row padding
 	const rgb = new Uint8Array(bitmap.width * bitmap.rows * 3);
 	for (let y = 0; y < bitmap.rows; y++) {
-		for (let x = 0; x < bitmap.width * 3; x++) {
-			rgb[y * bitmap.width * 3 + x] = bitmap.buffer[y * bitmap.pitch + x];
-		}
+		const row = getRowOffset(bitmap, y);
+		rgb.set(
+			bitmap.buffer.subarray(row, row + bitmap.width * 3),
+			y * bitmap.width * 3,
+		);
 	}
 
 	return rgb;
@@ -1375,8 +1239,9 @@ export function msdfAtlasToRGBA(atlas: GlyphAtlas): Uint8Array {
 	const rgba = new Uint8Array(bitmap.width * bitmap.rows * 4);
 
 	for (let y = 0; y < bitmap.rows; y++) {
+		const row = getRowOffset(bitmap, y);
 		for (let x = 0; x < bitmap.width; x++) {
-			const srcIdx = y * bitmap.pitch + x * 3;
+			const srcIdx = row + x * 3;
 			const dstIdx = (y * bitmap.width + x) * 4;
 
 			rgba[dstIdx] = bitmap.buffer[srcIdx];

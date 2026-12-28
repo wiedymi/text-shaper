@@ -66,21 +66,17 @@ const result = shape(font, buffer, {
 
 ### Number Styles
 
+Choose a digit style and a spacing style. Use `oldstyleFigures()` or
+`liningFigures()` for the digit shapes. Use `proportionalFigures()` for
+different digit widths or `tabularFigures()` for equal widths.
+
 ```typescript
-import {
-	shape,
-	oldstyleFigures,
-	liningFigures,
-	proportionalFigures,
-	tabularFigures
-} from "text-shaper";
+import { shape, oldstyleFigures, proportionalFigures } from "text-shaper";
 
 const result = shape(font, buffer, {
 	features: [
-		oldstyleFigures(),         // onum: 0123
-		liningFigures(),           // lnum: 0123
+		oldstyleFigures(),         // onum
 		proportionalFigures(),     // pnum
-		tabularFigures(),          // tnum
 	]
 });
 ```
@@ -109,20 +105,16 @@ const result = shape(font, buffer, {
 
 ### Positioning
 
+Choose the form you need from `superscript()`, `subscript()` and
+`scientificInferiors()`. Each feature applies to the whole run. For example,
+shape the digit `2` in a separate run to raise it and keep the surrounding
+text at its normal size.
+
 ```typescript
-import {
-	shape,
-	superscript,
-	subscript,
-	scientificInferiors
-} from "text-shaper";
+import { shape, superscript } from "text-shaper";
 
 const result = shape(font, buffer, {
-	features: [
-		superscript(),             // sups: H²O
-		subscript(),               // subs: H₂O
-		scientificInferiors(),     // sinf
-	]
+	features: [superscript()] // sups
 });
 ```
 
@@ -169,70 +161,59 @@ const result = shape(font, buffer, {
 
 ### Japanese Forms
 
+Choose the form for the JIS edition you need when the font provides it.
+Use `jis78Forms()`, `jis83Forms()`, `jis90Forms()` or `jis2004Forms()`.
+
 ```typescript
-import {
-	shape,
-	jis78Forms,
-	jis83Forms,
-	jis90Forms,
-	jis2004Forms
-} from "text-shaper";
+import { shape, jis90Forms } from "text-shaper";
 
 const result = shape(font, buffer, {
-	features: [
-		jis78Forms(),              // jp78
-		jis83Forms(),              // jp83
-		jis90Forms(),              // jp90
-		jis2004Forms(),            // jp04
-	]
+	features: [jis90Forms()] // jp90
 });
 ```
 
 ### Chinese Forms
 
+Use `simplifiedForms()` or `traditionalForms()` to request the corresponding
+glyph forms when the font provides them. The input text stays the same.
+
 ```typescript
-import { shape, simplifiedForms, traditionalForms } from "text-shaper";
+import { shape, simplifiedForms } from "text-shaper";
 
 const result = shape(font, buffer, {
-	features: [
-		simplifiedForms(),         // smpl
-		traditionalForms(),        // trad
-	]
+	features: [simplifiedForms()] // smpl
 });
 ```
 
 ### Width Variants
 
+Choose the width you want from the forms the font provides. The helpers are
+`halfWidthForms()`, `fullWidthForms()`, `proportionalWidthForms()` and
+`quarterWidthForms()`.
+
 ```typescript
-import {
-	shape,
-	halfWidthForms,
-	fullWidthForms,
-	proportionalWidthForms,
-	quarterWidthForms
-} from "text-shaper";
+import { shape, halfWidthForms } from "text-shaper";
 
 const result = shape(font, buffer, {
-	features: [
-		halfWidthForms(),          // hwid
-		fullWidthForms(),          // fwid
-		proportionalWidthForms(),  // pwid
-		quarterWidthForms(),       // qwid
-	]
+	features: [halfWidthForms()] // hwid
 });
 ```
 
 ### Vertical Layout
 
+Set the input direction for vertical advances and origins. Use the features
+below when the font provides the corresponding alternate forms.
+
 ```typescript
 import {
+	Direction,
 	shape,
 	verticalForms,
 	verticalAlternatesRotation,
 	verticalKanaAlternates
 } from "text-shaper";
 
-const result = shape(font, buffer, {
+const result = shape(font, buffer.setDirection(Direction.TTB), {
 	features: [
 		verticalForms(),                  // vert
 		verticalAlternatesRotation(),     // vrt2
@@ -349,9 +330,11 @@ const headingResult = shape(font, buffer, { features: headingFeatures });
 const numberResult = shape(font, buffer, { features: numberFeatures });
 ```
 
-## Feature Values
+## Numbered Feature Tags
 
-Some features accept numeric values:
+These numbers select feature tags such as `ss01` and `cv03`. Each setting
+applies to the whole shaping run. Use the optional boolean argument to
+enable or disable it.
 
 ```typescript
 import { shape, stylisticSet, characterVariant } from "text-shaper";
@@ -367,19 +350,20 @@ const result = shape(font, buffer, {
 
 ## Checking Available Features
 
-Check which features a font supports:
+Read the feature records in the font's GSUB and GPOS tables. These lists
+cover the whole font. For a particular run, the shape plan selects features
+for its script, language and shaping settings. See [Inspecting Shape Plans](../advanced/shape-plan.md#inspecting-shape-plans).
 
 ```typescript
-import { Font, Tags } from "text-shaper";
+import { Font, tagToString } from "text-shaper";
 
 const font = await Font.fromFile("font.ttf");
 
-// Check if font has GSUB or GPOS tables
-const hasGSUB = font.hasTable(Tags.GSUB);
-const hasGPOS = font.hasTable(Tags.GPOS);
-
-console.log(`Font supports substitution: ${hasGSUB}`);
-console.log(`Font supports positioning: ${hasGPOS}`);
+for (const [name, table] of Object.entries({ GSUB: font.gsub, GPOS: font.gpos })) {
+	const records = table?.featureList.features ?? [];
+	const tags = new Set(records.map(record => tagToString(record.featureTag)));
+	console.log(name, [...tags]);
+}
 ```
 
 ## Complete Example

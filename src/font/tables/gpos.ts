@@ -112,7 +112,7 @@ export type PairPosSubtable = PairPosFormat1 | PairPosFormat2;
 const packedPairs = Symbol("packedPairs");
 // Keep the original layout even if a caller edits the public format flags.
 interface PackedPairs {
-	// A sealed table cannot replace the accessor with its decoded array.
+	// Keep decoded rows when the public accessor stays in place.
 	rows?: PairSet[];
 	offsets: Uint16Array;
 	data: DataView;
@@ -439,14 +439,15 @@ const pairDescriptor = {
 			packed.format1,
 			packed.format2,
 		);
-		if (Object.isSealed(this)) packed.rows = rows;
-		else this.pairSets = rows;
+		if (Object.hasOwn(this, packedPairs) && !Object.isSealed(this))
+			this.pairSets = rows;
+		else packed.rows = rows;
 		return rows;
 	},
 	set(this: PairPosFormat1, value: PairSet[]) {
 		if (Object.isSealed(this)) {
-			if (Object.isFrozen(this))
-				throw new TypeError("Frozen pair positioning table");
+			if (Object.isFrozen(this) || !Object.hasOwn(this, packedPairs))
+				throw new TypeError("Read-only pair positioning records");
 			this[packedPairs]!.rows = value;
 			return;
 		}
@@ -529,7 +530,7 @@ function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 			? reader.int16Array(class1Count * class2Count)
 			: emptyAdvances;
 		let rows: Class1Record[] | undefined;
-		return {
+		const subtable: PairPosFormat2 = {
 			...table,
 			get [classAdvances]() {
 				return advances;
@@ -549,12 +550,26 @@ function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 				return rows!;
 			},
 			set class1Records(value: Class1Record[]) {
-				if (Object.isFrozen(this))
+				if (Object.isFrozen(subtable))
 					throw new TypeError("Frozen pair positioning table");
+				if (this !== subtable) {
+					// Ignore the inherited packed matrix when using local records.
+					Object.defineProperties(this, {
+						[classAdvances]: { value: undefined, configurable: true },
+						class1Records: {
+							value,
+							enumerable: true,
+							configurable: true,
+							writable: true,
+						},
+					});
+					return;
+				}
 				advances = undefined;
 				rows = value;
 			},
 		};
+		return subtable;
 	}
 	const class1Records = readClassRows(class1Count, class2Count, () => ({
 		value1: parseValueRecord(reader, valueFormat1),
@@ -563,23 +578,41 @@ function parsePairPosFormat2(reader: Reader): PairPosFormat2 {
 	return { ...table, class1Records };
 }
 
+const readClassCells = Symbol("read class pair cells");
+
+type LazyClass1Record = Class1Record & {
+	[readClassCells]: () => Class2Record[];
+};
+
+const classCellDescriptor = {
+	configurable: true,
+	enumerable: true,
+	get(this: LazyClass1Record) {
+		return this[readClassCells]();
+	},
+	set(this: LazyClass1Record, cells: Class2Record[]) {
+		this[readClassCells] = () => cells;
+	},
+};
+
 // Even a tiny table can declare 65,535 rows of 65,535 empty cells.
 // Create independent writable cells only for explicitly requested rows.
 function emptyClassRows(rows: number, columns: number): Class1Record[] {
 	return Array.from({ length: rows }, () => {
 		let cells: Class2Record[] | undefined;
-		return {
-			get class2Records() {
-				cells ??= Array.from({ length: columns }, () => ({
-					value1: {},
-					value2: {},
-				}));
-				return cells;
+		return Object.defineProperties({} as Class1Record, {
+			class2Records: classCellDescriptor,
+			[readClassCells]: {
+				writable: true,
+				value: () => {
+					cells ??= Array.from({ length: columns }, () => ({
+						value1: {},
+						value2: {},
+					}));
+					return cells;
+				},
 			},
-			set class2Records(value: Class2Record[]) {
-				cells = value;
-			},
-		};
+		});
 	});
 }
 
@@ -680,6 +713,7 @@ function adjustPacked(
 	data: DataView,
 	offset: number,
 	format: number,
+	vertical?: boolean,
 ): number {
 	if (format & ValueFormat.XPlacement) {
 		position.xOffset += data.getInt16(offset);
@@ -690,11 +724,11 @@ function adjustPacked(
 		offset += 2;
 	}
 	if (format & ValueFormat.XAdvance) {
-		position.xAdvance += data.getInt16(offset);
+		if (!vertical) position.xAdvance += data.getInt16(offset);
 		offset += 2;
 	}
 	if (format & ValueFormat.YAdvance) {
-		position.yAdvance += data.getInt16(offset);
+		if (vertical !== false) position.yAdvance += data.getInt16(offset);
 		offset += 2;
 	}
 	return offset;
@@ -741,21 +775,26 @@ export function getKerning(
 }
 
 export type VariationDelta = (index: DeviceOrVariationIndex) => number;
+// Shaping applies advance changes along the writing axis only. Direct
+// table queries omit the direction and retain both fields of a value record.
 export function adjustPosition(
 	position: GlyphPosition,
 	value: ValueRecord,
 	delta?: VariationDelta,
+	vertical?: boolean,
 ): void {
 	if (delta) {
 		if (value.xPlaDevice) position.xOffset += delta(value.xPlaDevice);
 		if (value.yPlaDevice) position.yOffset += delta(value.yPlaDevice);
-		if (value.xAdvDevice) position.xAdvance += delta(value.xAdvDevice);
-		if (value.yAdvDevice) position.yAdvance += delta(value.yAdvDevice);
+		if (value.xAdvDevice && !vertical)
+			position.xAdvance += delta(value.xAdvDevice);
+		if (value.yAdvDevice && vertical !== false)
+			position.yAdvance += delta(value.yAdvDevice);
 	}
 	if (value.xPlacement) position.xOffset += value.xPlacement;
 	if (value.yPlacement) position.yOffset += value.yPlacement;
-	if (value.xAdvance) position.xAdvance += value.xAdvance;
-	if (value.yAdvance) position.yAdvance += value.yAdvance;
+	if (value.xAdvance && !vertical) position.xAdvance += value.xAdvance;
+	if (value.yAdvance && vertical !== false) position.yAdvance += value.yAdvance;
 }
 
 /**
@@ -769,16 +808,19 @@ export function applyKerningDirect(
 	pos1: GlyphPosition,
 	pos2: GlyphPosition,
 ): boolean {
-	return applyPairSubtables(
-		lookup.subtables,
-		firstGlyph,
-		secondGlyph,
-		pos1,
-		pos2,
+	return (
+		applyPairSubtables(
+			lookup.subtables,
+			firstGlyph,
+			secondGlyph,
+			pos1,
+			pos2,
+		) !== 0
 	);
 }
 
 // Resolve lazy subtables once per lookup, outside the glyph loop.
+// Return the number of matched glyphs consumed by this subtable.
 export function applyPairSubtables(
 	subtables: PairPosSubtable[],
 	firstGlyph: GlyphId,
@@ -786,7 +828,8 @@ export function applyPairSubtables(
 	pos1: GlyphPosition,
 	pos2: GlyphPosition,
 	delta?: VariationDelta,
-): boolean {
+	vertical?: boolean,
+): 0 | 1 | 2 {
 	for (let i = 0; i < subtables.length; i++) {
 		const subtable = subtables[i]!;
 		const coverageIndex = subtable.coverage.get(firstGlyph);
@@ -797,14 +840,20 @@ export function applyPairSubtables(
 			if (packed && !packed.rows) {
 				const offset = packedOffset(packed, coverageIndex, secondGlyph);
 				if (offset < 0) continue;
-				if (packed.format1 === ValueFormat.XAdvance && !packed.format2)
-					pos1.xAdvance += packed.data.getInt16(offset);
-				else {
-					const next = adjustPacked(pos1, packed.data, offset, packed.format1);
+				if (packed.format1 === ValueFormat.XAdvance && !packed.format2) {
+					if (!vertical) pos1.xAdvance += packed.data.getInt16(offset);
+				} else {
+					const next = adjustPacked(
+						pos1,
+						packed.data,
+						offset,
+						packed.format1,
+						vertical,
+					);
 					if (packed.format2)
-						adjustPacked(pos2, packed.data, next, packed.format2);
+						adjustPacked(pos2, packed.data, next, packed.format2, vertical);
 				}
-				return true;
+				return subtable.valueFormat2 ? 2 : 1;
 			}
 		}
 		const record =
@@ -812,15 +861,16 @@ export function applyPairSubtables(
 				? explicitPair(subtable, coverageIndex, secondGlyph)
 				: classPair(subtable, firstGlyph, secondGlyph);
 		if (record === undefined) continue;
-		if (typeof record === "number") pos1.xAdvance += record;
-		else {
-			adjustPosition(pos1, record.value1, delta);
-			adjustPosition(pos2, record.value2, delta);
+		if (typeof record === "number") {
+			if (!vertical) pos1.xAdvance += record;
+		} else {
+			adjustPosition(pos1, record.value1, delta, vertical);
+			adjustPosition(pos2, record.value2, delta, vertical);
 		}
-		return true;
+		return subtable.valueFormat2 ? 2 : 1;
 	}
 
-	return false;
+	return 0;
 }
 
 // Export internal functions for testing

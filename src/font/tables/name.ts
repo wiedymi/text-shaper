@@ -1,5 +1,6 @@
 import type { uint16 } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
+import { decodeMacRoman } from "./mac-roman.ts";
 
 /** Name IDs */
 export const NameId = {
@@ -72,9 +73,10 @@ export interface NameTable {
  * @returns Parsed name table with decoded name records
  */
 export function parseName(reader: Reader): NameTable {
+	const start = reader.offset;
 	const format = reader.uint16();
 	const count = reader.uint16();
-	const stringOffset = reader.uint16();
+	const stringOffset = start + reader.uint16();
 
 	// Validate the complete record list before decoding any string.
 	if (count * 12 > reader.remaining)
@@ -93,6 +95,7 @@ export function parseName(reader: Reader): NameTable {
 			length,
 			platformId,
 			encodingId,
+			languageId,
 		);
 		if (value !== null)
 			records.push({ platformId, encodingId, languageId, nameId, value });
@@ -101,32 +104,37 @@ export function parseName(reader: Reader): NameTable {
 	return { format, records };
 }
 
+function isWindowsUnicode(encodingId: number): boolean {
+	return (
+		encodingId === WindowsEncodingId.UnicodeBMP ||
+		encodingId === WindowsEncodingId.UnicodeFullRepertoire
+	);
+}
+
 /** Decode name string based on platform and encoding */
 function decodeNameString(
 	reader: Reader,
 	length: number,
 	platformId: number,
 	encodingId: number,
+	languageId: number,
 ): string | null {
-	// Unicode platform or Windows platform with Unicode encoding
+	// Windows Symbol, ShiftJIS, and Johab use UTF-16BE in the name table.
 	if (
 		platformId === PlatformId.Unicode ||
 		(platformId === PlatformId.Windows &&
-			(encodingId === 1 || encodingId === 10))
+			(encodingId === WindowsEncodingId.Symbol ||
+				encodingId === WindowsEncodingId.ShiftJIS ||
+				encodingId === WindowsEncodingId.Johab ||
+				isWindowsUnicode(encodingId)))
 	) {
 		// A partial code unit must not borrow the next string's first byte.
 		if (length & 1) return null;
 		return reader.utf16be(length);
 	}
 
-	// Macintosh Roman (basic ASCII-compatible)
 	if (platformId === PlatformId.Macintosh && encodingId === 0) {
-		const bytes: number[] = [];
-		for (let i = 0; i < length; i++) {
-			bytes.push(reader.uint8());
-		}
-		// Simple ASCII decoding for Mac Roman (limited support)
-		return String.fromCharCode(...bytes);
+		return decodeMacRoman(reader.bytes(length), languageId);
 	}
 
 	// Skip unsupported encodings
@@ -139,11 +147,14 @@ export function getNameById(
 	nameId: number,
 	languageId?: number,
 ): string | null {
-	// Prefer Windows Unicode (platform 3, encoding 1)
+	// Prefer Windows Unicode, including full-repertoire names.
 	for (let i = 0; i < table.records.length; i++) {
 		const record = table.records[i]!;
 		if (record.nameId !== nameId) continue;
-		if (record.platformId === PlatformId.Windows && record.encodingId === 1) {
+		if (
+			record.platformId === PlatformId.Windows &&
+			isWindowsUnicode(record.encodingId)
+		) {
 			if (languageId === undefined || record.languageId === languageId) {
 				return record.value;
 			}

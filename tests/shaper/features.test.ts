@@ -740,3 +740,13 @@ describe("combineFeatures", () => {
 		expect(combined[1]!.enabled).toBe(true);
 	});
 });
+
+test("combineFeatures preserves order beyond the function argument limit", () => {
+	const liga = standardLigatures();
+	const kern = kerning();
+	const group = new Array(1 << 20).fill(liga);
+	const combined = combineFeatures(kern, group);
+	expect(combined.length).toBe(group.length + 1);
+	expect(combined[0]).toBe(kern);
+	expect(combined.at(-1)).toBe(liga);
+});

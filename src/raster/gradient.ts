@@ -58,6 +58,58 @@ export interface RadialGradient {
  */
 export type Gradient = LinearGradient | RadialGradient;
 
+// Squared lengths below this limit lose precision as they approach zero.
+const MIN_NORMAL = 2 ** -1022;
+
+function linearPosition(
+	gradient: LinearGradient,
+	x: number,
+	y: number,
+): number {
+	const { x0, y0, x1, y1 } = gradient;
+	let dx = x1 - x0;
+	let dy = y1 - y0;
+	let px = x - x0;
+	let py = y - y0;
+	const lengthSquared = dx * dx + dy * dy;
+	const dot = px * dx + py * dy;
+	if (
+		lengthSquared >= MIN_NORMAL &&
+		Number.isFinite(lengthSquared) &&
+		Number.isFinite(dot)
+	) {
+		return dot / lengthSquared;
+	}
+
+	// An axis perpendicular to the gradient has no effect on its position.
+	if (dx === 0) px = 0;
+	if (dy === 0) py = 0;
+
+	// Halve before subtraction if a difference exceeds the finite range.
+	if (
+		!Number.isFinite(
+			Math.max(Math.abs(dx), Math.abs(dy), Math.abs(px), Math.abs(py)),
+		)
+	) {
+		px = dx === 0 ? 0 : x / 2 - x0 / 2;
+		py = dy === 0 ? 0 : y / 2 - y0 / 2;
+		dx = x1 / 2 - x0 / 2;
+		dy = y1 / 2 - y0 / 2;
+	}
+
+	// Normalize both vectors before taking their dot product.
+	const lineScale = Math.max(Math.abs(dx), Math.abs(dy));
+	const pointScale = Math.max(Math.abs(px), Math.abs(py));
+	if (pointScale === 0) return 0;
+	const u = dx / lineScale;
+	const v = dy / lineScale;
+	const projection =
+		(u * (px / pointScale) + v * (py / pointScale)) / (u * u + v * v);
+	return pointScale <= lineScale
+		? projection * (pointScale / lineScale)
+		: (projection * pointScale) / lineScale;
+}
+
 /**
  * Interpolate color between two stops
  */
@@ -80,40 +132,49 @@ function lerpColor(
  * @param gradient Linear or radial gradient definition
  * @param x X coordinate
  * @param y Y coordinate
- * @returns RGBA color at position (0-255 each)
+ * @returns An independent RGBA color at the position (0-255 each).
  */
 export function interpolateGradient(
 	gradient: Gradient,
 	x: number,
 	y: number,
 ): [number, number, number, number] {
+	return sampleGradientColor(gradient, x, y, true);
+}
+
+// Bitmap renderers read the stop colors directly to avoid a copy per pixel.
+function sampleGradientColor(
+	gradient: Gradient,
+	x: number,
+	y: number,
+	copyStopColors = false,
+): ColorStop["color"] {
 	if (gradient.stops.length === 0) {
 		return [0, 0, 0, 0];
 	}
 
 	if (gradient.stops.length === 1) {
-		return gradient.stops[0].color;
+		return stopColor(gradient.stops[0], copyStopColors);
 	}
 
 	let t: number;
 
 	if (gradient.type === "linear") {
-		const dx = gradient.x1 - gradient.x0;
-		const dy = gradient.y1 - gradient.y0;
-		const lengthSq = dx * dx + dy * dy;
-
-		if (lengthSq === 0) {
-			return gradient.stops[0].color;
+		if (gradient.x0 === gradient.x1 && gradient.y0 === gradient.y1) {
+			return stopColor(gradient.stops[0], copyStopColors);
 		}
 
-		const px = x - gradient.x0;
-		const py = y - gradient.y0;
-		t = (px * dx + py * dy) / lengthSq;
-	} else {
+		t = linearPosition(gradient, x, y);
+	} else if (gradient.radius > 0) {
 		const dx = x - gradient.cx;
 		const dy = y - gradient.cy;
-		const distance = Math.sqrt(dx * dx + dy * dy);
-		t = gradient.radius > 0 ? distance / gradient.radius : 0;
+		const distanceSquared = dx * dx + dy * dy;
+		t =
+			distanceSquared >= MIN_NORMAL && Number.isFinite(distanceSquared)
+				? Math.sqrt(distanceSquared) / gradient.radius
+				: Math.hypot(dx / gradient.radius, dy / gradient.radius);
+	} else {
+		t = 0;
 	}
 
 	t = Math.max(0, Math.min(1, t));
@@ -121,11 +182,11 @@ export function interpolateGradient(
 	const sortedStops = [...gradient.stops].sort((a, b) => a.offset - b.offset);
 
 	if (t <= sortedStops[0].offset) {
-		return sortedStops[0].color;
+		return stopColor(sortedStops[0], copyStopColors);
 	}
 
 	if (t >= sortedStops[sortedStops.length - 1].offset) {
-		return sortedStops[sortedStops.length - 1].color;
+		return stopColor(sortedStops[sortedStops.length - 1], copyStopColors);
 	}
 
 	for (let i = 0; i < sortedStops.length - 1; i++) {
@@ -135,14 +196,18 @@ export function interpolateGradient(
 		if (t >= stop1.offset && t <= stop2.offset) {
 			const range = stop2.offset - stop1.offset;
 			if (range === 0) {
-				return stop2.color;
+				return stopColor(stop2, copyStopColors);
 			}
 			const localT = (t - stop1.offset) / range;
 			return lerpColor(stop1.color, stop2.color, localT);
 		}
 	}
 
-	return sortedStops[sortedStops.length - 1].color;
+	return stopColor(sortedStops[sortedStops.length - 1], copyStopColors);
+}
+
+function stopColor(stop: ColorStop, copy: boolean): ColorStop["color"] {
+	return copy ? [...stop.color] : stop.color;
 }
 
 /**
@@ -162,8 +227,8 @@ export function createGradientBitmap(
 
 	for (let y = 0; y < height; y++) {
 		for (let x = 0; x < width; x++) {
-			const color = interpolateGradient(gradient, x, y);
-			const idx = (y * width + x) * 4;
+			const color = sampleGradientColor(gradient, x, y);
+			const idx = y * bitmap.pitch + x * 4;
 			bitmap.buffer[idx] = color[0];
 			bitmap.buffer[idx + 1] = color[1];
 			bitmap.buffer[idx + 2] = color[2];
@@ -176,7 +241,8 @@ export function createGradientBitmap(
 
 /**
  * Rasterize path with gradient fill
- * First rasterizes path to get coverage mask, then fills with gradient
+ * First rasterizes path to get coverage mask, then fills with gradient.
+ * The `flipY` option defaults to `false`.
  *
  * @param path Glyph path to rasterize
  * @param gradient Linear or radial gradient definition
@@ -188,22 +254,34 @@ export function rasterizePathWithGradient(
 	gradient: Gradient,
 	options: RasterizeOptions,
 ): Bitmap {
-	const { width, height } = options;
+	const { out } = options;
 
 	const coverageBitmap = rasterizePath(path, {
 		...options,
+		out: undefined,
 		pixelMode: PixelMode.Gray,
 		flipY: options.flipY ?? false,
 	});
+	const { width, rows: height } = coverageBitmap;
 
-	const resultBitmap = createBitmap(width, height, PixelMode.RGBA);
+	const resultBitmap: Bitmap =
+		out?.length === width * height * 4
+			? {
+					width,
+					rows: height,
+					pitch: width * 4,
+					buffer: out,
+					pixelMode: PixelMode.RGBA,
+					numGrays: 256,
+				}
+			: createBitmap(width, height, PixelMode.RGBA);
 
 	for (let y = 0; y < height; y++) {
 		for (let x = 0; x < width; x++) {
 			const coverage = coverageBitmap.buffer[y * coverageBitmap.pitch + x] ?? 0;
 
 			if (coverage > 0) {
-				const color = interpolateGradient(gradient, x, y);
+				const color = sampleGradientColor(gradient, x, y);
 				const idx = (y * width + x) * 4;
 
 				const alpha = (color[3] * coverage) / 255;

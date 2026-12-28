@@ -4,6 +4,7 @@
 
 import type { GlyphInfo } from "../types.ts";
 import { Direction } from "../types.ts";
+import { resolveLevels } from "./bidi/embedding-levels.ts";
 import {
 	getBidiCharType,
 	getEmbeddingLevels,
@@ -37,23 +38,20 @@ export function getEmbeddings(
 	text: string,
 	baseDirection: Direction = Direction.LTR,
 ): BidiResult {
-	const dir =
-		baseDirection === Direction.RTL
-			? "rtl"
-			: baseDirection === Direction.LTR
-				? "ltr"
-				: "auto";
+	return getEmbeddingLevels(text, bidiDirection(baseDirection));
+}
 
-	const result = getEmbeddingLevels(text, dir);
-
-	return {
-		levels: result.levels,
-		paragraphs: result.paragraphs,
-	};
+function bidiDirection(baseDirection: Direction) {
+	return baseDirection === Direction.RTL
+		? "rtl"
+		: baseDirection === Direction.LTR
+			? "ltr"
+			: "auto";
 }
 
 /**
- * Get reordered indices for visual display
+ * Get reordered UTF-16 indices for visual display. Only whole characters
+ * inside the inclusive start and end offsets are reordered.
  */
 export function getVisualOrder(
 	text: string,
@@ -72,6 +70,24 @@ export function reorderGlyphs(
 	result: BidiResult,
 ): GlyphInfo[] {
 	if (infos.length === 0) return infos;
+
+	// String APIs expose UTF-16 offsets. Glyph buffers use one slot per code point.
+	if (result.levels.length > infos.length) {
+		const levels = new Uint8Array(infos.length);
+		const paragraphs: BidiParagraph[] = [];
+		let offset = 0;
+		let start = 0;
+		for (let i = 0; i < infos.length; i++) {
+			levels[i] = result.levels[offset]!;
+			offset += infos[i]!.codepoint > 0xffff ? 2 : 1;
+			const range = result.paragraphs[paragraphs.length];
+			if (range && offset === range.end + 1) {
+				paragraphs.push({ start, end: i, level: range.level });
+				start = i + 1;
+			}
+		}
+		if (offset === result.levels.length) result = { levels, paragraphs };
+	}
 
 	// Get reordered indices
 	const dummyString = "x".repeat(infos.length);
@@ -103,9 +119,12 @@ export function getMirror(codepoint: number): number {
  * Apply character mirroring for RTL runs
  */
 export function applyMirroring(infos: GlyphInfo[], levels: Uint8Array): void {
+	const utf16 = levels.length > infos.length;
+	let offset = 0;
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i]!;
-		const level = levels[i];
+		const level = levels[offset];
+		offset += utf16 && info.codepoint > 0xffff ? 2 : 1;
 		if (level === undefined) continue;
 
 		// Odd levels are RTL
@@ -177,10 +196,15 @@ export function isLTR(codepoint: number): boolean {
  * Detect base direction from text content
  */
 export function detectDirection(text: string): Direction {
-	const chars = [...text];
-	for (let i = 0; i < chars.length; i++) {
-		const char = chars[i]!;
+	let depth = 0;
+	for (const char of text) {
 		const type = getBidiCharType(char);
+		if (type === BidiType.B) break;
+		if (type & (BidiType.LRI | BidiType.RLI | BidiType.FSI)) depth++;
+		if (depth) {
+			if (type === BidiType.PDI) depth--;
+			continue;
+		}
 		if (type & BidiType.L) return Direction.LTR;
 		if (type & (BidiType.R | BidiType.AL)) return Direction.RTL;
 	}
@@ -198,11 +222,8 @@ export function processBidi(
 		return { infos, levels: new Uint8Array(0) };
 	}
 
-	// Build string from codepoints
-	const text = infos.map((i) => String.fromCodePoint(i.codepoint)).join("");
-
-	// Get embedding levels
-	const result = getEmbeddings(text, baseDirection);
+	const chars = infos.map((i) => String.fromCodePoint(i.codepoint));
+	const result = resolveLevels(chars, bidiDirection(baseDirection));
 
 	// Apply character mirroring
 	applyMirroring(infos, result.levels);

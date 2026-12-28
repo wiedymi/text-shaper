@@ -11,12 +11,14 @@ const inputMode = ref<'char' | 'glyphId'>('char')
 const scale = ref(200)
 
 const glyphId = computed(() => {
-  if (!props.font) return 0
+  if (!props.font) return null
   if (inputMode.value === 'glyphId') {
-    return parseInt(input.value) || 0
+    if (input.value === '') return null
+    const id = Number(input.value)
+    return Number.isInteger(id) && id >= 0 && id < props.font.numGlyphs ? id : null
   }
-  const codepoint = input.value.codePointAt(0) || 0
-  return props.font.glyphId(codepoint)
+  const codepoint = input.value.codePointAt(0)
+  return codepoint === undefined ? null : props.font.glyphId(codepoint)
 })
 
 const glyphInfo = ref<{
@@ -43,9 +45,9 @@ async function inspectGlyph() {
     const { getGlyphPath, pathToSVG } = await import('text-shaper')
 
     const gid = glyphId.value
-    const path = getGlyphPath(props.font, gid)
+    const path = gid === null ? null : getGlyphPath(props.font, gid)
 
-    if (!path) {
+    if (gid === null || !path) {
       glyphInfo.value = null
       svgPath.value = ''
       pathData.value = []
@@ -63,31 +65,36 @@ async function inspectGlyph() {
     pathData.value = path.commands
 
     // Generate SVG with viewBox based on bounds
-    // Use font-native coordinates (Y-up) and flip via transform
-    const bounds = path.bounds || { xMin: 0, yMin: -props.font.descender, xMax: glyphInfo.value.advanceWidth, yMax: props.font.ascender }
+    // Include the baseline, origin, and both horizontal metric guides.
+    const { advanceWidth, lsb } = glyphInfo.value
+    const bounds = path.bounds || { xMin: 0, yMin: props.font.descender, xMax: advanceWidth, yMax: props.font.ascender }
     const padding = 50
-    const width = bounds.xMax - bounds.xMin + padding * 2
-    const height = bounds.yMax - bounds.yMin + padding * 2
+    const left = Math.min(bounds.xMin, 0, lsb, advanceWidth) - padding
+    const right = Math.max(bounds.xMax, 0, lsb, advanceWidth) + padding
+    const bottom = Math.min(bounds.yMin, 0) - padding
+    const top = Math.max(bounds.yMax, 0) + padding
+    const width = right - left
+    const height = top - bottom
 
     // Don't flip Y in pathToSVG - we'll use SVG transform instead
     const pathStr = pathToSVG(path, { flipY: false })
 
     // ViewBox in font coordinates (Y-up), then flip the entire SVG
-    const viewBoxMinX = (bounds.xMin - padding) * svgScale
-    const viewBoxMinY = (bounds.yMin - padding) * svgScale
+    const viewBoxMinX = left * svgScale
+    const viewBoxMinY = bottom * svgScale
     const viewBoxWidth = width * svgScale
     const viewBoxHeight = height * svgScale
 
     svgPath.value = `
       <svg viewBox="${viewBoxMinX} ${viewBoxMinY} ${viewBoxWidth} ${viewBoxHeight}" width="${scale.value}" height="${scale.value * (height / width)}" style="transform: scaleY(-1)">
         <!-- Grid - baseline at y=0 -->
-        <line x1="${(bounds.xMin - padding) * svgScale}" y1="0" x2="${(bounds.xMax + padding) * svgScale}" y2="0" stroke="#888" stroke-width="1" stroke-dasharray="4"/>
+        <line x1="${viewBoxMinX}" y1="0" x2="${right * svgScale}" y2="0" stroke="#888" stroke-width="1" stroke-dasharray="4"/>
         <!-- Y-axis at x=0 -->
-        <line x1="0" y1="${(bounds.yMin - padding) * svgScale}" x2="0" y2="${(bounds.yMax + padding) * svgScale}" stroke="#888" stroke-width="1" stroke-dasharray="4"/>
+        <line x1="0" y1="${viewBoxMinY}" x2="0" y2="${top * svgScale}" stroke="#888" stroke-width="1" stroke-dasharray="4"/>
         <!-- Advance width marker -->
-        <line x1="${glyphInfo.value.advanceWidth * svgScale}" y1="${(bounds.yMin - padding) * svgScale}" x2="${glyphInfo.value.advanceWidth * svgScale}" y2="${(bounds.yMax + padding) * svgScale}" stroke="#4a9eff" stroke-width="1" stroke-dasharray="2"/>
+        <line x1="${advanceWidth * svgScale}" y1="${viewBoxMinY}" x2="${advanceWidth * svgScale}" y2="${top * svgScale}" stroke="#4a9eff" stroke-width="1" stroke-dasharray="2"/>
         <!-- LSB marker -->
-        <line x1="${glyphInfo.value.lsb * svgScale}" y1="${(bounds.yMin - padding) * svgScale}" x2="${glyphInfo.value.lsb * svgScale}" y2="${(bounds.yMax + padding) * svgScale}" stroke="#ff6b6b" stroke-width="1" stroke-dasharray="2"/>
+        <line x1="${lsb * svgScale}" y1="${viewBoxMinY}" x2="${lsb * svgScale}" y2="${top * svgScale}" stroke="#ff6b6b" stroke-width="1" stroke-dasharray="2"/>
         <!-- Bounding box -->
         <rect x="${bounds.xMin * svgScale}" y="${bounds.yMin * svgScale}" width="${(bounds.xMax - bounds.xMin) * svgScale}" height="${(bounds.yMax - bounds.yMin) * svgScale}" fill="none" stroke="#ccc" stroke-width="1"/>
         <!-- Glyph path in font coordinates -->

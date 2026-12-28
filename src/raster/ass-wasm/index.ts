@@ -111,10 +111,14 @@ function encodePath(
 	const offY = offsetY * 64;
 	let count = 0;
 	let open = false;
-	const point = (x: number, y: number): [number, number] => [
-		Math.round(x * scaleX + offX),
-		Math.round(y * scaleY + offY),
-	];
+	let fits = true;
+	const point = (x: number, y: number): [number, number] => {
+		const px = Math.round(x * scaleX + offX);
+		const py = Math.round(y * scaleY + offY);
+		// The cubic midpoint sums eight 26.6 coordinates before division.
+		if (Math.abs(px) > 0x0fffffff || Math.abs(py) > 0x0fffffff) fits = false;
+		return [px, py];
+	};
 	const begin = (op: number): number => {
 		const base = count * COMMAND_WORDS;
 		commandBuffer.fill(0, base, base + COMMAND_WORDS);
@@ -133,11 +137,13 @@ function encodePath(
 			commandBuffer[base + 2] = y;
 			open = true;
 		} else if (command.type === "L") {
+			open = true;
 			const base = begin(1);
 			const [x, y] = point(command.x, command.y);
 			commandBuffer[base + 1] = x;
 			commandBuffer[base + 2] = y;
 		} else if (command.type === "Q") {
+			open = true;
 			const base = begin(2);
 			const [cx, cy] = point(command.x1, command.y1);
 			const [x, y] = point(command.x, command.y);
@@ -146,6 +152,7 @@ function encodePath(
 			commandBuffer[base + 3] = x;
 			commandBuffer[base + 4] = y;
 		} else if (command.type === "C") {
+			open = true;
 			const base = begin(3);
 			const [cx1, cy1] = point(command.x1, command.y1);
 			const [cx2, cy2] = point(command.x2, command.y2);
@@ -162,7 +169,7 @@ function encodePath(
 		}
 	}
 	if (open) begin(4);
-	return count;
+	return fits ? count : -1;
 }
 
 function copyOutput(
@@ -196,6 +203,7 @@ export function fillAssPathWasm(
 	if (!enabled || forceDisabled || !fillFn || !memory) return false;
 	if (width <= 0 || height <= 0 || out.length !== width * height) return false;
 	const commandCount = encodePath(path, scale, offsetX, offsetY, flipY);
+	if (commandCount < 0) return false;
 	if (commandCount === 0) {
 		out.fill(0);
 		return true;

@@ -11,8 +11,8 @@ Font header containing basic metadata.
 **Key Fields:**
 - `unitsPerEm: number` - Font design units per em
 - `flags: number` - Font flags
-- `created: Date` - Creation date
-- `modified: Date` - Last modified date
+- `created: bigint` - Creation time in seconds since 1904-01-01 UTC
+- `modified: bigint` - Last modification time in seconds since 1904-01-01 UTC
 - `xMin, yMin, xMax, yMax: number` - Font bounding box
 - `indexToLocFormat: number` - Format of loca table (0 or 1)
 
@@ -20,8 +20,9 @@ Font header containing basic metadata.
 
 Maximum profile defining resource limits.
 
-**Key Fields:**
-- `numGlyphs: number` - Number of glyphs in the font
+Both versions expose the glyph count in `numGlyphs`. CFF and CFF2 fonts use version 0.5. The version 1.0 (TrueType) table also includes resource limits.
+
+**Version 1.0 fields:**
 - `maxPoints: number` - Max points in non-composite glyph
 - `maxContours: number` - Max contours in non-composite glyph
 
@@ -56,6 +57,10 @@ const glyphId = font.glyphId(0x0041); // Unicode codepoint
 const byChar = font.glyphIdForChar("A"); // Character
 ```
 
+To resize a format 4 subtable in memory, replace its segment arrays and set
+`segCount` to the new number of segments. The selected Unicode view of a
+Windows Symbol or Macintosh subtable shares those edits with the raw subtable.
+
 ## OpenType Layout Tables
 
 ### GdefTable
@@ -86,7 +91,7 @@ Glyph substitution table for character-to-glyph transformations.
 5. Context - Context-dependent substitution
 6. Chaining Context - Extended context substitution
 7. Extension - Extension mechanism
-8. Reverse Chaining - Right-to-left substitution
+8. Reverse Chaining Single - Replace one glyph in context. Scan from the logical end of the run to its start.
 
 **Common Features:**
 - `liga` - Standard ligatures (fi, fl)
@@ -176,17 +181,19 @@ const advance = face.advanceWidth(glyphId); // Includes HVAR delta
 
 Axis variations for non-linear axis mappings.
 
-Maps user coordinates to normalized coordinates for each axis.
+Remaps already normalized coordinates for each axis. `Face` first normalizes user values using the axis ranges in `fvar`, then applies the optional `avar` segment maps.
 
 ### MvarTable
 
-Metrics variations for font-wide metrics.
+Read a font-wide adjustment with `getMetricDelta(mvar, valueTag, face.normalizedCoords)`.
 
-**Supported Metrics:**
-- Ascender, Descender
-- Line gap
-- Cap height, x-height
-- Subscript/superscript metrics
+- `hasc`, `hdsc`, and `hlgp` target the OS/2 fields `sTypoAscender`, `sTypoDescender`, and `sTypoLineGap`.
+- Other OS/2 adjustments include cap height, x-height, and subscript and superscript metrics.
+- `undo` and `unds` target the PostScript underline position and thickness.
+- `gsp0` through `gsp9` target each numbered `gasp` range's `maxPPEM`. The final range has no adjustment.
+
+Use a constant from `MvarTags` or pass a four-character tag such as `tag("gsp4")`.
+See the [OpenType MVAR value tags](https://learn.microsoft.com/en-us/typography/opentype/spec/mvar#value-tags) for the full list.
 
 ## Vertical Layout Tables
 
@@ -198,6 +205,7 @@ Vertical header (vertical writing systems).
 - `ascender: number` - Vertical ascender
 - `descender: number` - Vertical descender
 - `lineGap: number` - Vertical line gap
+- `yMaxExtent: number` - `max(tsb + (yMax - yMin))`, where `tsb` is the glyph's top side bearing.
 - `numberOfVMetrics: number` - Number of vMetric entries
 
 ### VmtxTable
@@ -220,13 +228,17 @@ Color layered glyphs (COLRv0 and COLRv1).
 - Transformations (v1)
 - Compositing modes (v1)
 
-**Access:**
-```typescript
-import { hasColorGlyph, getColorLayers } from "text-shaper";
+Read the COLRv1 paint first, then fall back to COLRv0 layers when the glyph has no paint.
 
-if (font.colr && hasColorGlyph(font.colr, glyphId)) {
-  const layers = getColorLayers(font.colr, glyphId);
-}
+`getClipBox` returns a clip box for an integer glyph ID covered by the clip list,
+or `null` if there is no match.
+
+```typescript
+import { getColorLayers, getColorPaint } from "text-shaper";
+
+const colr = font.colr;
+const paint = colr ? getColorPaint(colr, glyphId) : null;
+const layers = colr && !paint ? getColorLayers(colr, glyphId) : null;
 ```
 
 ### CpalTable
@@ -243,7 +255,8 @@ const color = font.cpal && getColor(font.cpal, 0, 0);
 
 ### SvgTable
 
-SVG glyphs embedded in font.
+SVG glyphs embedded in the font. `getSvgDocument` returns a document for an
+integer glyph ID covered by the SVG table, or `null` if there is no match.
 
 **Access:**
 ```typescript
@@ -301,12 +314,9 @@ const shaped = shape(font, buffer);
 
 Extended kerning (AAT).
 
-**Features:**
-- Format 0: Ordered list of kerning pairs
-- Format 1: State table kerning
-- Format 2: Simple kern array
-- Format 4: Control point kerning
-- Format 6: Simple index kerning
+`getKerxValue` reads horizontal kerning along the line of text from formats 0, 2, and 6. These formats store ordered pairs, class arrays, and indexed arrays, respectively.
+
+The parser reads the format 1 state table header only and skips format 4 control-point positioning subtables.
 
 ### TrakTable
 
@@ -322,13 +332,15 @@ if (font.trak) applyTracking(font.trak, advances, 12);
 
 ### FeatTable
 
-Feature names for AAT features.
+List the features in `feat` or look up a feature by its AAT type.
+Use the feature's name ID to read its label from the `name` table.
 
-**Usage:**
 ```typescript
-import { getAllFeatures, getFeature } from "text-shaper";
+import { FeatureType, getAatFeature, getAllFeatures, getNameById } from "text-shaper";
 
-const features = font.feat && getAllFeatures(font.feat);
+const features = font.feat ? getAllFeatures(font.feat) : [];
+const ligatures = font.feat && getAatFeature(font.feat, FeatureType.Ligatures);
+const label = font.name && ligatures ? getNameById(font.name, ligatures.nameId) : null;
 ```
 
 ## Outline Tables
@@ -344,8 +356,9 @@ Maps glyph IDs to offsets in the glyf table.
 Glyph data for TrueType outlines.
 
 **Glyph Types:**
-- Simple - Single contour
-- Composite - Multiple component glyphs
+- Simple - Direct outline data with zero or more contours
+- Composite - Outline built from component glyphs
+- Empty - No glyph data, as with many space glyphs
 
 **Access:**
 ```typescript
@@ -358,11 +371,11 @@ const bounds = font.getGlyphBounds(glyphId);
 Compact Font Format (PostScript outlines).
 
 - CFF - Static fonts
-- CFF2 - Variable fonts
+- CFF2 - Static and variable fonts
 
 **Access:**
 ```typescript
-const contours = font.getGlyphContours(glyphId); // Works for both CFF and TrueType
+const contours = font.getGlyphContours(glyphId); // Works with CFF, CFF2, and TrueType
 ```
 
 ## Hinting Tables
@@ -373,7 +386,9 @@ Font program executed once per font.
 
 ### PrepTable
 
-Control value program executed once per size.
+TrueType control value program. TextShaper runs it when it prepares hinting.
+A change in size, scale, render mode or hinting target can require a new run,
+including a switch between monochrome and grayscale at the same size.
 
 ### CvtTable
 
@@ -391,11 +406,16 @@ Defines which size ranges use hinting vs. smoothing.
 
 OS/2 and Windows metrics.
 
+Some version 0 tables end after the character range. For those tables, `Font.os2`
+uses the typographic line metrics from `hhea` when available. The Windows ascent
+and descent are zero. The standalone `parseOs2(reader)` sets all five
+missing values to zero.
+
 **Key Fields:**
 - Weight class
 - Width class
 - Type flags
-- Strikeout/underline metrics
+- Strikeout position (`yStrikeoutPosition`) and size (`yStrikeoutSize`)
 - Unicode ranges
 - Code page ranges
 
@@ -417,14 +437,14 @@ Naming table with human-readable strings.
 PostScript information.
 
 **Features:**
-- Glyph names
+- Glyph names in versions 1.0, 2.0, and 2.5. In versions 2.0 and 2.5, `glyphNameIndex` contains the resolved name indices. Version 2.0 can also contain custom names.
 - Italic angle
-- Underline metrics
+- Underline position (`underlinePosition`) and thickness (`underlineThickness`)
 - Fixed pitch flag
 
 ### StatTable
 
-Style attributes for variable fonts.
+Style attributes for static and variable fonts.
 
 **Features:**
 - Axis records
@@ -433,14 +453,18 @@ Style attributes for variable fonts.
 
 **Usage:**
 ```typescript
-import { getAxisRecord, matchAxisValue } from "text-shaper";
+import { getAxisRecord, tag } from "text-shaper";
 
-const axis = font.stat && getAxisRecord(font.stat, 0);
+const weightAxis = font.stat && getAxisRecord(font.stat, tag("wght"));
 ```
+
+`matchAxisValue` includes both ends of a finite format 2 range and treats
+the two OpenType sentinel values as unbounded ends. The parsed range fields
+retain their original 16.16 values.
 
 ## Table Access Pattern
 
-All tables use lazy loading:
+Tables load lazily by default. To parse selected tables when loading the font, pass `eagerTables` in the load options.
 
 ```typescript
 // Table is parsed on first access

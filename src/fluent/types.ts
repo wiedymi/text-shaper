@@ -29,11 +29,11 @@ export interface RasterOptions {
 	offsetX?: number;
 	/** Y offset for rasterization */
 	offsetY?: number;
-	/** Padding around the glyph */
+	/** Empty pixels added to the bitmap, rounded up on each side (default: 0) */
 	padding?: number;
 	/** Pixel mode (Gray, Mono, LCD, etc.) */
 	pixelMode?: PixelMode;
-	/** Fill rule for path filling */
+	/** Fill rule. Defaults to the rule in the path flags. */
 	fillRule?: FillRule;
 	/** Flip Y axis (default true for screen coordinates) */
 	flipY?: boolean;
@@ -49,7 +49,7 @@ export interface AutoRasterOptions {
 	scale?: number;
 	/** Pixel mode (default: Gray) */
 	pixelMode?: PixelMode;
-	/** Fill rule (default: NonZero) */
+	/** Fill rule. Defaults to the rule in the path flags. */
 	fillRule?: FillRule;
 	/** Flip Y axis (default: true) */
 	flipY?: boolean;

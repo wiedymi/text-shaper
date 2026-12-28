@@ -125,6 +125,8 @@ describe("shape plan", () => {
 		});
 
 		test("shared lookups combine forms and preserve unconditional features", () => {
+			// Mongolian keeps these features in one stage.
+			const scriptTag = "mong";
 			const script = {
 				defaultLangSys: {
 					requiredFeatureIndex: 0,
@@ -137,7 +139,7 @@ describe("shape plan", () => {
 				feature: { lookupListIndices },
 			});
 			const gsub = {
-				scriptList: { scripts: [{ scriptTag: tag("arab"), script }] },
+				scriptList: { scripts: [{ scriptTag: tag(scriptTag), script }] },
 				featureList: {
 					features: [
 						record("isol", [2]),
@@ -151,7 +153,7 @@ describe("shape plan", () => {
 			};
 			const plan = createShapePlan(
 				{ gsub, gpos: null } as unknown as Font,
-				"arab",
+				scriptTag,
 				null,
 				"rtl",
 			);

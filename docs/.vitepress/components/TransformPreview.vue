@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import type { BoundingBox } from "text-shaper";
 import { ref, watch, onMounted, nextTick } from "vue";
 
 const props = defineProps<{
@@ -27,6 +28,17 @@ const perspectiveY = ref(0);
 
 const canvas = ref<HTMLCanvasElement | null>(null);
 const error = ref("");
+
+function getPreviewFrame(bounds: BoundingBox, padding: number) {
+	const x = translateX.value;
+	const y = translateY.value;
+	return {
+		width: Math.ceil(bounds.xMax - bounds.xMin) + 2 * padding + Math.abs(x),
+		height: Math.ceil(bounds.yMax - bounds.yMin) + 2 * padding + Math.abs(y),
+		offsetX: -bounds.xMin + padding + Math.max(0, x),
+		offsetY: bounds.yMax + padding + Math.max(0, y),
+	};
+}
 
 async function renderTransform() {
 	if (!props.font || !canvas.value) return;
@@ -59,7 +71,8 @@ async function renderRaster() {
 		bitmapToRGBA,
 	} = await import("text-shaper");
 
-	const codepoint = character.value.codePointAt(0) || 0;
+	const codepoint = character.value.codePointAt(0);
+	if (codepoint === undefined) return;
 	const glyphId = props.font.glyphId(codepoint);
 
 	if (glyphId === 0 && codepoint !== 0) {
@@ -102,8 +115,8 @@ async function renderRaster() {
 
 		// Apply shear
 		if (shearX.value !== 0) {
-			matrix3D[0][1] += shearX.value * matrix3D[0][0];
-			matrix3D[1][1] += shearX.value * matrix3D[1][0];
+			matrix3D[0][0] += shearX.value * matrix3D[1][0];
+			matrix3D[0][1] += shearX.value * matrix3D[1][1];
 		}
 
 		transformed = transformOutline3D(path, matrix3D);
@@ -142,19 +155,7 @@ async function renderRaster() {
 		return;
 	}
 
-	const padding = 10;
-	const extraLeft = translateX.value < 0 ? -translateX.value : 0;
-	const extraRight = translateX.value > 0 ? translateX.value : 0;
-	const extraTop = translateY.value < 0 ? -translateY.value : 0;
-	const extraBottom = translateY.value > 0 ? translateY.value : 0;
-
-	const width =
-		Math.ceil(bounds.xMax - bounds.xMin) + padding * 2 + extraLeft + extraRight;
-	const height =
-		Math.ceil(bounds.yMax - bounds.yMin) + padding * 2 + extraTop + extraBottom;
-
-	const offsetX = -bounds.xMin + padding + extraLeft;
-	const offsetY = bounds.yMax + padding + extraTop + translateY.value;
+	const { width, height, offsetX, offsetY } = getPreviewFrame(bounds, 10);
 
 	const bitmap = rasterizePath(transformed, {
 		width,
@@ -216,7 +217,8 @@ async function renderVector() {
 		computeTightBounds,
 	} = await import("text-shaper");
 
-	const codepoint = character.value.codePointAt(0) || 0;
+	const codepoint = character.value.codePointAt(0);
+	if (codepoint === undefined) return;
 	const glyphId = props.font.glyphId(codepoint);
 
 	if (glyphId === 0 && codepoint !== 0) {
@@ -260,8 +262,8 @@ async function renderVector() {
 		}
 
 		if (shearX.value !== 0) {
-			matrix3D[0][1] += shearX.value * matrix3D[0][0];
-			matrix3D[1][1] += shearX.value * matrix3D[1][0];
+			matrix3D[0][0] += shearX.value * matrix3D[1][0];
+			matrix3D[0][1] += shearX.value * matrix3D[1][1];
 		}
 
 		transformed = transformOutline3D(path, matrix3D);
@@ -298,11 +300,9 @@ async function renderVector() {
 		return;
 	}
 
-	const padding = 20;
-	const contentWidth = Math.ceil(bounds.xMax - bounds.xMin) + padding * 2;
-	const contentHeight = Math.ceil(bounds.yMax - bounds.yMin) + padding * 2;
-	const displayWidth = contentWidth * zoom.value;
-	const displayHeight = contentHeight * zoom.value;
+	const { width, height, offsetX, offsetY } = getPreviewFrame(bounds, 20);
+	const displayWidth = width * zoom.value;
+	const displayHeight = height * zoom.value;
 
 	canvas.value!.width = displayWidth;
 	canvas.value!.height = displayHeight;
@@ -312,10 +312,6 @@ async function renderVector() {
 
 	// Scale the canvas context for zoom
 	ctx.scale(zoom.value, zoom.value);
-
-	// Draw the transformed path with offset to fit in canvas
-	const offsetX = -bounds.xMin + padding + translateX.value;
-	const offsetY = bounds.yMax + padding + translateY.value;
 
 	ctx.beginPath();
 	pathToCanvas(ctx, transformed, {
@@ -438,7 +434,7 @@ onMounted(() => {
 		<template v-else>
 			<div v-if="error" class="error">{{ error }}</div>
 
-			<div class="preview-section">
+			<div v-show="character && !error" class="preview-section">
 				<label>Transform Preview</label>
 				<div class="canvas-container">
 					<canvas ref="canvas"></canvas>

@@ -407,7 +407,7 @@ describe("raster/gradient", () => {
 			expect(bitmap.rows).toBe(20);
 		});
 
-		test("applies coverage as alpha", () => {
+		test("applies coverage as alpha with unflipped Y by default", () => {
 			const path: GlyphPath = {
 				commands: [
 					{ type: "M", x: 2, y: 2 },
@@ -444,7 +444,7 @@ describe("raster/gradient", () => {
 					totalAlpha += bitmap.buffer[idx];
 				}
 			}
-			expect(totalAlpha).toBeGreaterThan(0);
+			expect(totalAlpha).toBe(6 * 6 * 255);
 
 			const outsideIdx = (0 * 10 + 0) * 4 + 3;
 			const outsideAlpha = bitmap.buffer[outsideIdx];

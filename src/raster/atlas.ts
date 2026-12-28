@@ -6,7 +6,9 @@
  */
 
 import type { Font } from "../font/font.ts";
-import { rasterizeGlyph } from "./rasterize.ts";
+import { blitBitmap } from "./bitmap-utils.ts";
+import { bitmapToGray, rasterizeGlyph } from "./rasterize.ts";
+import { resolveFontScale } from "./size.ts";
 import {
 	type AtlasOptions,
 	type Bitmap,
@@ -15,7 +17,6 @@ import {
 	type GlyphMetrics,
 	PixelMode,
 } from "./types.ts";
-import { resolveFontScale } from "./size.ts";
 
 /**
  * Shelf packing node
@@ -34,10 +35,10 @@ export function buildAtlas(
 	glyphIds: number[],
 	options: AtlasOptions,
 ): GlyphAtlas {
+	const padding = Math.ceil(options.padding ?? 1);
 	const {
 		fontSize,
 		sizeMode,
-		padding = 1,
 		maxWidth = 2048,
 		maxHeight = 2048,
 		pixelMode = PixelMode.Gray,
@@ -55,10 +56,10 @@ export function buildAtlas(
 
 	const scale = resolveFontScale(font, fontSize, sizeMode);
 
-	for (let i = 0; i < glyphIds.length; i++) {
-		const glyphId = glyphIds[i]!;
+	for (const glyphId of new Set(glyphIds)) {
 		const result = rasterizeGlyph(font, glyphId, fontSize, {
 			padding: 0,
+			hinting: options.hinting,
 			pixelMode,
 			hintTarget,
 			sizeMode,
@@ -106,7 +107,7 @@ export function buildAtlas(
 		if (!placement.placed) continue;
 
 		// Copy glyph bitmap into atlas
-		copyBitmap(
+		blitBitmap(
 			glyph.bitmap,
 			atlas,
 			placement.x + padding,
@@ -150,7 +151,8 @@ export function buildAsciiAtlas(font: Font, options: AtlasOptions): GlyphAtlas {
 }
 
 /**
- * Build atlas for a specific string (including all unique glyphs)
+ * Build an atlas from unique glyph IDs in the font's character-to-glyph mapping.
+ * For shaped text, pass the shaped glyph IDs to buildAtlas.
  */
 export function buildStringAtlas(
 	font: Font,
@@ -258,31 +260,10 @@ function packGlyphs(
 	const finalHeight = nextPowerOf2(atlasHeight);
 
 	return {
-		width: Math.min(finalWidth, maxWidth),
-		height: Math.min(finalHeight, maxHeight),
+		width: Math.min(finalWidth, Math.floor(maxWidth)),
+		height: Math.min(finalHeight, Math.floor(maxHeight)),
 		placements,
 	};
-}
-
-/**
- * Copy source bitmap into destination at specified position
- */
-function copyBitmap(
-	src: Bitmap,
-	dst: Bitmap,
-	dstX: number,
-	dstY: number,
-): void {
-	const bytesPerPixel = src.pixelMode === PixelMode.LCD ? 3 : 1;
-
-	for (let y = 0; y < src.rows; y++) {
-		const srcRow = y * src.pitch;
-		const dstRow = (dstY + y) * dst.pitch + dstX * bytesPerPixel;
-
-		for (let x = 0; x < src.width * bytesPerPixel; x++) {
-			dst.buffer[dstRow + x] = src.buffer[srcRow + x];
-		}
-	}
 }
 
 /**
@@ -305,13 +286,14 @@ function nextPowerOf2(n: number): number {
 export function atlasToRGBA(atlas: GlyphAtlas): Uint8Array {
 	const { bitmap } = atlas;
 	const rgba = new Uint8Array(bitmap.width * bitmap.rows * 4);
+	const coverage = atlasToAlpha(atlas);
 
 	for (let y = 0; y < bitmap.rows; y++) {
 		for (let x = 0; x < bitmap.width; x++) {
-			const srcIdx = y * bitmap.pitch + x;
+			const srcIdx = y * bitmap.width + x;
 			const dstIdx = (y * bitmap.width + x) * 4;
 
-			const alpha = bitmap.buffer[srcIdx] ?? 0;
+			const alpha = coverage[srcIdx] ?? 0;
 
 			// White text on transparent background
 			rgba[dstIdx] = 255;
@@ -328,21 +310,7 @@ export function atlasToRGBA(atlas: GlyphAtlas): Uint8Array {
  * Export atlas as single-channel alpha texture
  */
 export function atlasToAlpha(atlas: GlyphAtlas): Uint8Array {
-	const { bitmap } = atlas;
-
-	if (bitmap.pitch === bitmap.width) {
-		return bitmap.buffer;
-	}
-
-	// Copy without padding
-	const alpha = new Uint8Array(bitmap.width * bitmap.rows);
-	for (let y = 0; y < bitmap.rows; y++) {
-		for (let x = 0; x < bitmap.width; x++) {
-			alpha[y * bitmap.width + x] = bitmap.buffer[y * bitmap.pitch + x];
-		}
-	}
-
-	return alpha;
+	return bitmapToGray(atlas.bitmap);
 }
 
 /**

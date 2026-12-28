@@ -37,7 +37,8 @@ export function rowTable<K extends string>(key: K) {
 		configurable: true,
 		get<T>(this: { [lazyRows]: LazyRows<T> }) {
 			const records = this[lazyRows].all();
-			if (!Object.isSealed(this)) expose(this, records);
+			if (Object.hasOwn(this, lazyRows) && !Object.isSealed(this))
+				expose(this, records);
 			return records;
 		},
 		set<T>(this: { [lazyRows]: LazyRows<T> }, records: T[]) {

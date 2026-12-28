@@ -1,8 +1,9 @@
 import { Reader } from "../binary/reader.ts";
+import { calculateRegionScalar } from "./hvar.ts";
 
 /**
  * CFF2 (Compact Font Format 2) table parser
- * Used by variable fonts with PostScript outlines
+ * Contains PostScript outlines for static and variable fonts.
  */
 
 export interface Cff2Table {
@@ -129,10 +130,7 @@ export function parseCff2(reader: Reader): Cff2Table {
 	reader.seek(startOffset + headerSize);
 
 	// Top DICT (not an INDEX in CFF2, just raw data)
-	const topDictReader = reader.slice(
-		reader.offset - startOffset,
-		topDictLength,
-	);
+	const topDictReader = reader.slice(reader.offset, topDictLength);
 	reader.skip(topDictLength);
 	const topDict = parseCff2TopDict(topDictReader);
 
@@ -145,6 +143,12 @@ export function parseCff2(reader: Reader): Cff2Table {
 		reader.seek(startOffset + topDict.charStrings);
 		charStrings = parseIndex(reader);
 	}
+
+	// Private DICT blends need the active region count from the store.
+	const vstore =
+		topDict.vstore === undefined
+			? null
+			: parseItemVariationStore(reader.sliceFrom(startOffset + topDict.vstore));
 
 	// FDArray INDEX
 	const fdArray: Cff2FDDict[] = [];
@@ -164,9 +168,11 @@ export function parseCff2(reader: Reader): Cff2Table {
 
 			// Parse local subrs if Private DICT has them
 			if (fd.privateOffset !== undefined && fd.privateSize !== undefined) {
-				reader.seek(startOffset + fd.privateOffset);
-				const privateReader = reader.slice(0, fd.privateSize);
-				fd.private = parseCff2PrivateDict(privateReader);
+				const privateReader = reader.slice(
+					startOffset + fd.privateOffset,
+					fd.privateSize,
+				);
+				fd.private = parseCff2PrivateDict(privateReader, vstore);
 
 				if (fd.private.subrs !== undefined) {
 					reader.seek(startOffset + fd.privateOffset + fd.private.subrs);
@@ -183,13 +189,6 @@ export function parseCff2(reader: Reader): Cff2Table {
 	if (topDict.fdSelect !== undefined) {
 		reader.seek(startOffset + topDict.fdSelect);
 		fdSelect = parseFDSelect(reader, charStrings.length);
-	}
-
-	// Variation Store
-	let vstore: ItemVariationStore | null = null;
-	if (topDict.vstore !== undefined) {
-		reader.seek(startOffset + topDict.vstore);
-		vstore = parseItemVariationStore(reader);
 	}
 
 	return {
@@ -250,33 +249,36 @@ function readOffset(reader: Reader, offSize: number): number {
 /**
  * Parse a CFF2 DICT structure
  */
-function parseDict(reader: Reader): Map<number, number[]> {
+function parseDict(
+	reader: Reader,
+	vstore: ItemVariationStore | null = null,
+): Map<number, number[]> {
 	const result = new Map<number, number[]>();
 	const operands: number[] = [];
 
 	while (reader.remaining > 0) {
 		const b0 = reader.uint8();
 
-		if (b0 <= 21) {
-			// Operator
-			let op = b0;
-			if (b0 === 12) {
-				op = 0x0c00 | reader.uint8();
-			}
+		if (b0 <= 24) {
+			const op = b0 === 12 ? 0x0c00 | reader.uint8() : b0;
 			result.set(op, [...operands]);
-			operands.length = 0;
-		} else if (b0 === 22) {
-			// vsindex operator
-			result.set(22, [...operands]);
-			operands.length = 0;
-		} else if (b0 === 23) {
-			// blend operator
-			result.set(23, [...operands]);
-			operands.length = 0;
-		} else if (b0 === 24) {
-			// vstore operator
-			result.set(24, [...operands]);
-			operands.length = 0;
+			if (op === Cff2PrivateDictOp.blend && vstore) {
+				// At the default instance, only the deltas and count are
+				// consumed. The next operator uses the remaining operands.
+				const index = result.get(Cff2PrivateDictOp.vsindex)?.[0] ?? 0;
+				const regions = vstore.itemVariationData[index]?.regionIndexCount;
+				const count = operands.pop() ?? 0;
+				if (
+					regions === undefined ||
+					!Number.isInteger(count) ||
+					count <= 0 ||
+					count * (regions + 1) > operands.length
+				)
+					throw new RangeError("Invalid CFF2 Private DICT blend");
+				operands.length -= count * regions;
+			} else {
+				operands.length = 0;
+			}
 		} else if (b0 === 28) {
 			// 16-bit signed integer
 			operands.push(reader.int16());
@@ -325,7 +327,8 @@ function parseReal(reader: Reader): number {
 		}
 	}
 
-	return parseFloat(str);
+	// A decimal with no digits encodes zero, with or without a decimal point.
+	return str === "" || str === "." ? 0 : parseFloat(str);
 }
 
 /**
@@ -380,8 +383,11 @@ function parseCff2FDDict(reader: Reader): Cff2FDDict {
 /**
  * Parse CFF2 Private DICT
  */
-function parseCff2PrivateDict(reader: Reader): Cff2PrivateDict {
-	const dict = parseDict(reader);
+function parseCff2PrivateDict(
+	reader: Reader,
+	vstore: ItemVariationStore | null = null,
+): Cff2PrivateDict {
+	const dict = parseDict(reader, vstore);
 	const result: Cff2PrivateDict = {};
 
 	const dictEntries = [...dict];
@@ -539,10 +545,10 @@ function parseFDSelect(reader: Reader, numGlyphs: number): Cff2FDSelect {
 /**
  * Parse ItemVariationStore
  */
-function parseItemVariationStore(reader: Reader): ItemVariationStore {
-	const startOffset = reader.offset;
-
-	const _length = reader.uint16();
+function parseItemVariationStore(source: Reader): ItemVariationStore {
+	const length = source.uint16();
+	// All inner offsets are relative to the store following its length.
+	const reader = source.slice(source.offset, length);
 	const format = reader.uint16();
 	const variationRegionListOffset = reader.uint32();
 	const itemVariationDataCount = reader.uint16();
@@ -553,14 +559,23 @@ function parseItemVariationStore(reader: Reader): ItemVariationStore {
 	}
 
 	// Parse VariationRegionList
-	reader.seek(startOffset + variationRegionListOffset);
+	reader.seek(variationRegionListOffset);
 	const variationRegionList = parseVariationRegionList(reader);
 
 	// Parse ItemVariationData
 	const itemVariationData: ItemVariationData[] = [];
 	for (let i = 0; i < itemVariationDataOffsets.length; i++) {
 		const offset = itemVariationDataOffsets[i]!;
-		reader.seek(startOffset + offset);
+		if (offset === 0) {
+			itemVariationData.push({
+				itemCount: 0,
+				regionIndexCount: 0,
+				regionIndexes: [],
+				deltaSets: [],
+			});
+			continue;
+		}
+		reader.seek(offset);
 		itemVariationData.push(parseItemVariationData(reader));
 	}
 
@@ -600,7 +615,10 @@ function parseVariationRegionList(reader: Reader): VariationRegionList {
 function parseItemVariationData(reader: Reader): ItemVariationData {
 	const itemCount = reader.uint16();
 	const wordDeltaCount = reader.uint16();
-	const regionIndexCount = wordDeltaCount & 0x7fff;
+	const regionIndexCount = reader.uint16();
+	const wordCount = wordDeltaCount & 0x7fff;
+	if (wordCount > regionIndexCount)
+		throw new RangeError("Invalid variation word count");
 	const longWords = (wordDeltaCount & 0x8000) !== 0;
 
 	const regionIndexes: number[] = [];
@@ -612,10 +630,10 @@ function parseItemVariationData(reader: Reader): ItemVariationData {
 	for (let i = 0; i < itemCount; i++) {
 		const deltas: number[] = [];
 		for (let j = 0; j < regionIndexCount; j++) {
-			if (longWords) {
-				deltas.push(reader.int32());
+			if (j < wordCount) {
+				deltas.push(longWords ? reader.int32() : reader.int16());
 			} else {
-				deltas.push(reader.int16());
+				deltas.push(longWords ? reader.int16() : reader.int8());
 			}
 		}
 		deltaSets.push(deltas);
@@ -651,34 +669,7 @@ export function calculateVariationDelta(
 		const region = vstore.variationRegionList.regions[regionIndex];
 		if (!region) continue;
 
-		// Calculate scalar for this region
-		let scalar = 1.0;
-		for (let axis = 0; axis < region.axes.length; axis++) {
-			const coords = region.axes[axis]!;
-			const coord = normalizedCoords[axis] ?? 0;
-
-			if (coords.peakCoord === 0) {
-				continue;
-			}
-
-			if (coord < coords.startCoord || coord > coords.endCoord) {
-				scalar = 0;
-				break;
-			}
-
-			if (coord === coords.peakCoord) {
-				continue;
-			}
-
-			if (coord < coords.peakCoord) {
-				scalar *=
-					(coord - coords.startCoord) / (coords.peakCoord - coords.startCoord);
-			} else {
-				scalar *=
-					(coords.endCoord - coord) / (coords.endCoord - coords.peakCoord);
-			}
-		}
-
+		const scalar = calculateRegionScalar(region, normalizedCoords);
 		delta += scalar * (deltaSet[i] ?? 0);
 	}
 

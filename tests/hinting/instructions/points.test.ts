@@ -1074,7 +1074,7 @@ describe("Point Movement Instructions", () => {
 
 			MD(ctx, false);
 
-			expect(ctx.stack[0]).toBe(200);
+			expect(ctx.stack[0]).toBe(-200);
 		});
 
 		test("measures original distance", () => {
@@ -1089,7 +1089,7 @@ describe("Point Movement Instructions", () => {
 
 			MD(ctx, true);
 
-			expect(ctx.stack[0]).toBe(150);
+			expect(ctx.stack[0]).toBe(-150);
 		});
 
 		test("sets error for invalid p1 and pushes 0", () => {

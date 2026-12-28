@@ -178,7 +178,7 @@ describe("UnicodeBuffer", () => {
 			expect(buffer.language).toBeNull();
 		});
 
-		test("supports BCP 47 tags", () => {
+		test("stores the supplied language string verbatim", () => {
 			const buffer = new UnicodeBuffer();
 
 			buffer.setLanguage("en-US");

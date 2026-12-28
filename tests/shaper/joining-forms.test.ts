@@ -15,6 +15,18 @@ import { createShapePlan } from "../../src/shaper/shape-plan.ts";
 
 const font = await Font.fromFile("tests/fixtures/NotoNaskhArabic[wght].ttf");
 
+test("direction isolates interrupt Arabic joining while a word joiner is transparent", () => {
+	const forms = (cp: number) =>
+		shape(font, new UnicodeBuffer().addCodepoints([0x628, cp, 0x628]), {
+			script: "arab",
+			direction: "rtl",
+		}).glyphIds();
+	expect(forms(0x2060)).toEqual([321, 15, 3, 321, 19]);
+	for (const cp of [0x2066, 0x2067, 0x2068, 0x2069]) {
+		expect(forms(cp)).toEqual([321, 14, 3, 321, 14]);
+	}
+});
+
 test("ZWJ requests a joining form without receiving one", () => {
 	function ids(...cps: number[]) {
 		return shape(font, new UnicodeBuffer().addCodepoints(cps), {

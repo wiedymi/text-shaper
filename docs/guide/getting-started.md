@@ -97,7 +97,7 @@ The `shape()` function returns a `GlyphBuffer` with two parallel arrays:
   - `glyphId`: The glyph index in the font
   - `cluster`: Character cluster this glyph belongs to
   - `mask`: Feature application mask
-  - `codepoint`: Original Unicode codepoint
+  - `codepoint`: Code point associated with the glyph. Shaping can replace or add code points.
 
 - **positions**: Array of `GlyphPosition` objects containing:
   - `xAdvance`: Horizontal advance width

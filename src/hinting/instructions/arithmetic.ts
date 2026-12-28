@@ -2,6 +2,7 @@
  * Arithmetic and logic instructions
  */
 
+import { round } from "../rounding.ts";
 import type { ExecContext } from "../types.ts";
 
 function mulDiv(a: number, b: number, c: number): number {
@@ -89,8 +90,8 @@ export function DIV(ctx: ExecContext): void {
 		return;
 	}
 
-	// Result is (a * 64) / b for 26.6 precision (rounded)
-	ctx.stack[ctx.stackTop++] = mulDiv(a, 64, b);
+	// DIV truncates toward zero, unlike MUL.
+	ctx.stack[ctx.stackTop++] = mulDivNoRound(a, 64, b);
 }
 
 /** MUL - Multiply (26.6 fixed-point) */
@@ -261,8 +262,7 @@ export function ODD(ctx: ExecContext): void {
 		ctx.error = "ODD: stack underflow";
 		return;
 	}
-	// Round to nearest pixel and test bit 6
-	const rounded = (val + 32) & ~63;
+	const rounded = round(val, 0, ctx.GS);
 	ctx.stack[ctx.stackTop - 1] = rounded & 64 ? 1 : 0;
 }
 
@@ -273,8 +273,7 @@ export function EVEN(ctx: ExecContext): void {
 		ctx.error = "EVEN: stack underflow";
 		return;
 	}
-	// Round to nearest pixel and test bit 6
-	const rounded = (val + 32) & ~63;
+	const rounded = round(val, 0, ctx.GS);
 	ctx.stack[ctx.stackTop - 1] = rounded & 64 ? 0 : 1;
 }
 

@@ -1124,13 +1124,13 @@ describe("delta functions with mappings edge cases", () => {
 		expect(delta).toBe(10);
 	});
 
-	test("getTsbDelta with mapping - glyph beyond map length", () => {
+	test("getTsbDelta with mapping - repeats final entry beyond map length", () => {
 		const data = createVvarWithSparseMapping();
 		const reader = new Reader(new DataView(data));
 		const vvar = parseVvar(reader);
 
 		const delta = getTsbDelta(vvar, 50, [1.0]);
-		expect(delta).toBe(0);
+		expect(delta).toBe(20);
 	});
 
 	test("getBsbDelta with mapping - glyph within range", () => {
@@ -1160,13 +1160,13 @@ describe("delta functions with mappings edge cases", () => {
 		expect(delta).toBe(10);
 	});
 
-	test("getVorgDelta with mapping - glyph beyond map length", () => {
+	test("getVorgDelta with mapping - repeats final entry beyond map length", () => {
 		const data = createVvarWithSparseMapping();
 		const reader = new Reader(new DataView(data));
 		const vvar = parseVvar(reader);
 
 		const delta = getVorgDelta(vvar, 50, [1.0]);
-		expect(delta).toBe(0);
+		expect(delta).toBe(20);
 	});
 
 	test("getAdvanceHeightDelta with mapping - undefined entry in mapData", () => {

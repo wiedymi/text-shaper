@@ -43,10 +43,10 @@ export function floatToPixel(x: number, scale: number): number {
 }
 
 /**
- * Truncate to pixel (floor for positive, ceil for negative)
+ * Return the pixel containing a fixed-point coordinate.
  */
 export function truncPixel(x: number): number {
-	return x >> PIXEL_BITS;
+	return Math.floor(x / ONE_PIXEL);
 }
 
 /**
@@ -60,21 +60,21 @@ export function fracPixel(x: number): number {
  * Round to nearest pixel
  */
 export function roundPixel(x: number): number {
-	return (x + (ONE_PIXEL >> 1)) >> PIXEL_BITS;
+	return Math.floor((x + ONE_PIXEL / 2) / ONE_PIXEL);
 }
 
 /**
  * Floor to pixel boundary
  */
 export function floorPixel(x: number): number {
-	return x & ~PIXEL_MASK;
+	return Math.floor(x / ONE_PIXEL) * ONE_PIXEL;
 }
 
 /**
  * Ceiling to pixel boundary
  */
 export function ceilPixel(x: number): number {
-	return (x + PIXEL_MASK) & ~PIXEL_MASK;
+	return Math.floor((x + PIXEL_MASK) / ONE_PIXEL) * ONE_PIXEL;
 }
 
 /**
@@ -82,14 +82,14 @@ export function ceilPixel(x: number): number {
  * PIXEL_BITS=8 means 2 extra bits of precision vs 26.6
  */
 export function upscale(x: number): number {
-	return x << (PIXEL_BITS - F26DOT6_SHIFT);
+	return x * (ONE_PIXEL / F26DOT6_ONE);
 }
 
 /**
  * Downscale from internal format to 26.6
  */
 export function downscale(x: number): number {
-	return x >> (PIXEL_BITS - F26DOT6_SHIFT);
+	return Math.floor(x / (ONE_PIXEL / F26DOT6_ONE));
 }
 
 /**
@@ -133,7 +133,7 @@ export function divFix(a: number, b: number): number {
 export function hypot(x: number, y: number): number {
 	x = abs(x);
 	y = abs(y);
-	return x > y ? x + ((3 * y) >> 3) : y + ((3 * x) >> 3);
+	return Math.max(x, y) + Math.floor((3 * Math.min(x, y)) / 8);
 }
 
 /**

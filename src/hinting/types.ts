@@ -289,6 +289,8 @@ export interface ExecContext {
 	ppem: number;
 	// Point size
 	pointSize: number;
+	// Normalized coordinates in fvar axis order, absent for static fonts.
+	variationCoords?: number[];
 
 	// Scale factor from font units to 26.6 pixels
 	scale: number;
@@ -329,6 +331,19 @@ export function createGlyphZone(
 		tags: new Uint8Array(maxPoints),
 		contours: new Uint16Array(maxContours),
 	};
+}
+
+const twilightSelections = new WeakMap<ExecContext, number>();
+
+export function getTwilightSelections(ctx: ExecContext): number {
+	return twilightSelections.get(ctx) ?? 0;
+}
+
+/** Select a point zone from bytecode, including direct zone operands. */
+export function selectPointZone(ctx: ExecContext, zone: number): GlyphZone {
+	if (zone !== 0) return ctx.pts;
+	twilightSelections.set(ctx, getTwilightSelections(ctx) + 1);
+	return ctx.twilight;
 }
 
 /**
@@ -401,15 +416,15 @@ export function createExecContext(
 
 		codeRanges: new Map(),
 
-	ppem: 12,
-	pointSize: 12,
-	scale: 1,
-	scaleFix: 0x10000,
-	lightMode: false,
-	grayscale: true,
-	renderMode: "gray",
-	backwardCompatibility: 0,
-	isComposite: false,
+		ppem: 12,
+		pointSize: 12,
+		scale: 1,
+		scaleFix: 0x10000,
+		lightMode: false,
+		grayscale: true,
+		renderMode: "gray",
+		backwardCompatibility: 0,
+		isComposite: false,
 
 		error: null,
 
@@ -632,6 +647,18 @@ export const Opcode = {
  * Number of values popped from stack for each opcode
  */
 export const OpcodePops: Record<number, number> = {
+	[Opcode.FDEF]: 1,
+	[Opcode.IDEF]: 1,
+	[Opcode.SDPVTL_0]: 2,
+	[Opcode.SDPVTL_1]: 2,
+	[Opcode.SHC_0]: 1,
+	[Opcode.SHC_1]: 1,
+	[Opcode.SHZ_0]: 1,
+	[Opcode.SHZ_1]: 1,
+	[Opcode.ALIGNPTS]: 2,
+	[Opcode.UTP]: 1,
+	[Opcode.SANGW]: 1,
+	[Opcode.AA]: 1,
 	[Opcode.RS]: 1,
 	[Opcode.WS]: 2,
 	[Opcode.RCVT]: 1,

@@ -265,7 +265,7 @@ describe("Hinting Programs - Program Execution", () => {
 
 		expect(error).not.toBeNull();
 		expect(error).toContain("Unknown opcode");
-		expect(engine.fpgmExecuted).toBe(true); // Still marked as executed
+		expect(engine.fpgmExecuted).toBe(false); // A failed program is not ready for reuse.
 	});
 
 	test("setSize calculates scale factor", () => {

@@ -1267,6 +1267,7 @@ describe("cff2 table", () => {
 			const w = new BinaryWriter();
 			w.uint16(2); // itemCount
 			w.uint16(3); // wordDeltaCount (3 regions, no long words)
+			w.uint16(3); // regionIndexCount
 			// regionIndexes
 			w.uint16(0);
 			w.uint16(1);
@@ -1291,6 +1292,7 @@ describe("cff2 table", () => {
 			const w = new BinaryWriter();
 			w.uint16(1); // itemCount
 			w.uint16(0x8002); // wordDeltaCount = 2 regions + long words flag (bit 15)
+			w.uint16(2); // regionIndexCount
 			// regionIndexes
 			w.uint16(0);
 			w.uint16(1);

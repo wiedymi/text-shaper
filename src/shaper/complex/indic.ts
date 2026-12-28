@@ -1,3 +1,5 @@
+import type { UnicodeBuffer } from "../../buffer/unicode-buffer.ts";
+import type { Font } from "../../font/font.ts";
 import { applyLigatureSubst, GsubLookupType } from "../../font/tables/gsub.ts";
 import type { GlyphInfo } from "../../types.ts";
 import type { ShapePlan } from "../shape-plan.ts";
@@ -138,6 +140,54 @@ export function isIndic(cp: number): boolean {
 	);
 }
 
+// Canonically decomposable dependent vowels in the supported Indic and
+// USE scripts. Independent vowels and letters with a nukta stay intact.
+const splitVowels = new Set([
+	0x09cb, 0x09cc, 0x0b48, 0x0b4b, 0x0b4c, 0x0bca, 0x0bcb, 0x0bcc, 0x0c48,
+	0x0cc0, 0x0cc7, 0x0cc8, 0x0cca, 0x0ccb, 0x0d4a, 0x0d4b, 0x0d4c, 0x0dda,
+	0x0ddc, 0x0ddd, 0x0dde, 0x1b3b, 0x1b3d, 0x1b40, 0x1b41, 0x1b43, 0x1112e,
+	0x1112f, 0x1134b, 0x1134c, 0x113c5, 0x113c7, 0x113c8, 0x114bb, 0x114bc,
+	0x114be, 0x115ba, 0x115bb, 0x11938,
+]);
+
+/** Split dependent vowels before ordering their components around the base. */
+export function splitIndicVowels(
+	font: Font,
+	buffer: Pick<UnicodeBuffer, "codepoints" | "clusters">,
+) {
+	const { codepoints, clusters } = buffer;
+	let result: Pick<UnicodeBuffer, "codepoints" | "clusters"> | undefined;
+	for (let i = 0; i < codepoints.length; i++) {
+		const cp = codepoints[i]!;
+		if (splitVowels.has(cp)) {
+			const parts = String.fromCodePoint(cp).normalize("NFD");
+			let supported = true;
+			for (const part of parts) {
+				if (!font.glyphId(part.codePointAt(0)!)) {
+					supported = false;
+					break;
+				}
+			}
+			if (supported) {
+				result ??= {
+					codepoints: codepoints.slice(0, i),
+					clusters: clusters.slice(0, i),
+				};
+				for (const part of parts) {
+					result.codepoints.push(part.codePointAt(0)!);
+					result.clusters.push(clusters[i]!);
+				}
+				continue;
+			}
+		}
+		if (result) {
+			result.codepoints.push(cp);
+			result.clusters.push(clusters[i]!);
+		}
+	}
+	return result ?? buffer;
+}
+
 // Compact range covering the frequently visited Indic blocks. Category X
 // is zero, so reserve zero for an uninitialized slot.
 const categories = new Uint8Array(0x0d80 - 0x0900);
@@ -259,9 +309,21 @@ function classifyIndic(cp: number): IndicCategory {
 		// Common patterns for Indic scripts
 		if (offset >= 0x01 && offset <= 0x03) return IndicCategory.SM; // Anusvara etc
 		if (offset >= 0x05 && offset <= 0x14) return IndicCategory.V; // Vowels
+		if (cp === 0x0ab0) return IndicCategory.Ra;
 		if (offset >= 0x15 && offset <= 0x39) return IndicCategory.C; // Consonants
 		if (offset === 0x3c) return IndicCategory.N; // Nukta
-		if (offset >= 0x3e && offset <= 0x4c) return IndicCategory.M; // Matras
+		if (
+			(offset >= 0x3e && offset <= 0x4c) ||
+			cp === 0xb56 ||
+			cp === 0xb57 ||
+			cp === 0xbd7 ||
+			cp === 0xc55 ||
+			cp === 0xc56 ||
+			cp === 0xcd5 ||
+			cp === 0xcd6 ||
+			cp === 0xd57
+		)
+			return IndicCategory.M;
 		if (offset === 0x4d) return IndicCategory.H; // Virama
 		return IndicCategory.X;
 	}
@@ -526,27 +588,34 @@ function endsInHalant(infos: GlyphInfo[], end: number): boolean {
 	return getIndicCategory(infos[end - 2]?.codepoint ?? 0) !== IndicCategory.M;
 }
 
-// A visible virama stops reph movement. If the font can form a half RA,
-// the next consonant remains the base of the conjunct.
-function hasHalfForm(
+// Check the selected lookups before deciding which consonant is the base.
+function formsLigature(
 	plan: ShapePlan,
-	ra: GlyphInfo,
-	virama: GlyphInfo,
+	infos: GlyphInfo[],
+	start: number,
+	length: number,
+	mask = 0,
 ): boolean {
+	let ids: number[] | undefined;
 	for (const { lookup, featureMask } of plan.gsubLookups) {
 		if (
 			lookup.type !== GsubLookupType.Ligature ||
-			!featureMask ||
-			!(featureMask & IndicFeatureMask.half)
+			(mask ? !((featureMask ?? 0) & mask) : featureMask) ||
+			!lookup.digest.mayHave(infos[start]!.glyphId)
 		)
 			continue;
-		if (
-			applyLigatureSubst(lookup, [ra.glyphId, virama.glyphId], 0)?.consumed ===
-			2
-		)
-			return true;
+		if (!ids) {
+			ids = [];
+			for (let i = start; i < start + length; i++) ids.push(infos[i]!.glyphId);
+		}
+		if (applyLigatureSubst(lookup, ids, 0)?.consumed === length) return true;
 	}
 	return false;
+}
+
+// Telugu requests its reph with a joiner. Other scripts use Ra and halant.
+function rephLength(ra: number): number {
+	return ra === 0x0c30 ? 3 : 2;
 }
 
 function parseSyllable(
@@ -561,13 +630,19 @@ function parseSyllable(
 	// Only Ra followed by a halant can form a reph.
 	const first = infos[start]?.codepoint ?? 0;
 	let hasReph = false;
+	const halant = infos[start + 1]?.codepoint ?? 0;
+	const length = rephLength(first);
 	if (
-		getIndicCategory(first) === IndicCategory.Ra &&
 		!afterFinalHalant &&
-		getIndicCategory(infos[start + 1]?.codepoint ?? 0) === IndicCategory.H
+		(getIndicCategory(first) === IndicCategory.Ra ||
+			first === 0x0b30 ||
+			first === 0x0cb0 ||
+			first === 0x0c30) &&
+		getIndicCategory(halant) === IndicCategory.H &&
+		(length === 2 || infos[start + 2]?.codepoint === 0x200d)
 	) {
-		const next = getIndicCategory(infos[start + 2]?.codepoint ?? 0);
-		hasReph =
+		const next = getIndicCategory(infos[start + length]?.codepoint ?? 0);
+		const hasBase =
 			next === IndicCategory.C ||
 			next === IndicCategory.Ra ||
 			next === IndicCategory.V ||
@@ -577,7 +652,16 @@ function parseSyllable(
 					infos[start + 3]?.codepoint === 0x94d &&
 					infos[start + 4]?.codepoint === 0x200d
 				));
-		if (hasReph) pos += 2;
+		hasReph = hasBase;
+		if (first !== 0x0930 && first !== 0x09b0) {
+			// Only move a sequence covered by the selected font's reph lookups.
+			hasReph =
+				(hasBase || length === 3) &&
+				halant === first + 0x1d &&
+				plan !== undefined &&
+				formsLigature(plan, infos, start, length, IndicFeatureMask.rphf);
+		}
+		if (hasReph && hasBase) pos += length;
 	}
 
 	// Find base consonant (last consonant before matras/end)
@@ -620,7 +704,21 @@ function parseSyllable(
 			cat === IndicCategory.Ra ||
 			joinedPlaceholder
 		) {
-			lastConsonant = pos;
+			// A subscript or post-base consonant cannot take the vowel or
+			// request a half form from the main consonant.
+			if (
+				lastConsonant < 0 ||
+				!plan ||
+				!(
+					isBengali(cp) ||
+					isTelugu(cp) ||
+					isKannada(cp) ||
+					(hasReph && first === 0x0b30)
+				) ||
+				getIndicCategory(infos[pos - 1]!.codepoint) !== IndicCategory.H ||
+				!formsLigature(plan, infos, pos - 1, 2)
+			)
+				lastConsonant = pos;
 			pos++;
 			if (
 				(joinedPlaceholder && isJoiner(infos[pos]?.codepoint ?? 0)) ||
@@ -639,6 +737,15 @@ function parseSyllable(
 			}
 			if (next === IndicCategory.H) {
 				pos++;
+				// A surviving Tamil virama stays before the next left vowel.
+				// A full conjunct, such as ksha, instead takes the vowel as a unit.
+				if (
+					isTamil(cp) &&
+					plan &&
+					getIndicCategory(infos[pos]?.codepoint ?? 0) === IndicCategory.C &&
+					!formsLigature(plan, infos, pos - 2, 3)
+				)
+					break;
 				// A Ra after an orphan halant is a separate base. Its own
 				// halant still permits a following Ra ligature.
 				if (
@@ -648,7 +755,7 @@ function parseSyllable(
 						(hasReph &&
 							pos === start + 4 &&
 							plan &&
-							!hasHalfForm(plan, info, infos[pos - 1]!)))
+							!formsLigature(plan, infos, pos - 2, 2, IndicFeatureMask.half)))
 				)
 					break;
 
@@ -917,8 +1024,9 @@ export function getMatraPosition(cp: number): MatraPosition {
 
 	// Oriya
 	if (cp >= 0x0b00 && cp <= 0x0b7f) {
-		// Pre-base: ି (0B3F)
-		if (cp === 0x0b3f) return MatraPosition.PreBase;
+		// E moves before the base. I and the AI length mark sit above it.
+		if (cp === 0x0b47) return MatraPosition.PreBase;
+		if (cp === 0x0b3f || cp === 0x0b56) return MatraPosition.AboveBase;
 		// Below-base: ୁ ୂ ୃ (0B41-0B43)
 		if (cp >= 0x0b41 && cp <= 0x0b43) return MatraPosition.BelowBase;
 		return MatraPosition.PostBase;
@@ -946,6 +1054,9 @@ function setSyllableMasks(
 	index: number,
 ): boolean {
 	let hasPreBase = false;
+	const rephEnd = syllable.hasReph
+		? syllable.start + rephLength(infos[syllable.start]!.codepoint)
+		: syllable.start;
 	// Mark syllable boundaries in mask
 	for (let j = syllable.start; j < syllable.end; j++) {
 		const info = infos[j];
@@ -1011,7 +1122,7 @@ function setSyllableMasks(
 			}
 
 			// Reph handling
-			if (syllable.hasReph && j < syllable.start + 2) {
+			if (j < rephEnd) {
 				info.mask |= IndicFeatureMask.rphf;
 			}
 
@@ -1082,12 +1193,73 @@ export function shapeIndic(
 		afterFinalHalant =
 			infos[syllable.end]?.codepoint === 0x930 &&
 			endsInHalant(infos, syllable.end);
-		// Only a pre-base sign, reph or final non-joiner can change glyph order.
+		// Set masks in logical order, before moving vowels around the base.
 		const moves = setSyllableMasks(infos, syllable, index++);
+		if (syllable.baseConsonant + 3 < syllable.end)
+			moveVowelsBeforeStack(infos, syllable, preBase, mergeClusters);
 		if (moves && syllable.end > start + 1)
 			reorderSyllable(infos, syllable, preBase, mergeClusters);
 		start = syllable.end;
 	}
+}
+
+// Telugu and Kannada vowels attach to the main consonant before its
+// subscripts. Bengali below-base vowels precede post-base ya.
+// Odia above-base vowels stay with the main consonant before the reph.
+function moveVowelsBeforeStack(
+	infos: GlyphInfo[],
+	{ start: syllableStart, baseConsonant, end, hasReph }: Syllable,
+	moving: GlyphInfo[],
+	mergeClusters: boolean,
+): void {
+	const start = baseConsonant + 1;
+	const virama = infos[start]!.codepoint;
+	if (
+		virama !== 0x9cd &&
+		virama !== 0xc4d &&
+		virama !== 0xccd &&
+		!(virama === 0xb4d && hasReph && infos[syllableStart]!.codepoint === 0x0b30)
+	)
+		return;
+	let first = start;
+	while (
+		first + 1 < end &&
+		infos[first]!.codepoint === virama &&
+		getIndicCategory(infos[first + 1]!.codepoint) === IndicCategory.C
+	)
+		first += 2;
+	if (
+		first === start ||
+		(virama === 0x9cd && infos[first - 1]!.codepoint !== 0x9af)
+	)
+		return;
+	let after = first;
+	while (after < end) {
+		const cp = infos[after]!.codepoint;
+		if (getIndicCategory(cp) !== IndicCategory.M) break;
+		if (
+			(virama === 0x9cd && (cp < 0x9c1 || cp > 0x9c4)) ||
+			(virama === 0xb4d && cp !== 0x0b3f && cp !== 0x0b56) ||
+			cp === 0xc43 ||
+			cp === 0xc44 ||
+			cp === 0xcc3 ||
+			cp === 0xcc4 ||
+			cp === 0xcd5 ||
+			cp === 0xcd6
+		)
+			break;
+		moving.push(infos[after++]!);
+	}
+	if (!moving.length) return;
+	if (mergeClusters) {
+		const cluster = infos[start]!.cluster;
+		const tail = infos[first - 1]!.cluster;
+		while (after < end && infos[after]!.cluster === tail) after++;
+		for (let i = start + 1; i < after; i++) infos[i]!.cluster = cluster;
+	}
+	infos.copyWithin(start + moving.length, start, first);
+	for (let i = 0; i < moving.length; i++) infos[start + i] = moving[i]!;
+	moving.length = 0;
 }
 
 function reorderSyllable(
@@ -1097,8 +1269,13 @@ function reorderSyllable(
 	mergeClusters: boolean,
 ): void {
 	const { start, end, baseConsonant, hasReph } = syllable;
+	const first = infos[start]?.codepoint ?? 0;
+	const length = hasReph ? rephLength(first) : 0;
+	const rephEnd = start + length;
+	const mergeWholeReph =
+		first === 0x0930 || first === 0x09b0 || first === 0x0ab0;
 	let rephTail: number | undefined;
-	if (mergeClusters && hasReph) {
+	if (mergeClusters && hasReph && mergeWholeReph) {
 		const cluster = infos[start]!.cluster;
 		const last = infos[end - 1]!;
 		if (
@@ -1149,6 +1326,7 @@ function reorderSyllable(
 	let tailCluster: number | undefined;
 	let joinedHalant = false;
 	let nonJoiner = false;
+	let rephBase = baseConsonant;
 
 	for (let i = write; i < end; i++) {
 		const info = infos[i];
@@ -1177,7 +1355,16 @@ function reorderSyllable(
 				if (infos[j]!.codepoint !== 0x94d) preBase.push(infos[j]!);
 			preBase.push(info);
 			crossed = write;
-			tailCluster = nonJoiner && !joinedHalant ? undefined : infos[i]!.cluster;
+			// In monotone character mode only the left half of a split
+			// vowel crosses the base. Keep the right half at its source.
+			const next = infos[i + 1];
+			const split =
+				next?.cluster === info.cluster &&
+				info.cluster !== infos[first - 1]!.cluster &&
+				String.fromCharCode(info.codepoint, next.codepoint).normalize("NFC")
+					.length === 1;
+			tailCluster =
+				split || (nonJoiner && !joinedHalant) ? undefined : infos[i]!.cluster;
 		} else {
 			if (nonJoiner && getIndicCategory(info!.codepoint) === IndicCategory.M)
 				nonJoiner = false;
@@ -1186,7 +1373,7 @@ function reorderSyllable(
 		}
 	}
 	if (preBase.length) {
-		let at = hasReph ? start + 2 : start;
+		let at = rephEnd;
 		// A joined consonant takes the half form. When the halant
 		// survives immediately before the last sign, insert after it.
 		if (joinedHalant) {
@@ -1232,9 +1419,20 @@ function reorderSyllable(
 						infos[j]!.cluster = cluster;
 			}
 		}
+		if (at <= baseConsonant) rephBase += preBase.length;
 		infos.copyWithin(at + preBase.length, at, write);
 		for (let k = 0; k < preBase.length; k++)
 			infos[at + k] = preBase[preBase.length - 1 - k]!;
+		// Only the leftmost vowel at a word boundary takes the initial form.
+		const previous = infos[start - 1]?.codepoint;
+		if (
+			at <= baseConsonant &&
+			(previous === undefined ||
+				(previous >= 0 &&
+					previous <= 0x10ffff &&
+					/[\p{Cc}\p{N}\p{P}\p{S}\p{Z}]/u.test(String.fromCodePoint(previous))))
+		)
+			infos[at]!.mask |= IndicFeatureMask.init;
 		preBase.length = 0;
 	}
 
@@ -1244,41 +1442,63 @@ function reorderSyllable(
 			infos[j]!.cluster = infos[start]!.cluster;
 	}
 
-	if (hasReph && end > start + 2) {
-		// Reph is at positions start and start+1 (Ra + Halant)
-		// Move to end of syllable, before final consonant markers
-		const rephRa = infos[start];
-		const rephH = infos[start + 1];
-
-		if (rephRa && rephH) {
-			// Find insertion point: after matras, before syllable modifiers
-			let rephTarget = end - 1;
-
-			// Adjust for any syllable modifiers at the end
-			while (rephTarget > baseConsonant) {
-				const targetInfo = infos[rephTarget];
-				if (!targetInfo) break;
-
-				const cat = getIndicCategory(targetInfo.codepoint);
-				if (
-					cat === IndicCategory.SM ||
-					cat === IndicCategory.A ||
-					(cat === IndicCategory.H &&
-						getIndicCategory(infos[rephTarget - 1]?.codepoint ?? 0) ===
-							IndicCategory.M)
-				) {
-					rephTarget--;
-				} else {
-					break;
-				}
-			}
-
-			// Only move if target is different from current position
-			if (rephTarget > start + 1) {
-				infos.copyWithin(start, start + 2, rephTarget + 1);
-				infos[rephTarget - 1] = rephRa;
-				infos[rephTarget] = rephH;
-			}
+	if (!hasReph || end <= rephEnd) return;
+	let target = end - 1;
+	if (first === 0x0b30) {
+		// Odia reph follows the main consonant, its above-base vowels
+		// and a terminal halant. Subscript consonants follow the reph.
+		target = rephBase + 1;
+		for (; target < end; target++) {
+			const cp = infos[target]?.codepoint ?? 0;
+			const next = getIndicCategory(infos[target + 1]?.codepoint ?? 0);
+			if (
+				cp !== 0x0b3f &&
+				cp !== 0x0b56 &&
+				getIndicCategory(cp) !== IndicCategory.N &&
+				!(
+					cp === 0x0b4d &&
+					next !== IndicCategory.C &&
+					next !== IndicCategory.Ra
+				)
+			)
+				break;
+		}
+		target--;
+	} else {
+		// Other rephs follow the vowels and precede the syllable modifiers.
+		while (target > baseConsonant) {
+			const info = infos[target];
+			if (!info) break;
+			const cat = getIndicCategory(info.codepoint);
+			if (
+				cat !== IndicCategory.SM &&
+				cat !== IndicCategory.A &&
+				!(
+					cat === IndicCategory.H &&
+					getIndicCategory(infos[target - 1]?.codepoint ?? 0) ===
+						IndicCategory.M
+				)
+			)
+				break;
+			target--;
 		}
 	}
+	if (target < rephEnd) return;
+
+	if (mergeClusters && !mergeWholeReph) {
+		const cluster = infos[start]!.cluster;
+		const tail = infos[target]!.cluster;
+		let after = target + 1;
+		while (after < infos.length && infos[after]!.cluster === tail) after++;
+		for (let j = start + 1; j < after; j++) infos[j]!.cluster = cluster;
+	}
+	const ra = infos[start];
+	const halant = infos[start + 1];
+	if (!ra || !halant) return;
+	const joiner = length === 3 ? infos[start + 2] : undefined;
+	infos.copyWithin(start, rephEnd, target + 1);
+	const at = target - length + 1;
+	infos[at] = ra;
+	infos[at + 1] = halant;
+	if (joiner) infos[target] = joiner;
 }

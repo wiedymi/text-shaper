@@ -33,6 +33,14 @@ export function parseVmtx(
 	numberOfVMetrics: number,
 	numGlyphs: number,
 ): VmtxTable {
+	if (
+		numberOfVMetrics < 1 ||
+		numberOfVMetrics > numGlyphs ||
+		2 * (numberOfVMetrics + numGlyphs) > reader.remaining
+	) {
+		throw new RangeError("Invalid vmtx metric count or table length");
+	}
+
 	const vMetrics: VerticalMetric[] = [];
 
 	// Read full vertical metrics

@@ -4,21 +4,35 @@ import {
 	getVariationGlyphId,
 	isVariationSelector,
 } from "../font/tables/cmap.ts";
-import { ClusterLevel } from "../types.ts";
+import { ClusterLevel, type GlyphInfo } from "../types.ts";
+import { isHiddenControl } from "./glyph-properties.ts";
+import { verticalPunctuationCodepoint } from "./vertical.ts";
+
+/** Check a source pair before a fallback replaces either code point. */
+export function hasEncodedVariation(
+	font: Font,
+	base: number,
+	selector: number | undefined,
+): boolean {
+	return (
+		selector !== undefined &&
+		isVariationSelector(selector) &&
+		getVariationGlyphId(font.cmap, base, selector) !== undefined
+	);
+}
 
 /**
  * Resolve Unicode variation sequences against the font's cmap format 14
- * subtable. For each <base, variation selector> pair the base glyph is
- * remapped to the variation glyph when the font defines one, and the
- * selector is merged into the base's cluster. The selector glyph itself is
- * kept in the buffer so GSUB/morx rules can still match it; it is removed
- * afterwards by hideVariationSelectors().
+ * subtable. Consume each matched selector before substitution. Keep an
+ * unmatched selector available to GSUB and morx.
  *
  * Returns true if the buffer contains any variation selector.
  */
 export function applyVariationSelectors(
 	font: Font,
 	buffer: GlyphBuffer,
+	mirror?: (cp: number) => number,
+	verticalFallback?: boolean,
 ): boolean {
 	const infos = buffer.infos;
 	let sawSelector = false;
@@ -33,39 +47,53 @@ export function applyVariationSelectors(
 				info.cluster = base.cluster;
 			continue;
 		}
-		const remapped = getVariationGlyphId(
-			font.cmap,
-			base.codepoint,
-			info.codepoint,
-		);
+		let cp = base.codepoint;
+		// Resolve the selector against the same character as nominal mapping.
+		const rotated =
+			verticalFallback && verticalPunctuationCodepoint(cp, mirror);
+		if (rotated && font.glyphId(rotated)) cp = rotated;
+		else if (mirror) {
+			const mirrored = mirror(cp);
+			if (mirrored !== cp && font.glyphId(mirrored)) cp = mirrored;
+		}
+		const remapped = getVariationGlyphId(font.cmap, cp, info.codepoint);
 		if (remapped !== undefined) {
 			base.glyphId = remapped;
+			info.cluster = base.cluster;
+			buffer.markDeleted(i);
 		}
-		info.cluster = base.cluster;
 	}
 	return sawSelector;
 }
 
-/**
- * Remove selectors after a base before pair positioning. Leading selectors
- * have no base to merge into. Return their count for default-ignorable handling.
- */
-export function hideVariationSelectors(buffer: GlyphBuffer): number {
-	const infos = buffer.infos;
-	let leading = 0;
-	while (
-		leading < infos.length &&
-		isVariationSelector(infos[leading]!.codepoint)
-	)
-		leading++;
-	for (let i = leading; i < infos.length; i++) {
-		const info = infos[i];
-		if (info && isVariationSelector(info.codepoint)) {
-			buffer.markDeleted(i);
-		}
-	}
-	if (buffer.hasPendingDeletions()) {
-		buffer.compact();
+/** Record the original leading selectors before layout can separate them. */
+export function leadingVariationSelectors(
+	buffer: GlyphBuffer,
+): ReadonlySet<GlyphInfo> | undefined {
+	let leading: Set<GlyphInfo> | undefined;
+	for (const info of buffer.infos) {
+		if (!isVariationSelector(info.codepoint)) break;
+		leading ??= new Set();
+		leading.add(info);
 	}
 	return leading;
+}
+
+/** Remove unused non-leading selectors before pair positioning. */
+export function hideVariationSelectors(
+	font: Font,
+	buffer: GlyphBuffer,
+	leading: ReadonlySet<GlyphInfo> | undefined,
+): void {
+	const infos = buffer.infos;
+	for (let i = 0; i < infos.length; i++) {
+		const info = infos[i]!;
+		if (
+			isVariationSelector(info.codepoint) &&
+			!leading?.has(info) &&
+			isHiddenControl(font, info)
+		)
+			buffer.markDeleted(i);
+	}
+	if (buffer.hasPendingDeletions()) buffer.compact();
 }

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { parseGvar, parsePackedDeltas } from "../../../src/font/tables/gvar.ts";
 import { Reader } from "../../../src/font/binary/reader.ts";
+import { getGlyphDeltas } from "../../../src/font/tables/glyf.ts";
+import { parseGvar, parsePackedDeltas } from "../../../src/font/tables/gvar.ts";
 
 function createGvarBuffer(options: {
 	axisCount: number;
@@ -174,8 +175,10 @@ function createGvarBuffer(options: {
 			}
 		}
 
+		const bytes = 4 + tuplesBuffer.length + serialDataBuffer.length;
+		// Short offsets count words, so the next glyph must start on an even byte.
 		const glyphData = new Uint8Array(
-			4 + tuplesBuffer.length + serialDataBuffer.length,
+			options.use32BitOffsets ? bytes : bytes + (bytes & 1),
 		);
 		const dataOffset = 4 + tuplesBuffer.length;
 
@@ -513,4 +516,88 @@ describe("getGlyphDelta with synthetic data", () => {
 		expect(delta.x).toBe(0);
 		expect(delta.y).toBe(0);
 	});
+});
+
+test("glyph data cannot borrow tuple bytes after its ending offset", () => {
+	const data = createGvarBuffer({
+		axisCount: 1,
+		glyphCount: 1,
+		use32BitOffsets: true,
+		glyphs: [{ tuples: [{
+			embedPeak: true, peakTuple: [1], privatePoints: true,
+			pointNumbers: [0], xDeltas: [1], yDeltas: [2],
+		}] }],
+	});
+	const view = new DataView(data.buffer);
+	view.setUint32(24, view.getUint32(24) - 1);
+	expect(() => parseGvar(new Reader(view), 1)).toThrow(RangeError);
+});
+
+test("repeated point numbers accumulate every delta", async () => {
+	const { getGlyphDelta } = await import("../../../src/font/tables/gvar.ts");
+	const data = createGvarBuffer({
+		axisCount: 1,
+		glyphCount: 1,
+		use32BitOffsets: true,
+		glyphs: [{ tuples: [{
+			embedPeak: true, peakTuple: [1], privatePoints: true,
+			pointNumbers: [0, 0], xDeltas: [8, -3], yDeltas: [5, 7],
+		}] }],
+	});
+	const table = parseGvar(new Reader(new DataView(data.buffer)), 1);
+	expect(getGlyphDelta(table, 0, 0, [1])).toEqual({ x: 5, y: 12 });
+});
+
+test("sparse gvar interpolation accumulates repeated phantom points", () => {
+	const data = createGvarBuffer({
+		axisCount: 1,
+		glyphCount: 1,
+		glyphs: [
+			{
+				tuples: [
+					{
+						embedPeak: true,
+						peakTuple: [1],
+						privatePoints: true,
+						pointNumbers: [3, 3, 4],
+						xDeltas: [0, 0, 0],
+						yDeltas: [100, 100, -200],
+					},
+				],
+			},
+		],
+	});
+	const table = parseGvar(new Reader(new DataView(data.buffer)), 1);
+	const outline = [[{ x: 10, y: 20, onCurve: true }]];
+	const deltas = getGlyphDeltas(table, 0, 5, [0.5], outline, false);
+	expect(deltas.slice(-2)).toEqual([
+		{ x: 0, y: 100 },
+		{ x: 0, y: -100 },
+	]);
+});
+
+test("empty glyphs retain all four phantom points regardless of query order", async () => {
+	const { getGlyphDelta } = await import("../../../src/font/tables/gvar.ts");
+	const data = createGvarBuffer({
+		axisCount: 1,
+		glyphCount: 1,
+		use32BitOffsets: true,
+		glyphs: [{ tuples: [{
+			embedPeak: true, peakTuple: [1], privatePoints: true,
+			pointNumbers: [], xDeltas: [5, 7, 9, 11], yDeltas: [1, 2, 3, 4],
+		}] }],
+	});
+	for (const count of [undefined, () => 0]) {
+		const table = parseGvar(new Reader(new DataView(data.buffer)), 1, count);
+		expect(getGlyphDelta(table, 0, 0, [1])).toEqual({ x: 5, y: 1 });
+		expect(getGlyphDelta(table, 0, 3, [1])).toEqual({ x: 11, y: 4 });
+	}
+});
+
+test("non-intermediate tuples stop at the peak on either side of zero", async () => {
+	const { calculateTupleScalar } = await import("../../../src/font/tables/gvar.ts");
+	for (const sign of [-1, 1]) {
+		expect(calculateTupleScalar([sign * 0.5], [sign * 0.75], null, null)).toBe(0);
+		expect(calculateTupleScalar([sign * 0.5], [sign * 0.5], null, null)).toBe(1);
+	}
 });

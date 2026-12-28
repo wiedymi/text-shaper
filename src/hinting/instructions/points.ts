@@ -5,23 +5,22 @@
  */
 
 import { compensate, round } from "../rounding.ts";
-import { scaleFUnits } from "../scale.ts";
+import { mulFix, scaleFUnits } from "../scale.ts";
 import {
-	CodeRange,
 	type ExecContext,
 	type F26Dot6,
 	type GlyphZone,
 	type Point,
-	RoundMode,
+	selectPointZone,
 	TouchFlag,
+	type UnitVector,
 } from "../types.ts";
 
-function dotFix14(
-	ax: F26Dot6,
-	ay: F26Dot6,
-	bx: number,
-	by: number,
-): F26Dot6 {
+function dotFix14(ax: F26Dot6, ay: F26Dot6, bx: number, by: number): F26Dot6 {
+	// A fixed-point unit component selects an exact axis even if the
+	// other component retained a small residue during normalization.
+	if (bx === 0x4000) return ax;
+	if (by === 0x4000) return ay;
 	const c = ax * bx + ay * by;
 	const rounded = c + 0x2000 + (c < 0 ? -1 : 0);
 	return Math.floor(rounded / 0x4000);
@@ -33,26 +32,31 @@ function mulFix14(a: F26Dot6, b: number): F26Dot6 {
 	return Math.floor(rounded / 0x4000);
 }
 
-function dotFix14Vectors(ax: number, ay: number, bx: number, by: number): number {
-	const c = ax * bx + ay * by;
-	const rounded = c + 0x2000 + (c < 0 ? -1 : 0);
-	return Math.floor(rounded / 0x4000);
+function projectDelta(a: Point, b: Point, vector: UnitVector): F26Dot6 {
+	return dotFix14(a.x - b.x, a.y - b.y, vector.x, vector.y);
 }
 
-function dualProjectOrusDelta(
+function hasDesignCoordinates(ctx: ExecContext, zone: GlyphZone): boolean {
+	return zone !== ctx.twilight && zone.orus.length >= zone.nPoints;
+}
+
+function originalDistance(
 	ctx: ExecContext,
 	zone1: GlyphZone,
 	p1: number,
 	zone2: GlyphZone,
 	p2: number,
 ): F26Dot6 {
-	const pt1 = zone1.orus[p1];
-	const pt2 = zone2.orus[p2];
-	if (!pt1 || !pt2) return 0;
-
-	const dx = pt1.x - pt2.x;
-	const dy = pt1.y - pt2.y;
-	const dist = dotFix14(dx, dy, ctx.GS.dualVector.x, ctx.GS.dualVector.y);
+	// Twilight points have no design coordinates. For outline points, scale
+	// the difference once to avoid rounding both endpoints independently.
+	const vector = ctx.GS.dualVector;
+	if (
+		ctx.isComposite ||
+		!hasDesignCoordinates(ctx, zone1) ||
+		!hasDesignCoordinates(ctx, zone2)
+	)
+		return projectDelta(zone1.org[p1], zone2.org[p2], vector);
+	const dist = projectDelta(zone1.orus[p1], zone2.orus[p2], vector);
 	return scaleFUnits(dist, ctx.scaleFix);
 }
 
@@ -73,7 +77,18 @@ function mulDiv(a: number, b: number, c: number): number {
 		sign = -sign;
 	}
 
-	const result = Math.floor((a * b + (c >> 1)) / c);
+	const half = Math.floor(c / 2);
+	const numerator = a * b + half;
+	let result = Math.floor(numerator / c);
+	// Keep both sides of the rounding threshold distinct for wide spans.
+	if (
+		numerator > Number.MAX_SAFE_INTEGER &&
+		Number.isSafeInteger(a) &&
+		Number.isSafeInteger(b) &&
+		Number.isSafeInteger(c)
+	) {
+		result = Number((BigInt(a) * BigInt(b) + BigInt(half)) / BigInt(c));
+	}
 	return sign < 0 ? -result : result;
 }
 
@@ -91,52 +106,68 @@ export function dualProject(ctx: ExecContext, p: Point): F26Dot6 {
 	return dotFix14(p.x, p.y, ctx.GS.dualVector.x, ctx.GS.dualVector.y);
 }
 
-/**
- * Move a point along the freedom vector
- */
+enum Movement {
+	Direct,
+	Original,
+	Shift,
+}
+
+function touchMask(vector: UnitVector): number {
+	return (vector.x ? TouchFlag.X : 0) | (vector.y ? TouchFlag.Y : 0);
+}
+
+/** Move and touch a point along the effective movement vector. */
 export function movePoint(
 	ctx: ExecContext,
 	zone: GlyphZone,
 	pointIndex: number,
 	distance: F26Dot6,
 ): void {
-	const pt = zone.cur[pointIndex];
+	zone.tags[pointIndex] |= moveAlongVector(
+		ctx,
+		zone.cur[pointIndex],
+		distance,
+		Movement.Direct,
+	);
+}
 
-	// Calculate movement along freedom vector
-	// freedom vector is in 2.14 format, so divide by 0x4000
+function moveAlongVector(
+	ctx: ExecContext,
+	pt: Point,
+	distance: F26Dot6,
+	mode: Movement,
+): number {
 	const fv = ctx.GS.freeVector;
 	const pv = ctx.GS.projVector;
-
-	// Calculate dot product of freedom and projection vectors (F2Dot14)
-	const dot = dotFix14Vectors(fv.x, fv.y, pv.x, pv.y);
-
-	if (dot === 0) {
-		// Vectors are perpendicular, can't move
-		return;
+	const dot = (fv.x * pv.x + fv.y * pv.y + 0x2000) >> 14;
+	// FreeType 2.15 suppresses nearly perpendicular movements altogether.
+	if (Math.abs(dot) < 0x1555) return 0;
+	let compatibility =
+		mode === Movement.Original ? 0 : ctx.backwardCompatibility;
+	// Direct moves on an exact axis must not move or touch the other axis.
+	// SHP, SHC and SHZ instead use the full projected displacement.
+	if (dot >= 0x3ffe && mode !== Movement.Shift) {
+		if (fv.x === 0x4000) {
+			if (!compatibility) pt.x += distance;
+			return TouchFlag.X;
+		}
+		if (fv.y === 0x4000) {
+			if (compatibility !== 0x7) pt.y += distance;
+			return TouchFlag.Y;
+		}
 	}
 
-	// Scale distance by freedom/projection relationship
-	const dx = mulDiv(distance, fv.x, dot);
-	const dy = mulDiv(distance, fv.y, dot);
-	let moveX = dx;
-	let moveY = dy;
+	// FreeType allows both components of diagonal direct moves when
+	// projecting horizontally, even after IUP in compatibility mode.
+	if (mode === Movement.Direct && pv.y === 0) compatibility = 0;
 
-	// Backward compatibility (light hinting): ignore X moves, and block
-	// all moves after both IUP[x] and IUP[y] have run.
-	if (ctx.backwardCompatibility) {
-		if (fv.x !== 0) moveX = 0;
-		if (fv.y !== 0 && ctx.backwardCompatibility === 0x7) moveY = 0;
-	}
-
-	pt.x += moveX;
-	pt.y += moveY;
-
-	// Twilight points have no true original positions; keep org in sync.
-	if (zone === ctx.twilight) {
-		const orgPt = zone.org[pointIndex];
-		orgPt.x += moveX;
-		orgPt.y += moveY;
-	}
+	// The movement vector is 16.16. Round only after applying it.
+	const divisor = dot >= 0x3ffe ? 0x4000 : dot;
+	if (fv.x && !compatibility)
+		pt.x += mulFix(distance, Math.trunc((fv.x * 0x10000) / divisor));
+	if (fv.y && compatibility !== 0x7)
+		pt.y += mulFix(distance, Math.trunc((fv.y * 0x10000) / divisor));
+	return touchMask(fv);
 }
 
 /**
@@ -173,14 +204,7 @@ export function touchPoint(
 	zone: GlyphZone,
 	pointIndex: number,
 ): void {
-	// Set touch flag based on freedom vector direction
-	const fv = ctx.GS.freeVector;
-	if (fv.y !== 0) {
-		zone.tags[pointIndex] |= TouchFlag.Y;
-	}
-	if (fv.x !== 0) {
-		zone.tags[pointIndex] |= TouchFlag.X;
-	}
+	zone.tags[pointIndex] |= touchMask(ctx.GS.freeVector);
 }
 
 // =============================================================================
@@ -207,7 +231,6 @@ export function MDAP(ctx: ExecContext, doRound: boolean): void {
 	}
 
 	movePoint(ctx, zone, pointIndex, distance);
-	touchPoint(ctx, zone, pointIndex);
 
 	ctx.GS.rp0 = pointIndex;
 	ctx.GS.rp1 = pointIndex;
@@ -233,6 +256,14 @@ export function MIAP(ctx: ExecContext, doRound: boolean): void {
 	}
 
 	let cvtDistance = ctx.cvt[cvtIndex];
+	if (zone === ctx.twilight) {
+		// MIAP initializes the original position before rounding the current one.
+		const org = zone.org[pointIndex];
+		org.x = mulFix14(cvtDistance, ctx.GS.freeVector.x);
+		org.y = mulFix14(cvtDistance, ctx.GS.freeVector.y);
+		zone.cur[pointIndex].x = org.x;
+		zone.cur[pointIndex].y = org.y;
+	}
 	const currentPos = getCurrent(ctx, zone, pointIndex);
 
 	if (doRound) {
@@ -250,7 +281,6 @@ export function MIAP(ctx: ExecContext, doRound: boolean): void {
 
 	const distance = cvtDistance - currentPos;
 	movePoint(ctx, zone, pointIndex, distance);
-	touchPoint(ctx, zone, pointIndex);
 
 	ctx.GS.rp0 = pointIndex;
 	ctx.GS.rp1 = pointIndex;
@@ -267,15 +297,6 @@ export function MDRP(ctx: ExecContext, flags: number): void {
 	const setRp0 = (flags & 0x10) !== 0;
 	const keepMinDist = (flags & 0x08) !== 0;
 	const doRound = (flags & 0x04) !== 0;
-	const distanceType = flags & 0x03;
-	let roundState = ctx.GS.roundState;
-	if (distanceType === 1) {
-		roundState = RoundMode.ToGrid;
-	} else if (distanceType === 2) {
-		roundState = RoundMode.ToHalfGrid;
-	} else if (distanceType === 3) {
-		roundState = RoundMode.ToDoubleGrid;
-	}
 
 	const zp0 = ctx.zp0;
 	const zp1 = ctx.zp1;
@@ -292,8 +313,7 @@ export function MDRP(ctx: ExecContext, flags: number): void {
 	}
 
 	// Get original distance (using dual projection vector)
-	let orgDist =
-		getOriginal(ctx, zp1, pointIndex) - getOriginal(ctx, zp0, rp0);
+	let orgDist = originalDistance(ctx, zp1, pointIndex, zp0, rp0);
 
 	// Single width cut-in test
 	if (
@@ -304,15 +324,8 @@ export function MDRP(ctx: ExecContext, flags: number): void {
 	}
 
 	const comp = compensate(orgDist, ctx.GS);
-	let distance: F26Dot6;
-	if (doRound) {
-		const savedRound = ctx.GS.roundState;
-		ctx.GS.roundState = roundState;
-		distance = round(orgDist, comp, ctx.GS);
-		ctx.GS.roundState = savedRound;
-	} else {
-		distance = orgDist + comp;
-	}
+	// Low flag bits select engine compensation, never a different grid.
+	let distance = doRound ? round(orgDist, comp, ctx.GS) : orgDist + comp;
 
 	// Apply minimum distance
 	if (keepMinDist) {
@@ -328,11 +341,13 @@ export function MDRP(ctx: ExecContext, flags: number): void {
 	}
 
 	// Calculate actual movement needed
-	const currentDist =
-		getCurrent(ctx, zp1, pointIndex) - getCurrent(ctx, zp0, rp0);
+	const currentDist = projectDelta(
+		zp1.cur[pointIndex],
+		zp0.cur[rp0],
+		ctx.GS.projVector,
+	);
 	const move = distance - currentDist;
 	movePoint(ctx, zp1, pointIndex, move);
-	touchPoint(ctx, zp1, pointIndex);
 
 	ctx.GS.rp1 = ctx.GS.rp0;
 	ctx.GS.rp2 = pointIndex;
@@ -353,15 +368,6 @@ export function MIRP(ctx: ExecContext, flags: number): void {
 	const setRp0 = (flags & 0x10) !== 0;
 	const keepMinDist = (flags & 0x08) !== 0;
 	const doRound = (flags & 0x04) !== 0;
-	const distanceType = flags & 0x03;
-	let roundState = ctx.GS.roundState;
-	if (distanceType === 1) {
-		roundState = RoundMode.ToGrid;
-	} else if (distanceType === 2) {
-		roundState = RoundMode.ToHalfGrid;
-	} else if (distanceType === 3) {
-		roundState = RoundMode.ToDoubleGrid;
-	}
 
 	const zp0 = ctx.zp0;
 	const zp1 = ctx.zp1;
@@ -380,10 +386,6 @@ export function MIRP(ctx: ExecContext, flags: number): void {
 		ctx.error = `MIRP: invalid rp0 ${rp0}`;
 		return;
 	}
-
-	// Get original distance for comparison
-	const orgDist =
-		getOriginal(ctx, zp1, pointIndex) - getOriginal(ctx, zp0, rp0);
 
 	// Get CVT distance (cvt[-1] = 0)
 	let cvtDist = cvtIndex === -1 ? 0 : ctx.cvt[cvtIndex];
@@ -407,7 +409,12 @@ export function MIRP(ctx: ExecContext, flags: number): void {
 		ctx.zp1.cur[pointIndex].y = ctx.zp1.org[pointIndex].y;
 	}
 
-	// Auto-flip test.
+	// The twilight initialization determines the sign used by auto-flip.
+	const orgDist = projectDelta(
+		zp1.org[pointIndex],
+		zp0.org[rp0],
+		ctx.GS.dualVector,
+	);
 	if (ctx.GS.autoFlip) {
 		if ((orgDist ^ cvtDist) < 0) {
 			cvtDist = -cvtDist;
@@ -425,10 +432,7 @@ export function MIRP(ctx: ExecContext, flags: number): void {
 				distance = orgDist;
 			}
 		}
-		const savedRound = ctx.GS.roundState;
-		ctx.GS.roundState = roundState;
 		distance = round(distance, comp, ctx.GS);
-		ctx.GS.roundState = savedRound;
 	} else {
 		distance = distance + comp;
 	}
@@ -447,11 +451,13 @@ export function MIRP(ctx: ExecContext, flags: number): void {
 	}
 
 	// Calculate actual movement needed
-	const currentDist =
-		getCurrent(ctx, zp1, pointIndex) - getCurrent(ctx, zp0, rp0);
+	const currentDist = projectDelta(
+		zp1.cur[pointIndex],
+		zp0.cur[rp0],
+		ctx.GS.projVector,
+	);
 	const move = distance - currentDist;
 	movePoint(ctx, zp1, pointIndex, move);
-	touchPoint(ctx, zp1, pointIndex);
 
 	ctx.GS.rp1 = ctx.GS.rp0;
 	ctx.GS.rp2 = pointIndex;
@@ -475,9 +481,11 @@ export function SHP(ctx: ExecContext, useRp1: boolean): void {
 	}
 
 	// Calculate shift amount from reference point movement
-	const orgRef = project(ctx, refZone.org[refPoint]);
-	const curRef = getCurrent(ctx, refZone, refPoint);
-	const shift = curRef - orgRef;
+	const shift = projectDelta(
+		refZone.cur[refPoint],
+		refZone.org[refPoint],
+		ctx.GS.projVector,
+	);
 
 	// Apply to loop count points
 	const zone = ctx.zp2;
@@ -492,7 +500,7 @@ export function SHP(ctx: ExecContext, useRp1: boolean): void {
 			return;
 		}
 
-		movePoint(ctx, zone, pointIndex, shift);
+		moveAlongVector(ctx, zone.cur[pointIndex], shift, Movement.Shift);
 		touchPoint(ctx, zone, pointIndex);
 	}
 }
@@ -514,24 +522,28 @@ export function SHC(ctx: ExecContext, useRp1: boolean): void {
 	}
 
 	const zone = ctx.zp2;
-	if (contourIndex < 0 || contourIndex >= zone.nContours) {
+	// The twilight zone has a single virtual contour containing all its points.
+	const twilight = zone === ctx.twilight;
+	if (contourIndex < 0 || contourIndex >= (twilight ? 1 : zone.nContours)) {
 		ctx.error = `SHC: invalid contour ${contourIndex}`;
 		return;
 	}
 
 	// Calculate shift amount
-	const orgRef = project(ctx, refZone.org[refPoint]);
-	const curRef = getCurrent(ctx, refZone, refPoint);
-	const shift = curRef - orgRef;
+	const shift = projectDelta(
+		refZone.cur[refPoint],
+		refZone.org[refPoint],
+		ctx.GS.projVector,
+	);
 
 	// Get contour bounds
 	const start = contourIndex === 0 ? 0 : zone.contours[contourIndex - 1] + 1;
-	const end = zone.contours[contourIndex];
+	const end = twilight ? zone.nPoints - 1 : zone.contours[contourIndex];
 
 	// Shift all points in contour (except reference point if in same zone)
 	for (let i = start; i <= end; i++) {
 		if (zone === refZone && i === refPoint) continue;
-		movePoint(ctx, zone, i, shift);
+		moveAlongVector(ctx, zone.cur[i], shift, Movement.Shift);
 		touchPoint(ctx, zone, i);
 	}
 }
@@ -552,17 +564,23 @@ export function SHZ(ctx: ExecContext, useRp1: boolean): void {
 		return;
 	}
 
-	const zone = zoneIndex === 0 ? ctx.twilight : ctx.pts;
+	const zone = selectPointZone(ctx, zoneIndex);
 
 	// Calculate shift amount
-	const orgRef = project(ctx, refZone.org[refPoint]);
-	const curRef = getCurrent(ctx, refZone, refPoint);
-	const shift = curRef - orgRef;
+	const shift = projectDelta(
+		refZone.cur[refPoint],
+		refZone.org[refPoint],
+		ctx.GS.projVector,
+	);
 
-	// Shift all points in zone (except reference point if in same zone)
-	for (let i = 0; i < zone.nPoints; i++) {
+	// The glyph's phantom points follow the last outline contour.
+	const limit =
+		zone === ctx.twilight
+			? zone.nPoints
+			: Math.min(zone.nPoints, (zone.contours[zone.nContours - 1] ?? -1) + 1);
+	for (let i = 0; i < limit; i++) {
 		if (zone === refZone && i === refPoint) continue;
-		movePoint(ctx, zone, i, shift);
+		moveAlongVector(ctx, zone.cur[i], shift, Movement.Shift);
 		// Note: SHZ doesn't set touch flags
 	}
 }
@@ -588,11 +606,6 @@ function movePointFree(
 		if (ctx.backwardCompatibility !== 0x7) {
 			zone.cur[pointIndex].y += dy;
 		}
-	}
-	if (zone === ctx.twilight) {
-		const orgPt = zone.org[pointIndex];
-		if (fv.x !== 0 && !ctx.backwardCompatibility) orgPt.x += dx;
-		if (fv.y !== 0 && ctx.backwardCompatibility !== 0x7) orgPt.y += dy;
 	}
 }
 
@@ -621,7 +634,7 @@ export function SHPIX(ctx: ExecContext): void {
 				inTwilight ||
 				(ctx.backwardCompatibility !== 0x7 &&
 					((ctx.isComposite && ctx.GS.freeVector.y !== 0) ||
-						(zone.tags[pointIndex] & TouchFlag.Y)))
+						zone.tags[pointIndex] & TouchFlag.Y))
 			) {
 				movePointFree(ctx, zone, pointIndex, 0, dy);
 				touchPoint(ctx, zone, pointIndex);
@@ -651,13 +664,22 @@ export function IP(ctx: ExecContext): void {
 		return;
 	}
 
-	// Get original and current ranges between reference points.
-	const orgRange =
-		getOriginal(ctx, ctx.zp1, rp2) - getOriginal(ctx, ctx.zp0, rp1);
-	const curRange =
-		getCurrent(ctx, ctx.zp1, rp2) - getCurrent(ctx, ctx.zp0, rp1);
-	const orgBase = getOriginal(ctx, ctx.zp0, rp1);
-	const curBase = getCurrent(ctx, ctx.zp0, rp1);
+	// The scale cancels in the ratio. Keep design precision unless a twilight
+	// zone requires all three points to use scaled original coordinates.
+	const coords =
+		hasDesignCoordinates(ctx, ctx.zp0) &&
+		hasDesignCoordinates(ctx, ctx.zp1) &&
+		hasDesignCoordinates(ctx, ctx.zp2)
+			? "orus"
+			: "org";
+	const orgBase = ctx.zp0[coords][rp1];
+	const curBase = ctx.zp0.cur[rp1];
+	const orgRange = projectDelta(
+		ctx.zp1[coords][rp2],
+		orgBase,
+		ctx.GS.dualVector,
+	);
+	const curRange = projectDelta(ctx.zp1.cur[rp2], curBase, ctx.GS.projVector);
 
 	const zone = ctx.zp2;
 	const count = ctx.GS.loop;
@@ -671,8 +693,16 @@ export function IP(ctx: ExecContext): void {
 			return;
 		}
 
-		const orgDist = getOriginal(ctx, zone, pointIndex) - orgBase;
-		const curDist = getCurrent(ctx, zone, pointIndex) - curBase;
+		const orgDist = projectDelta(
+			zone[coords][pointIndex],
+			orgBase,
+			ctx.GS.dualVector,
+		);
+		const curDist = projectDelta(
+			zone.cur[pointIndex],
+			curBase,
+			ctx.GS.projVector,
+		);
 
 		let newDist: F26Dot6;
 		if (orgDist !== 0) {
@@ -686,7 +716,6 @@ export function IP(ctx: ExecContext): void {
 		}
 
 		movePoint(ctx, zone, pointIndex, newDist - curDist);
-		touchPoint(ctx, zone, pointIndex);
 	}
 }
 
@@ -703,7 +732,7 @@ export function ALIGNRP(ctx: ExecContext): void {
 		return;
 	}
 
-	const refPos = getCurrent(ctx, ctx.zp0, rp0);
+	const ref = ctx.zp0.cur[rp0];
 
 	const zone = ctx.zp1;
 	const count = ctx.GS.loop;
@@ -717,11 +746,9 @@ export function ALIGNRP(ctx: ExecContext): void {
 			return;
 		}
 
-		const curPos = getCurrent(ctx, zone, pointIndex);
-		const distance = refPos - curPos;
+		const distance = projectDelta(ref, zone.cur[pointIndex], ctx.GS.projVector);
 
 		movePoint(ctx, zone, pointIndex, distance);
-		touchPoint(ctx, zone, pointIndex);
 	}
 }
 
@@ -748,13 +775,24 @@ export function MSIRP(ctx: ExecContext, setRp0: boolean): void {
 		return;
 	}
 
+	if (zp1 === ctx.twilight) {
+		const org = zp1.org[pointIndex];
+		org.x = zp0.org[rp0].x;
+		org.y = zp0.org[rp0].y;
+		moveAlongVector(ctx, org, distance, Movement.Original);
+		zp1.cur[pointIndex].x = org.x;
+		zp1.cur[pointIndex].y = org.y;
+	}
+
 	// Calculate current distance and move to achieve desired distance
-	const currentDist =
-		getCurrent(ctx, zp1, pointIndex) - getCurrent(ctx, zp0, rp0);
+	const currentDist = projectDelta(
+		zp1.cur[pointIndex],
+		zp0.cur[rp0],
+		ctx.GS.projVector,
+	);
 	const move = distance - currentDist;
 
 	movePoint(ctx, zp1, pointIndex, move);
-	touchPoint(ctx, zp1, pointIndex);
 
 	ctx.GS.rp1 = ctx.GS.rp0;
 	ctx.GS.rp2 = pointIndex;
@@ -813,7 +851,10 @@ export function ISECT(ctx: ExecContext): void {
 	const dotproduct = mulDiv(dax, dbx, 0x40) + mulDiv(day, dby, 0x40);
 
 	const pt = zone2.cur[point];
-	if (Math.abs(discriminant) * 19 > Math.abs(dotproduct) && discriminant !== 0) {
+	if (
+		Math.abs(discriminant) * 19 > Math.abs(dotproduct) &&
+		discriminant !== 0
+	) {
 		const val = mulDiv(dx, -dby, 0x40) + mulDiv(dy, dbx, 0x40);
 		const rx = mulDiv(val, dax, discriminant);
 		const ry = mulDiv(val, day, discriminant);
@@ -821,8 +862,8 @@ export function ISECT(ctx: ExecContext): void {
 		pt.y = pa0.y + ry;
 	} else {
 		// Fallback: average of endpoints
-		pt.x = (pa0.x + pa1.x + pb0.x + pb1.x) >> 2;
-		pt.y = (pa0.y + pa1.y + pb0.y + pb1.y) >> 2;
+		pt.x = Math.trunc((pa0.x + pa1.x + pb0.x + pb1.x) / 4);
+		pt.y = Math.trunc((pa0.y + pa1.y + pb0.y + pb1.y) / 4);
 	}
 
 	zone2.tags[point] |= TouchFlag.Both;
@@ -837,8 +878,8 @@ export function ALIGNPTS(ctx: ExecContext): void {
 	const p2 = ctx.stack[--ctx.stackTop];
 	const p1 = ctx.stack[--ctx.stackTop];
 
-	const zone1 = ctx.zp0;
-	const zone2 = ctx.zp1;
+	const zone1 = ctx.zp1;
+	const zone2 = ctx.zp0;
 
 	if (p1 < 0 || p1 >= zone1.nPoints) {
 		ctx.error = `ALIGNPTS: invalid point ${p1}`;
@@ -849,18 +890,15 @@ export function ALIGNPTS(ctx: ExecContext): void {
 		return;
 	}
 
-	// Get current positions projected
-	const pos1 = getCurrent(ctx, zone1, p1);
-	const pos2 = getCurrent(ctx, zone2, p2);
-
-	// Move both to midpoint
-	const mid = (pos1 + pos2) >> 1;
-
-	movePoint(ctx, zone1, p1, mid - pos1);
-	movePoint(ctx, zone2, p2, mid - pos2);
-
-	touchPoint(ctx, zone1, p1);
-	touchPoint(ctx, zone2, p2);
+	// Move the two points equally, including odd distances in 26.6 units.
+	const distance = projectDelta(
+		zone2.cur[p2],
+		zone1.cur[p1],
+		ctx.GS.projVector,
+	);
+	const half = Math.trunc(distance / 2);
+	movePoint(ctx, zone1, p1, half);
+	movePoint(ctx, zone2, p2, -half);
 }
 
 // =============================================================================
@@ -903,7 +941,10 @@ export function SCFS(ctx: ExecContext): void {
 
 	const current = getCurrent(ctx, zone, pointIndex);
 	movePoint(ctx, zone, pointIndex, coord - current);
-	touchPoint(ctx, zone, pointIndex);
+	if (zone === ctx.twilight) {
+		zone.org[pointIndex].x = zone.cur[pointIndex].x;
+		zone.org[pointIndex].y = zone.cur[pointIndex].y;
+	}
 }
 
 // =============================================================================
@@ -929,15 +970,9 @@ export function MD(ctx: ExecContext, useOriginal: boolean): void {
 		return;
 	}
 
-	let distance: F26Dot6;
-
-	if (useOriginal) {
-		distance = getOriginal(ctx, zone1, p2) - getOriginal(ctx, zone0, p1);
-	} else {
-		distance = getCurrent(ctx, zone1, p2) - getCurrent(ctx, zone0, p1);
-	}
-
-	ctx.stack[ctx.stackTop++] = distance;
+	ctx.stack[ctx.stackTop++] = useOriginal
+		? originalDistance(ctx, zone0, p1, zone1, p2)
+		: projectDelta(zone0.cur[p1], zone1.cur[p2], ctx.GS.projVector);
 }
 
 // =============================================================================
@@ -960,10 +995,13 @@ export function MPS(ctx: ExecContext): void {
 
 /** FLIPPT - Flip on-curve/off-curve flag */
 export function FLIPPT(ctx: ExecContext): void {
-	if (ctx.backwardCompatibility === 0x7) return;
 	const zone = ctx.pts;
 	const count = ctx.GS.loop;
 	ctx.GS.loop = 1;
+	if (ctx.backwardCompatibility === 0x7) {
+		ctx.stackTop -= count;
+		return;
+	}
 
 	for (let i = 0; i < count; i++) {
 		const pointIndex = ctx.stack[--ctx.stackTop];
@@ -984,9 +1022,9 @@ export function FLIPPT(ctx: ExecContext): void {
 
 /** FLIPRGON - Set on-curve flag for range */
 export function FLIPRGON(ctx: ExecContext): void {
-	if (ctx.backwardCompatibility === 0x7) return;
 	const endPoint = ctx.stack[--ctx.stackTop];
 	const startPoint = ctx.stack[--ctx.stackTop];
+	if (ctx.backwardCompatibility === 0x7) return;
 
 	const zone = ctx.pts;
 
@@ -1002,9 +1040,9 @@ export function FLIPRGON(ctx: ExecContext): void {
 
 /** FLIPRGOFF - Clear on-curve flag for range */
 export function FLIPRGOFF(ctx: ExecContext): void {
-	if (ctx.backwardCompatibility === 0x7) return;
 	const endPoint = ctx.stack[--ctx.stackTop];
 	const startPoint = ctx.stack[--ctx.stackTop];
+	if (ctx.backwardCompatibility === 0x7) return;
 
 	const zone = ctx.pts;
 

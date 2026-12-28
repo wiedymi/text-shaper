@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
 	ClusterLevel,
 	Font,
+	feature,
 	GlyphBuffer,
 	shape,
 	shapeInto,
@@ -59,7 +60,11 @@ test("keep separate accents when the font lacks the composed glyph", async () =>
 test("leading marks and variation selectors keep their source boundaries", async () => {
 	const font = await Font.fromFile(path);
 	const input = new UnicodeBuffer().addStr("\u0301\u0323e\ufe0f\u0301!");
-	const out = shape(font, input);
+	const composed = shape(font, input);
+	expect(composed.glyphIds()).toEqual([1775, 1770, 618, 1427]);
+	expect(composed.clusters()).toEqual([0, 0, 2, 5]);
+	// Inspect the original source boundaries without the font's e + acute ligature.
+	const out = shape(font, input, { features: [feature("ccmp", false)] });
 	expect(out.infos.map((g) => g.codepoint)).toEqual([
 		0x323, 0x301, 101, 0x301, 33,
 	]);

@@ -139,6 +139,21 @@ describe("svg table", () => {
 			expect(svg.documentRecords[0]?.svgDoc).toBe(svgDoc);
 		});
 
+		test("resolves the SVG document list from the table start", async () => {
+			const svgDoc =
+				'<svg xmlns="http://www.w3.org/2000/svg"><g id="glyph7"><circle r="10"/></g></svg>';
+			const buffer = await createSvgTableData([
+				{ startGlyphID: 7, endGlyphID: 7, svgDoc, compress: true },
+			]);
+			const offset = 16;
+			const bytes = new Uint8Array(offset + buffer.byteLength);
+			bytes.set(new Uint8Array(buffer), offset);
+			const reader = new Reader(bytes.buffer);
+			reader.seek(offset);
+
+			expect(getSvgDocument(parseSvg(reader), 7)).toBe(svgDoc);
+		});
+
 		test("parses SVG table with multiple documents", async () => {
 			const svgDoc1 = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/></svg>';
 			const svgDoc2 = '<svg xmlns="http://www.w3.org/2000/svg"><rect width="20" height="20"/></svg>';
@@ -222,7 +237,7 @@ describe("svg table", () => {
 			expect(svg.documentRecords[0]?.svgDoc).toBe(svgDoc);
 		});
 
-		test("detects gzip magic bytes and attempts decompression", async () => {
+		test("returns decoded SVG text for a gzipped document", async () => {
 			const svgDoc = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/></svg>';
 			const buffer = await createSvgTableData([
 				{ startGlyphID: 1, endGlyphID: 1, svgDoc, compress: true },
@@ -231,8 +246,7 @@ describe("svg table", () => {
 			const svg = parseSvg(reader);
 
 			expect(svg.documentRecords.length).toBe(1);
-			// decompressGzip returns data as-is, so it will be decoded as compressed bytes
-			expect(typeof svg.documentRecords[0]?.svgDoc).toBe("string");
+			expect(getSvgDocument(svg, 1)).toBe(svgDoc);
 		});
 
 		test("handles gzip magic bytes fallback to plain decode", async () => {

@@ -202,16 +202,17 @@ function parseBaseScriptRecord(
 		langSysData.push({ tag, offset });
 	}
 
+	// Script-relative offsets of zero denote absent tables.
 	const baseValues = parseBaseValues(
-		reader,
-		scriptOffset + baseValuesOffset,
+		scriptReader,
+		baseValuesOffset,
 		baseTagList,
 	);
-	const defaultMinMax = parseMinMax(reader, scriptOffset + defaultMinMaxOffset);
+	const defaultMinMax = parseMinMax(scriptReader, defaultMinMaxOffset);
 
 	for (let i = 0; i < langSysData.length; i++) {
 		const item = langSysData[i]!;
-		const minMax = parseMinMax(reader, scriptOffset + item.offset);
+		const minMax = parseMinMax(scriptReader, item.offset);
 		if (minMax) {
 			baseLangSysRecords.set(item.tag, minMax);
 		}
@@ -267,13 +268,14 @@ function parseAxisTable(reader: Reader, axisOffset: number): AxisTable | null {
 }
 
 export function parseBase(reader: Reader): BaseTable {
+	const table = reader.offset ? reader.sliceFrom(reader.offset) : reader;
 	const majorVersion = reader.uint16();
 	const minorVersion = reader.uint16();
 	const horizAxisOffset = reader.uint16();
 	const vertAxisOffset = reader.uint16();
 
-	const horizAxis = parseAxisTable(reader, horizAxisOffset);
-	const vertAxis = parseAxisTable(reader, vertAxisOffset);
+	const horizAxis = parseAxisTable(table, horizAxisOffset);
+	const vertAxis = parseAxisTable(table, vertAxisOffset);
 
 	return {
 		majorVersion,
@@ -329,7 +331,7 @@ export function getDefaultBaseline(
 	return { tag, coordinate };
 }
 
-/** Get min/max extent for a script/language */
+/** Get min/max extents for a script, with optional language overrides. */
 export function getMinMaxExtent(
 	base: BaseTable,
 	scriptTag: number,
@@ -344,21 +346,15 @@ export function getMinMaxExtent(
 	);
 	if (!scriptRecord) return null;
 
-	// Try language-specific first
-	if (languageTag !== undefined) {
-		const langMinMax = scriptRecord.baseLangSysRecords.get(languageTag);
-		if (langMinMax) {
-			return { minCoord: langMinMax.minCoord, maxCoord: langMinMax.maxCoord };
-		}
-	}
+	const langMinMax =
+		languageTag === undefined
+			? undefined
+			: scriptRecord.baseLangSysRecords.get(languageTag);
+	const defaultMinMax = scriptRecord.defaultMinMax;
+	if (!langMinMax && !defaultMinMax) return null;
 
-	// Fall back to default
-	if (scriptRecord.defaultMinMax) {
-		return {
-			minCoord: scriptRecord.defaultMinMax.minCoord,
-			maxCoord: scriptRecord.defaultMinMax.maxCoord,
-		};
-	}
-
-	return null;
+	return {
+		minCoord: langMinMax?.minCoord ?? defaultMinMax?.minCoord ?? null,
+		maxCoord: langMinMax?.maxCoord ?? defaultMinMax?.maxCoord ?? null,
+	};
 }

@@ -91,8 +91,6 @@ export function getMarkAttachmentType(lookupFlag: uint16): number {
 // pairs. Decode just the records selected by the plan until a caller
 // requests the entire editable array.
 const pending = Symbol("pending");
-type LayoutScripts = ScriptList & { [pending]?: RecordIndex<ScriptRecord> };
-type LayoutFeatures = FeatureList & { [pending]?: RecordIndex<FeatureRecord> };
 
 class RecordIndex<T> {
 	constructor(
@@ -135,13 +133,29 @@ function indexedList<K extends string, T>(
 			this[pending] = new RecordIndex(records, null, parse);
 		},
 	};
-	return (reader: Reader) => {
-		const count = reader.uint16();
-		reader.ensureRemaining(count * 6);
-		const index = new RecordIndex<T>(new Array(count), reader, parse);
-		return Object.defineProperty({ [pending]: index }, key, descriptor) as {
-			[pending]: RecordIndex<T>;
-		} & Record<K, T[]>;
+	return {
+		parse(reader: Reader) {
+			const count = reader.uint16();
+			reader.ensureRemaining(count * 6);
+			const index = new RecordIndex<T>(new Array(count), reader, parse);
+			return Object.defineProperty({ [pending]: index }, key, descriptor) as {
+				[pending]: RecordIndex<T>;
+			} & Record<K, T[]>;
+		},
+		encoded(list: object) {
+			const index = (list as { [pending]?: RecordIndex<T> })[pending];
+			if (!index?.reader) return;
+			// Only use the encoded directory when the public field still resolves
+			// to its lazy getter. A local override may hide an inherited getter.
+			for (
+				let owner: object | null = list;
+				owner;
+				owner = Object.getPrototypeOf(owner)
+			) {
+				const field = Object.getOwnPropertyDescriptor(owner, key);
+				if (field) return field.get === descriptor.get ? index : undefined;
+			}
+		},
 	};
 }
 
@@ -158,11 +172,12 @@ const layoutFeatures = indexedList("features", (reader) => {
 
 /** Parse ScriptList */
 export function parseScriptList(reader: Reader): ScriptList {
+	const start = reader.offset;
 	const scriptCount = reader.uint16();
 	reader.ensureRemaining(scriptCount * 6);
 	// Keep the list cursor on the next tag. All nested reads use one
 	// bounded cursor with offsets relative to the start of this list.
-	const records = reader.sliceFrom(0);
+	const records = reader.sliceFrom(start);
 	const scripts: ScriptRecord[] = new Array(scriptCount);
 	for (let i = 0; i < scriptCount; i++) {
 		const scriptTag = reader.tag();
@@ -207,9 +222,10 @@ function parseLangSys(reader: Reader, offset: number): LangSys {
 
 /** Parse FeatureList */
 export function parseFeatureList(reader: Reader): FeatureList {
+	const start = reader.offset;
 	const featureCount = reader.uint16();
 	reader.ensureRemaining(featureCount * 6);
-	const records = reader.sliceFrom(0);
+	const records = reader.sliceFrom(start);
 	const features: FeatureRecord[] = new Array(featureCount);
 	for (let i = 0; i < featureCount; i++) {
 		const featureTag = reader.tag();
@@ -222,13 +238,14 @@ export function parseFeatureList(reader: Reader): FeatureList {
 
 /** Parse lookup headers (does not parse subtables) */
 export function parseLookupHeaders(reader: Reader): LookupHeader[] {
+	const start = reader.offset;
 	const lookupCount = reader.uint16();
 	const lookupOffsets = reader.uint16Array(lookupCount);
 
 	const headers: LookupHeader[] = [];
 	for (let i = 0; i < lookupOffsets.length; i++) {
 		const offset = lookupOffsets[i]!;
-		const lookupReader = reader.sliceFrom(offset);
+		const lookupReader = reader.sliceFrom(start + offset);
 		headers.push(parseLookupHeader(lookupReader));
 	}
 
@@ -282,7 +299,7 @@ export function preferredScript(
 	fallback?: Tag,
 	last?: Tag,
 ): Script | null {
-	const index = (scriptList as LayoutScripts)[pending];
+	const index = layoutScripts.encoded(scriptList);
 	const reader = index?.reader;
 	const records = reader ? index.records : scriptList.scripts;
 	let alternateIndex = -1,
@@ -331,6 +348,35 @@ export function findLangSys(
 	return script.defaultLangSys;
 }
 
+// Search the tag directory without decoding unrelated lookup lists.
+export function findFeatureIndex(list: FeatureList, tag: Tag): number {
+	const index = layoutFeatures.encoded(list);
+	const reader = index?.reader;
+	const records = reader ? index.records : list.features;
+	for (let i = 0; i < records.length; i++) {
+		const featureTag = records[i]?.featureTag ?? reader?.[uint32At](2 + i * 6);
+		if (featureTag === tag) return i;
+	}
+	return -1;
+}
+
+/** Check a language system's feature tags without decoding lookup lists. */
+export function hasFeatureTag(
+	list: FeatureList,
+	indices: readonly number[],
+	tag: Tag,
+): boolean {
+	const index = layoutFeatures.encoded(list);
+	const reader = index?.reader;
+	const records = reader ? index.records : list.features;
+	for (const i of indices) {
+		if (i < 0 || i >= records.length || !Number.isInteger(i)) continue;
+		const featureTag = records[i]?.featureTag ?? reader?.[uint32At](2 + i * 6);
+		if (featureTag === tag) return true;
+	}
+	return false;
+}
+
 /**
  * Get feature by index from feature list
  * @param featureList - The feature list to retrieve from
@@ -351,7 +397,7 @@ export function selectedFeature(
 	index: number,
 	enabled?: ReadonlySet<Tag>,
 ): FeatureRecord | null {
-	const directory = (featureList as LayoutFeatures)[pending];
+	const directory = layoutFeatures.encoded(featureList);
 	if (directory?.reader) {
 		if (
 			index < 0 ||
@@ -385,20 +431,53 @@ export function selectedFeature(
 const lookupList = Symbol("lookupList");
 
 interface LookupList<T> {
-	visible?: T[];
 	length: number;
 	get(index: number): T | null | undefined;
 }
 
+interface IndexedLookupList<T> extends LookupList<T> {
+	visible?: T[];
+	readVisible: () => T[];
+}
+
+// Match a writable data property's assignment through an inherited setter.
+export function defineInheritedLayoutValue(
+	receiver: object,
+	key: string,
+	value: unknown,
+): void {
+	const own = Object.getOwnPropertyDescriptor(receiver, key);
+	if (own && !own.writable) throw new TypeError(`Cannot replace ${key}`);
+	Object.defineProperty(
+		receiver,
+		key,
+		own
+			? { value }
+			: { value, writable: true, configurable: true, enumerable: true },
+	);
+}
+
 export function layoutLookups<T>(table: {
 	lookups: T[];
-	[lookupList]?: LookupList<T>;
+	[lookupList]?: IndexedLookupList<T>;
 }): LookupList<T> {
-	// A spread copy can replace the public array while carrying the original
-	// symbol. Never dispatch through a different table's cached records.
+	// Copies and derived tables can replace the public array. For a cold
+	// index, find which property a read would use without decoding the list.
 	const index = table[lookupList];
-	if (index && (!index.visible || index.visible === table.lookups))
-		return index;
+	if (index?.visible) {
+		if (index.visible === table.lookups) return index;
+	} else if (index) {
+		for (
+			let owner: object | null = table;
+			owner;
+			owner = Object.getPrototypeOf(owner)
+		) {
+			const field = Object.getOwnPropertyDescriptor(owner, "lookups");
+			if (!field) continue;
+			if (field.get === index.readVisible) return index;
+			break;
+		}
+	}
 	return {
 		length: table.lookups.length,
 		get: (index) => table.lookups[index],
@@ -409,6 +488,7 @@ export function layoutLookups<T>(table: {
 // offsets, including null for unsupported lookup types.
 class LookupIndex<T extends object> {
 	visible?: T[];
+	readonly readVisible = () => this.all();
 
 	constructor(
 		private slots: (number | T | null)[],
@@ -461,6 +541,7 @@ export function parseLayoutTable<T extends object>(
 	reader: Reader,
 	parse: (reader: Reader) => T | null,
 ) {
+	const start = reader.offset;
 	const major = reader.uint16();
 	const minor = reader.uint16();
 	const scriptOffset = reader.offset16();
@@ -468,11 +549,15 @@ export function parseLayoutTable<T extends object>(
 	const lookupOffset = reader.offset16();
 	const variationOffset = major === 1 && minor >= 1 ? reader.offset32() : 0;
 
-	const scriptList = layoutScripts(reader.sliceFrom(scriptOffset));
-	const featureList = layoutFeatures(reader.sliceFrom(featureOffset));
-	const list = reader.sliceFrom(lookupOffset);
-	// Some fonts omit an empty lookup list. At offset zero the version
-	// field would otherwise be interpreted as a lookup count.
+	// Some fonts omit empty lists. Offset zero points at the version field,
+	// which must never become a record count.
+	const scriptList: ScriptList = scriptOffset
+		? layoutScripts.parse(reader.sliceFrom(start + scriptOffset))
+		: { scripts: [] };
+	const featureList: FeatureList = featureOffset
+		? layoutFeatures.parse(reader.sliceFrom(start + featureOffset))
+		: { features: [] };
+	const list = reader.sliceFrom(start + lookupOffset);
 	const offsets = lookupOffset ? list.uint16List(list.uint16()) : [];
 	for (let i = 0; i < offsets.length; i++) {
 		const offset = offsets[i]!;
@@ -487,14 +572,19 @@ export function parseLayoutTable<T extends object>(
 		featureList,
 		// Keep lazy writes inside the index, even when the table is frozen.
 		[lookupList]: indexed,
-		get lookups() {
-			return indexed.all();
-		},
-		set lookups(values: T[]) {
-			indexed.replace(values);
-		},
 	};
-	if (variationOffset >= 14 && variationOffset + 8 <= reader.length) {
+	Object.defineProperty(table, "lookups", {
+		configurable: true,
+		enumerable: true,
+		get: indexed.readVisible,
+		set(this: object, values: T[]) {
+			if (Object.isFrozen(table) || Object.isFrozen(this))
+				throw new TypeError("Frozen layout table");
+			if (this !== table) defineInheritedLayoutValue(this, "lookups", values);
+			else indexed.replace(values);
+		},
+	});
+	if (variationOffset >= 14 && start + variationOffset + 8 <= reader.length) {
 		// A frozen table must still be readable. Cache even invalid optional
 		// data without redefining the property on first access.
 		let value: FeatureVariations | null | undefined;
@@ -504,7 +594,9 @@ export function parseLayoutTable<T extends object>(
 			get() {
 				if (value === undefined) {
 					try {
-						value = parseFeatureVariations(reader.sliceFrom(variationOffset));
+						value = parseFeatureVariations(
+							reader.sliceFrom(start + variationOffset),
+						);
 					} catch {
 						value = null;
 					}
@@ -512,11 +604,15 @@ export function parseLayoutTable<T extends object>(
 				return value ?? undefined;
 			},
 			set(replacement: FeatureVariations | undefined) {
-				value = replacement ?? null;
+				if (Object.isFrozen(table) || Object.isFrozen(this))
+					throw new TypeError("Frozen layout table");
+				if (this !== table)
+					defineInheritedLayoutValue(this, "featureVariations", replacement);
+				else value = replacement ?? null;
 			},
 		});
 	}
-	return table;
+	return table as typeof table & { lookups: T[] };
 }
 
 // Coverage offsets are relative to the subtable. Cache by position within

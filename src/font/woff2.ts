@@ -5,6 +5,8 @@
  * Reference: https://www.w3.org/TR/WOFF2/
  */
 
+import { checkTtcIndex, TTCF_MAGIC } from "./ttc.ts";
+
 // Known table tags indexed by flag value 0-62
 const KNOWN_TAGS = [
 	"cmap",
@@ -84,13 +86,14 @@ function readUIntBase128(data: Uint8Array, offset: { value: number }): number {
 	let result = 0;
 	for (let i = 0; i < 5; i++) {
 		const byte = data[offset.value++];
+		if (byte === undefined) throw new Error("Truncated UIntBase128");
 		if (i === 0 && byte === 0x80) {
 			throw new Error("Invalid UIntBase128: leading zeros");
 		}
-		if (result > 0x1fffff) {
+		if (result > 0x1ffffff) {
 			throw new Error("UIntBase128 overflow");
 		}
-		result = (result << 7) | (byte & 0x7f);
+		result = result * 128 + (byte & 0x7f);
 		if ((byte & 0x80) === 0) {
 			return result;
 		}
@@ -142,14 +145,20 @@ function parseTableDirectory(
 		}
 
 		const origLength = readUIntBase128(data, offset);
+		const outline = tag === "glyf" || tag === "loca";
+		if (
+			transformVersion !== 0 &&
+			!(outline && transformVersion === 3) &&
+			!(tag === "hmtx" && transformVersion === 1)
+		)
+			throw new Error("Unsupported WOFF2 table transform");
 
 		let transformLength = origLength;
 		// glyf/loca: transform version 0 = transformed, 3 = null transform
 		// others: transform version 0 = null transform
-		const hasTransform =
-			tag === "glyf" || tag === "loca"
-				? transformVersion === 0
-				: transformVersion !== 0;
+		const hasTransform = outline
+			? transformVersion === 0
+			: transformVersion !== 0;
 
 		if (hasTransform) {
 			transformLength = readUIntBase128(data, offset);
@@ -159,6 +168,49 @@ function parseTableDirectory(
 	}
 
 	return tables;
+}
+
+/** Read the collection directory and retain only the requested face. */
+function parseCollectionDirectory(
+	data: Uint8Array,
+	view: DataView,
+	offset: { value: number },
+	tables: Woff2TableEntry[],
+	index: number,
+) {
+	const version = view.getUint32(offset.value);
+	offset.value += 4;
+	if (version !== 0x00010000 && version !== 0x00020000)
+		throw new Error("Invalid WOFF2 collection version");
+	const count = read255UInt16(data, offset);
+	if (!count) throw new Error("Invalid WOFF2 collection count");
+	checkTtcIndex(index, count);
+
+	let flavor = 0;
+	const selected = new Set<Woff2TableEntry>();
+	for (let i = 0; i < count; i++) {
+		const tableCount = read255UInt16(data, offset);
+		const faceFlavor = view.getUint32(offset.value);
+		offset.value += 4;
+		if (!tableCount || tableCount > tables.length)
+			throw new Error("Invalid WOFF2 collection table count");
+		if (i === index) flavor = faceFlavor;
+
+		let glyf = -1;
+		let loca = -1;
+		for (let j = 0; j < tableCount; j++) {
+			const tableIndex = read255UInt16(data, offset);
+			const table = tables[tableIndex];
+			if (!table) throw new Error("Invalid WOFF2 collection table index");
+			if (table.tag === "glyf") glyf = tableIndex;
+			if (table.tag === "loca") loca = tableIndex;
+			if (i === index) selected.add(table);
+		}
+		// WOFF2 §4.2 pairs each face's outline tables in stream order.
+		if ((glyf >= 0 || loca >= 0) && (glyf < 0 || loca !== glyf + 1))
+			throw new Error("Mismatched WOFF2 collection glyf and loca tables");
+	}
+	return { flavor, selected };
 }
 
 /** Decompress Brotli data */
@@ -240,7 +292,7 @@ function calcChecksum(
 
 /** Round up to 4-byte boundary */
 function pad4(n: number): number {
-	return (n + 3) & ~3;
+	return Math.ceil(n / 4) * 4;
 }
 
 /**
@@ -354,11 +406,11 @@ function reconstructGlyfLoca(
 	if (version !== 0) {
 		throw new Error(`Unsupported glyf transform version: ${version}`);
 	}
-	const _optionFlags = readUint16BE(glyfTransform, offset);
+	const optionFlags = readUint16BE(glyfTransform, offset);
 	offset += 2;
-	const _numGlyphsHeader = readUint16BE(glyfTransform, offset);
+	const numGlyphsHeader = readUint16BE(glyfTransform, offset);
 	offset += 2;
-	const _indexFormatHeader = readUint16BE(glyfTransform, offset);
+	const indexFormatHeader = readUint16BE(glyfTransform, offset);
 	offset += 2;
 
 	const nContourStreamSize = readUint32BE(glyfTransform, offset);
@@ -375,6 +427,24 @@ function reconstructGlyfLoca(
 	offset += 4;
 	const instructionStreamSize = readUint32BE(glyfTransform, offset);
 	offset += 4;
+
+	const overlapLength = optionFlags & 1 ? Math.ceil(numGlyphs / 8) : 0;
+	if (
+		numGlyphsHeader !== numGlyphs ||
+		indexFormatHeader !== indexFormat ||
+		nContourStreamSize !== 2 * numGlyphs ||
+		offset +
+			nContourStreamSize +
+			nPointsStreamSize +
+			flagStreamSize +
+			glyphStreamSize +
+			compositeStreamSize +
+			bboxStreamSize +
+			instructionStreamSize +
+			overlapLength !==
+			glyfTransform.length
+	)
+		throw new Error("Invalid WOFF2 glyph stream sizes");
 
 	// Extract streams
 	const nContourStream = glyfTransform.slice(
@@ -400,11 +470,11 @@ function reconstructGlyfLoca(
 		offset + instructionStreamSize,
 	);
 
+	const overlapBitmap = glyfTransform.subarray(offset + instructionStreamSize);
 	const bboxBitmapLength = (((numGlyphs + 31) >>> 5) << 2) >>> 0;
-	const bboxBitmap = bboxStream.subarray(
-		0,
-		Math.min(bboxBitmapLength, bboxStream.length),
-	);
+	if (bboxBitmapLength > bboxStream.length)
+		throw new Error("Truncated WOFF2 bounding box bitmap");
+	const bboxBitmap = bboxStream.subarray(0, bboxBitmapLength);
 	const bboxData = bboxStream.subarray(bboxBitmap.length);
 
 	// Stream indices
@@ -435,6 +505,15 @@ function reconstructGlyfLoca(
 	const glyphParts: Uint8Array[] = [];
 	let totalGlyfSize = 0;
 
+	function appendGlyph(data: Uint8Array) {
+		glyphParts.push(data);
+		// Short loca stores word offsets. Extra padding can push even a
+		// representable final offset beyond 0xffff words.
+		totalGlyfSize +=
+			indexFormat === 0 ? data.length + (data.length & 1) : pad4(data.length);
+		glyphOffsets.push(totalGlyfSize);
+	}
+
 	for (let g = 0; g < numGlyphs; g++) {
 		const nContours = readInt16BE(nContourStream, nContourIdx.value);
 		nContourIdx.value += 2;
@@ -444,9 +523,9 @@ function reconstructGlyfLoca(
 			(bboxBitmap[g >>> 3]! & (0x80 >> (g & 7))) !== 0;
 
 		if (nContours === 0) {
-			// Empty glyph
-			glyphParts.push(new Uint8Array(0));
-			glyphOffsets.push(totalGlyfSize);
+			if (hasBbox)
+				throw new Error("Empty WOFF2 glyph has an explicit bounding box");
+			appendGlyph(new Uint8Array(0));
 			continue;
 		}
 
@@ -464,10 +543,9 @@ function reconstructGlyfLoca(
 				bboxIdx,
 				readInstructions,
 				hasBbox,
+				(overlapBitmap[g >>> 3]! & (0x80 >> (g & 7))) !== 0,
 			);
-			glyphParts.push(glyphData);
-			totalGlyfSize += pad4(glyphData.length);
-			glyphOffsets.push(totalGlyfSize);
+			appendGlyph(glyphData);
 		} else {
 			// Composite glyph (nContours === -1)
 			const glyphData = reconstructCompositeGlyph(
@@ -478,19 +556,16 @@ function reconstructGlyfLoca(
 				readInstructions,
 				hasBbox,
 			);
-			glyphParts.push(glyphData);
-			totalGlyfSize += pad4(glyphData.length);
-			glyphOffsets.push(totalGlyfSize);
+			appendGlyph(glyphData);
 		}
 	}
 
 	// Build glyf table
+	if (indexFormat === 0 && totalGlyfSize > 2 * 0xffff)
+		throw new Error("WOFF2 short loca overflow");
 	const glyf = new Uint8Array(totalGlyfSize);
-	let glyfOffset = 0;
 	for (let i = 0; i < glyphParts.length; i++) {
-		const part = glyphParts[i]!;
-		glyf.set(part, glyfOffset);
-		glyfOffset += pad4(part.length);
+		glyf.set(glyphParts[i]!, glyphOffsets[i]);
 	}
 
 	// Build loca table
@@ -521,15 +596,21 @@ function reconstructSimpleGlyph(
 	bboxIdx: { value: number },
 	readInstructions: () => Uint8Array,
 	hasBbox: boolean,
+	overlap: boolean,
 ): Uint8Array {
 	// Read endpoints
 	const endPtsOfContours: number[] = [];
 	let totalPoints = 0;
 	for (let c = 0; c < nContours; c++) {
 		const nPoints = read255UInt16(nPointsStream, nPointsIdx);
+		if (!nPoints || nPointsIdx.value > nPointsStream.length)
+			throw new Error("Invalid WOFF2 contour point count");
 		totalPoints += nPoints;
 		endPtsOfContours.push(totalPoints - 1);
 	}
+
+	if (totalPoints > 65536 || flagIdx.value + totalPoints > flagStream.length)
+		throw new Error("Invalid WOFF2 point flags");
 
 	// Read point data using triplet encoding
 	const points = decodeTriplets(
@@ -542,7 +623,9 @@ function reconstructSimpleGlyph(
 
 	// Read/compute bbox
 	let xMin: number, yMin: number, xMax: number, yMax: number;
-	if (hasBbox && bboxIdx.value + 8 <= bboxStream.length) {
+	if (hasBbox) {
+		if (bboxIdx.value + 8 > bboxStream.length)
+			throw new Error("Truncated WOFF2 bounding box");
 		xMin = readInt16BE(bboxStream, bboxIdx.value);
 		bboxIdx.value += 2;
 		yMin = readInt16BE(bboxStream, bboxIdx.value);
@@ -585,9 +668,12 @@ function reconstructSimpleGlyph(
 	const encodedFlags: number[] = [];
 	const encodedX: number[] = [];
 	const encodedY: number[] = [];
+	let lastFlag = -1;
+	let repeats = 0;
 
 	for (let i = 0; i < totalPoints; i++) {
 		let flag = points[i].onCurve ? 1 : 0;
+		if (i === 0 && overlap) flag |= 0x40;
 		const dx = xDeltas[i];
 		const dy = yDeltas[i];
 
@@ -613,7 +699,19 @@ function reconstructSimpleGlyph(
 			encodedY.push((dy >> 8) & 0xff, dy & 0xff);
 		}
 
-		encodedFlags.push(flag);
+		// Restoring TrueType flag runs keeps large glyph sets within short
+		// loca range. The count byte excludes the first point in the run.
+		if (flag === lastFlag && repeats < 255) {
+			if (!repeats) {
+				encodedFlags[encodedFlags.length - 1] = flag | 0x08;
+				encodedFlags.push(0);
+			}
+			encodedFlags[encodedFlags.length - 1] = ++repeats;
+		} else {
+			encodedFlags.push(flag);
+			lastFlag = flag;
+			repeats = 0;
+		}
 	}
 
 	// Build glyph buffer
@@ -739,6 +837,8 @@ function reconstructCompositeGlyph(
 				parts.push(compositeStream[compositeIdx.value++]);
 		}
 
+		if (compositeIdx.value > compositeStream.length)
+			throw new Error("Truncated WOFF2 component");
 		hasMoreComponents = (flags & 0x0020) !== 0;
 		if (flags & 0x0100) hasInstructions = true;
 	}
@@ -753,8 +853,95 @@ function reconstructCompositeGlyph(
 	return data;
 }
 
-/** Convert WOFF2 to SFNT */
-export async function woff2ToSfnt(buffer: ArrayBuffer): Promise<ArrayBuffer> {
+/** Restore omitted bearings from glyph bounds (WOFF2 section 5.4). */
+function reconstructHmtx(
+	tables: Map<string, Uint8Array>,
+	numGlyphs: number,
+	indexFormat: number,
+): Uint8Array {
+	const data = tables.get("hmtx")!;
+	const hhea = tables.get("hhea");
+	const glyf = tables.get("glyf");
+	const loca = tables.get("loca");
+	if (!hhea || hhea.length < 36 || !glyf || !loca)
+		throw new Error("Missing WOFF2 metric dependencies");
+	const count = readUint16BE(hhea, 34);
+	const flags = data[0];
+	const expected =
+		1 +
+		2 * (count + (flags & 1 ? 0 : count) + (flags & 2 ? 0 : numGlyphs - count));
+	if (
+		!count ||
+		count > numGlyphs ||
+		!flags ||
+		flags > 3 ||
+		data.length !== expected ||
+		loca.length < (numGlyphs + 1) * (indexFormat ? 4 : 2)
+	)
+		throw new Error("Invalid WOFF2 horizontal metrics");
+
+	const metrics = new Uint8Array(2 * (numGlyphs + count));
+	let bearingOffset = 1 + count * 2;
+	let out = 0;
+	for (let i = 0; i < numGlyphs; i++) {
+		if (i < count) {
+			writeUint16BE(metrics, out, readUint16BE(data, 1 + 2 * i));
+			out += 2;
+		}
+		let bearing: number;
+		if (flags & (i < count ? 1 : 2)) {
+			const start = indexFormat
+				? readUint32BE(loca, i * 4)
+				: 2 * readUint16BE(loca, i * 2);
+			const end = indexFormat
+				? readUint32BE(loca, i * 4 + 4)
+				: 2 * readUint16BE(loca, i * 2 + 2);
+			if (end > glyf.length || (end !== start && end < start + 10))
+				throw new Error("Invalid WOFF2 glyph bounds");
+			bearing = start === end ? 0 : readInt16BE(glyf, start + 2);
+		} else {
+			bearing = readInt16BE(data, bearingOffset);
+			bearingOffset += 2;
+		}
+		writeUint16BE(metrics, out, bearing);
+		out += 2;
+	}
+	return metrics;
+}
+
+/** Only zero padding to a four-byte boundary may separate WOFF2 blocks. */
+function checkBlockPadding(view: DataView, end: number, next: number): void {
+	if (next !== pad4(end)) throw new Error("Invalid WOFF2 block offset");
+	for (let i = end; i < next; i++) {
+		if (view.getUint8(i) !== 0) throw new Error("Invalid WOFF2 padding");
+	}
+}
+
+function checkFileBlocks(view: DataView, end: number): void {
+	if (view.getUint32(8) !== view.byteLength)
+		throw new Error("Invalid WOFF2 file length");
+	if (end > view.byteLength) throw new Error("Truncated WOFF2 compressed data");
+
+	// Optional metadata, then private data. Both offsets are file-relative.
+	for (const field of [28, 40]) {
+		const offset = view.getUint32(field);
+		const length = view.getUint32(field + 4);
+		if (!offset && !length) continue;
+		if (!length || offset + length > view.byteLength)
+			throw new Error("Invalid WOFF2 block length");
+		checkBlockPadding(view, end, offset);
+		end = offset + length;
+	}
+	if (end === view.byteLength) return;
+	if (view.getUint32(40)) throw new Error("Data after WOFF2 private block");
+	checkBlockPadding(view, end, view.byteLength);
+}
+
+/** Convert a WOFF2 face to a standalone sfnt. */
+export async function woff2ToSfnt(
+	buffer: ArrayBuffer,
+	collectionIndex = 0,
+): Promise<ArrayBuffer> {
 	const data = new Uint8Array(buffer);
 	const view = new DataView(buffer);
 
@@ -770,27 +957,37 @@ export async function woff2ToSfnt(buffer: ArrayBuffer): Promise<ArrayBuffer> {
 
 	// Parse table directory
 	const offset = { value: 48 };
-	const tables = parseTableDirectory(data, offset, numTables);
+	const allTables = parseTableDirectory(data, offset, numTables);
+	const collection =
+		flavor === TTCF_MAGIC
+			? parseCollectionDirectory(data, view, offset, allTables, collectionIndex)
+			: null;
+
+	const compressedEnd = offset.value + totalCompressedSize;
+	checkFileBlocks(view, compressedEnd);
 
 	// Decompress all table data
-	const compressedData = data.slice(
-		offset.value,
-		offset.value + totalCompressedSize,
-	);
+	const compressedData = data.slice(offset.value, compressedEnd);
 	const decompressedData = await decompressBrotli(compressedData);
+
+	if (
+		allTables.reduce((sum, table) => sum + table.transformLength, 0) !==
+		decompressedData.length
+	)
+		throw new Error("Invalid WOFF2 decompressed size");
 
 	// Extract individual table data
 	const tableData: Map<string, Uint8Array> = new Map();
 	let decompOffset = 0;
 
-	for (let i = 0; i < tables.length; i++) {
-		const table = tables[i]!;
-		const tdata = decompressedData.slice(
-			decompOffset,
-			decompOffset + table.transformLength,
-		);
-		tableData.set(table.tag, tdata);
-		decompOffset += table.transformLength;
+	const tables = collection ? [] : allTables;
+	for (const table of allTables) {
+		const end = decompOffset + table.transformLength;
+		if (!collection || collection.selected.has(table)) {
+			tableData.set(table.tag, decompressedData.slice(decompOffset, end));
+			if (collection) tables.push(table);
+		}
+		decompOffset = end;
 	}
 
 	// Get metadata from maxp and head
@@ -800,6 +997,10 @@ export async function woff2ToSfnt(buffer: ArrayBuffer): Promise<ArrayBuffer> {
 		throw new Error("Missing required tables");
 	}
 
+	if (headData.length < 54 || maxpData.length < 6)
+		throw new Error("Truncated WOFF2 font header");
+	// The head directory checksum and whole-font adjustment both use zero here.
+	writeUint32BE(headData, 8, 0);
 	const numGlyphs = readUint16BE(maxpData, 4);
 	const indexToLocFormat = readInt16BE(headData, 50);
 
@@ -807,7 +1008,19 @@ export async function woff2ToSfnt(buffer: ArrayBuffer): Promise<ArrayBuffer> {
 	const glyfEntry = tables.find((t) => t.tag === "glyf");
 	const locaEntry = tables.find((t) => t.tag === "loca");
 
-	if (glyfEntry && glyfEntry.transformVersion === 0) {
+	if (
+		(glyfEntry?.transformVersion === 0) !==
+		(locaEntry?.transformVersion === 0)
+	)
+		throw new Error("Mismatched WOFF2 glyf and loca transforms");
+
+	if (glyfEntry?.transformVersion === 0 && locaEntry) {
+		if (
+			(indexToLocFormat !== 0 && indexToLocFormat !== 1) ||
+			locaEntry.transformLength !== 0 ||
+			locaEntry.origLength !== (numGlyphs + 1) * (indexToLocFormat ? 4 : 2)
+		)
+			throw new Error("Invalid WOFF2 loca length");
 		const glyfTransformed = tableData.get("glyf");
 		if (!glyfTransformed) {
 			throw new Error("Missing glyf table data for transform");
@@ -822,14 +1035,24 @@ export async function woff2ToSfnt(buffer: ArrayBuffer): Promise<ArrayBuffer> {
 
 		// Update lengths
 		glyfEntry.origLength = glyf.length;
-		if (locaEntry) {
-			locaEntry.origLength = loca.length;
-		}
 	}
+
+	const hmtxEntry = tables.find((table) => table.tag === "hmtx");
+	if (hmtxEntry?.transformVersion === 1) {
+		const metrics = reconstructHmtx(tableData, numGlyphs, indexToLocFormat);
+		if (hmtxEntry.origLength !== metrics.length)
+			throw new Error("Invalid WOFF2 hmtx length");
+		tableData.set("hmtx", metrics);
+	}
+
+	// WOFF2 entries follow the compressed stream. The sfnt directory must
+	// instead use ascending tag bytes, independent of the user's locale.
+	tables.sort((a, b) => (a.tag < b.tag ? -1 : a.tag > b.tag ? 1 : 0));
 
 	// Calculate SFNT size
 	const headerSize = 12;
-	const directorySize = numTables * 16;
+	const tableCount = tables.length;
+	const directorySize = tableCount * 16;
 	let tableOffset = headerSize + directorySize;
 
 	const tableOffsets: number[] = [];
@@ -843,12 +1066,12 @@ export async function woff2ToSfnt(buffer: ArrayBuffer): Promise<ArrayBuffer> {
 	const output = new Uint8Array(tableOffset);
 
 	// SFNT header
-	const searchRange = 2 ** Math.floor(Math.log2(numTables)) * 16;
-	const entrySelector = Math.floor(Math.log2(numTables));
-	const rangeShift = numTables * 16 - searchRange;
+	const entrySelector = Math.floor(Math.log2(tableCount));
+	const searchRange = 2 ** entrySelector * 16;
+	const rangeShift = directorySize - searchRange;
 
-	writeUint32BE(output, 0, flavor);
-	writeUint16BE(output, 4, numTables);
+	writeUint32BE(output, 0, collection?.flavor ?? flavor);
+	writeUint16BE(output, 4, tableCount);
 	writeUint16BE(output, 6, searchRange);
 	writeUint16BE(output, 8, entrySelector);
 	writeUint16BE(output, 10, rangeShift);

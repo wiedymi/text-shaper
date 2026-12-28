@@ -51,10 +51,12 @@ static inline i32 iabs(i32 v) { return v < 0 ? -v : v; }
 // find-or-create cell at pixel (px,py); mirrors setCurrentCellPixel.
 // returns 1 on ok, 0 on pool overflow.
 static int setCurrentCellPixel(i32 px, i32 py) {
+  // Preserve signed cover to the left of the bitmap in one invisible cell.
+  if (px < 0) px = -1;
   if (g_curIdx >= 0 && g_curX == px && g_curY == py) return 1;
 
-  // clip: [0,width) x [0,height)
-  if (py < 0 || py >= g_height || px < 0 || px >= g_width) {
+  // clip: [-1,width) x [0,height)
+  if (py < 0 || py >= g_height || px >= g_width) {
     g_curIdx = g_nullIndex;
     g_curX = px; g_curY = py;
     return 1;
