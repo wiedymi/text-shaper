@@ -1,5 +1,5 @@
 import type { GlyphPath, PathCommand } from "../render/path.ts";
-import { hasSimpleFill } from "./fill-wasm/index.ts";
+import { tryFillCoverageWasm } from "./fill-wasm/index.ts";
 import { extractEdges, flattenEdge } from "./sdf.ts";
 import { FillRule } from "./types.ts";
 
@@ -178,7 +178,7 @@ interface CoverageFrame {
 	offsetX: number;
 	offsetY: number;
 	fillRule: FillRule;
-	// Sparse triples (x, y, coverage). Never retain the destination bitmap.
+	// One number per corrected pixel. Never retain the destination bitmap.
 	corrections: number[];
 }
 
@@ -186,7 +186,9 @@ interface CoverageFrame {
 // frames whose command coordinates still match the original values. Keep a
 // few placements so repeated letters can reuse checks within one text run.
 const MAX_FRAMES = 8;
-const MAX_CORRECTIONS = 512;
+// Keep the previous budget of 512 triples. The low byte is coverage,
+// and the remaining bits store the linear pixel index.
+const MAX_CORRECTIONS = 1536;
 const coverageFrames = new WeakMap<
 	PathCommand[],
 	{ commands: PathCommand[]; frames: CoverageFrame[] }
@@ -354,6 +356,18 @@ function pixelWidth(top: number, bottom: number, x: number): number {
 	);
 }
 
+function applyCorrections(
+	pixels: number[],
+	width: number,
+	writePixel: (x: number, y: number, coverage: number) => void,
+): void {
+	for (const pixel of pixels) {
+		// Scalar masks can have more than 24 bits of pixel index.
+		const index = Math.floor(pixel / 256);
+		writePixel(index % width, Math.floor(index / width), pixel & 255);
+	}
+}
+
 /**
  * Apply the fill rule before integrating signed areas that can cancel or
  * accumulate within a pixel. Ordinary winding stays with the chosen rasterizer.
@@ -391,19 +405,22 @@ export function correctFillCoverage(
 				(frame.corrections.length > 0 && frame.fillRule !== fillRule)
 			)
 				continue;
-			const pixels = frame.corrections;
-			for (let i = 0; i < pixels.length; i += 3) {
-				writePixel(pixels[i]!, pixels[i + 1]!, pixels[i + 2]!);
-			}
+			applyCorrections(frame.corrections, width, writePixel);
 			return;
 		}
 	}
 
 	const outline = extractEdges(path, scaleX, offsetX, offsetY, false, scaleY);
 	const wide = width > height && commands.length > 64;
-	// Only omit the fine sweep when all contours have the same unit winding
-	// and no quadratic can retrace another. Cache this result like any other.
-	if (wide && hasSimpleFill(outline)) outline.length = 0;
+	// Reuse the same frame validation and cache for both implementations.
+	const corrections: number[] = [];
+	if (
+		wide &&
+		tryFillCoverageWasm(outline, corrections, width, height, fillRule)
+	) {
+		applyCorrections(corrections, width, writePixel);
+		outline.length = 0;
+	}
 	// A curve and its retrace can wind to zero while their ordinary
 	// tessellations differ. Recompute those pixels even with no net winding.
 	const retraces = retracedCurveBoxes(outline, width, height);
@@ -469,7 +486,6 @@ export function correctFillCoverage(
 	const tileWidth = Math.min(width, 4096);
 	let areas: Float64Array | undefined;
 	let signs: Uint8Array | undefined;
-	const corrections: number[] = [];
 	let firstRow = Math.max(0, Math.floor(edges[0]?.startY ?? height));
 	for (const box of retraces) firstRow = Math.min(firstRow, box.top);
 	for (let y = firstRow; y < height; y++) {
@@ -616,9 +632,9 @@ export function correctFillCoverage(
 				if (signs[x - left] !== 3) continue;
 				const area = areas[x - left]!;
 				const coverage = Math.max(0, Math.min(255, Math.floor(area * 256)));
-				// One extra triple marks a frame too dense to cache.
-				if (corrections.length <= 3 * MAX_CORRECTIONS)
-					corrections.push(x, y, coverage);
+				// One extra entry marks a frame too dense to cache.
+				if (corrections.length <= MAX_CORRECTIONS)
+					corrections.push((y * width + x) * 256 + coverage);
 				writePixel(x, y, coverage);
 			}
 		}
@@ -632,7 +648,14 @@ export function correctFillCoverage(
 			y = Math.max(y, nextRow - 1);
 		}
 	}
-	if (corrections.length > 3 * MAX_CORRECTIONS) return;
+	// A JS number has 53 bits of integer precision, including the gray
+	// byte. Huge sparse masks still render directly without caching.
+	if (
+		corrections.length > MAX_CORRECTIONS ||
+		!Number.isSafeInteger(width) ||
+		width * Math.ceil(height) > 2 ** 45
+	)
+		return;
 	const frame = {
 		width,
 		height,

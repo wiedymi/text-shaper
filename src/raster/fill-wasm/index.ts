@@ -15,6 +15,7 @@
 // fill-rule math). The bezier subdivision (subdivConic/subdivCubic) stays in JS
 // and is unchanged for scan conversion. The separate winding.c check
 // samples quadratic curves at the same resolution as fill-coverage.ts.
+// overlap.c reuses those samples for wide paths with mixed winding.
 
 import { GrayRaster } from "../gray-raster.ts";
 import { curveSamples, type extractEdges } from "../sdf.ts";
@@ -32,6 +33,17 @@ let forceDisabled = false; // test/perf override
 
 let memory: WebAssembly.Memory | null = null;
 let heapBase = 0;
+let overlapFn:
+	| ((
+			data: number,
+			n: number,
+			samplesEnd: number,
+			width: number,
+			height: number,
+			rule: number,
+			limit: number,
+	  ) => number)
+	| undefined;
 let simpleFn: ((offset: number, count: number) => number) | undefined;
 let fillFn: ((...a: number[]) => number) | null = null;
 let u8view: Uint8Array | null = null;
@@ -97,6 +109,7 @@ function setupInstance(inst: WebAssembly.Instance): boolean {
 	if (!mem || !fn || !hb) return false;
 	memory = mem;
 	fillFn = fn;
+	overlapFn = ex.overlap_fill as typeof overlapFn;
 	simpleFn = ex.simple_fill as typeof simpleFn;
 	heapBase = align16(Number(hb.value));
 	refreshViews();
@@ -104,12 +117,17 @@ function setupInstance(inst: WebAssembly.Instance): boolean {
 }
 
 /**
- * Check the same quadratic and line samples as the scalar column sweep.
- * A false result just sends the path through the normal coverage logic.
+ * Return true for single winding, or when all required corrections were
+ * computed. Without an output array, only check for single winding.
+ * Leave the array untouched on failure so the scalar sweep can take over.
  * This reuses the fill workspace after the bitmap has been copied out.
  */
-export function hasSimpleFill(
+export function tryFillCoverageWasm(
 	outline: ReturnType<typeof extractEdges>,
+	corrections?: number[],
+	width = 0,
+	height = 0,
+	rule = FillRule.NonZero,
 ): boolean {
 	const count = outline.length;
 	// At most 8192 arcs of 256 segments each. Limit retained scratch even
@@ -137,7 +155,42 @@ export function hasSimpleFill(
 	// Two runs and two ordering pointers per arc, followed by XY samples.
 	const bytes = arcBytes + 2 * count * (40 + 4) + points * 16;
 	if (bytes > 4 * 1024 * 1024 || !ensureCapacity(bytes)) return false;
-	return simpleFn(heapBase, count) === 1;
+	const result = simpleFn(heapBase, count);
+	// Only zero leaves a complete set of samples suitable for the row sweep.
+	if (result !== 0) return result === 1;
+	if (
+		!corrections ||
+		!overlapFn ||
+		!i32view ||
+		!Number.isInteger(width) ||
+		!Number.isInteger(height) ||
+		width < 1 ||
+		width > 4096 ||
+		height < 1 ||
+		height > 256
+	)
+		return false;
+
+	// Fixed scratch plus room for two 32-byte row segments per sample.
+	// Long edges can span more rows. The kernel checks the limit before each write.
+	const size = bytes + Math.min(300000 + points * 2 * 32, 4 * 1024 * 1024);
+	if (!ensureCapacity(size)) return false;
+	const length = overlapFn(
+		heapBase,
+		count,
+		heapBase + bytes,
+		width,
+		height,
+		Number(rule === FillRule.EvenOdd),
+		heapBase + size,
+	);
+	if (length < 0) return false;
+
+	// Copy out after the last possible memory.grow and before any pixel
+	// callback can reenter the rasterizer and reuse this workspace.
+	for (let i = 0; i < length; i++)
+		corrections.push(i32view[(heapBase >> 2) + i]!);
+	return true;
 }
 
 /**
@@ -218,8 +271,38 @@ function selfVerify(): boolean {
 			{ type: "quadratic", p0, p1, p2 },
 			{ type: "line", p0: p2, p1: p0 },
 		];
-		if (!hasSimpleFill(arch) || hasSimpleFill([...arch, ...arch]))
+		if (!tryFillCoverageWasm(arch) || tryFillCoverageWasm([...arch, ...arch]))
 			simpleFn = undefined;
+	}
+
+	// Two overlapping half-pixel rectangles cover 3/4 of a pixel under
+	// nonzero and 1/2 under even-odd. Disable only the optional overlap pass.
+	if (simpleFn && overlapFn) {
+		const outline: ReturnType<typeof extractEdges> = [];
+		for (const x of [0.125, 0.375]) {
+			const a = { x, y: 0 },
+				b = { x: x + 0.5, y: 0 },
+				c = { x: b.x, y: 1 },
+				d = { x, y: 1 };
+			for (const [p0, p1] of [
+				[a, b],
+				[b, c],
+				[c, d],
+				[d, a],
+			])
+				outline.push({ type: "line", p0, p1 });
+		}
+		for (const rule of [FillRule.NonZero, FillRule.EvenOdd]) {
+			const writes: number[] = [];
+			if (
+				!tryFillCoverageWasm(outline, writes, 2, 1, rule) ||
+				writes.length !== 1 ||
+				writes[0] !== (rule === FillRule.NonZero ? 192 : 128)
+			) {
+				overlapFn = undefined;
+				break;
+			}
+		}
 	}
 
 	// Reuse the largest gray buffers. The WASM kernel writes the complete
@@ -324,6 +407,7 @@ export function ensureFillWasmReady(): void {
 		} else {
 			enabled = false;
 			fillFn = null;
+			overlapFn = undefined;
 			simpleFn = undefined;
 			memory = null;
 			status = "disabled";
@@ -331,6 +415,7 @@ export function ensureFillWasmReady(): void {
 	} catch {
 		enabled = false;
 		fillFn = null;
+		overlapFn = undefined;
 		simpleFn = undefined;
 		memory = null;
 		status = "disabled";

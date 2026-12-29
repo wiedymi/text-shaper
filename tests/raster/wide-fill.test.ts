@@ -3,30 +3,38 @@ import {
 	FillRule,
 	Font,
 	type GlyphPath,
+	getPathBounds,
 	PathBuilder,
 	rasterizePath,
 	setFillWasmEnabled,
 } from "../../src/index.ts";
+import { correctFillCoverage } from "../../src/raster/fill-coverage.ts";
 import {
 	ensureFillWasmReady,
 	fillWasmStatus,
-	hasSimpleFill,
+	tryFillCoverageWasm,
 } from "../../src/raster/fill-wasm/index.ts";
 import { extractEdges } from "../../src/raster/sdf.ts";
 
-test("wide quadratic runs match scalar rasterization on fresh paths", async () => {
-	const font = await Font.loadAsync(
-		await Bun.file("tests/fixtures/Inter-Regular.woff2").arrayBuffer(),
-	);
+async function interLine(file: string, text: string) {
+	const font = await Font.loadAsync(await Bun.file(file).arrayBuffer());
 	const parts: PathBuilder[] = [];
 	let x = 0;
-	for (const char of "The quick brown fox jumps over the lazy dog. ") {
+	for (const char of text) {
 		const id = font.glyphId(char.codePointAt(0)!);
 		const part = PathBuilder.fromGlyph(font, id);
 		if (part) parts.push(part.translate(x, 0));
 		x += font.advanceWidth(id);
 	}
-	const scale = 24 / font.unitsPerEm;
+	return { parts, scale: 24 / font.unitsPerEm };
+}
+const phrase = "The quick brown fox jumps over the lazy dog. ";
+
+test("wide quadratic runs match scalar rasterization on fresh paths", async () => {
+	const { parts, scale } = await interLine(
+		"tests/fixtures/Inter-Regular.woff2",
+		phrase,
+	);
 	const previous = fillWasmStatus();
 	ensureFillWasmReady();
 	try {
@@ -34,9 +42,9 @@ test("wide quadratic runs match scalar rasterization on fresh paths", async () =
 		const line = PathBuilder.combine(...parts).toPath();
 		const outline = extractEdges(line, scale, 1, 20, true);
 		if (fillWasmStatus().enabled) {
-			expect(hasSimpleFill(outline)).toBe(true);
+			expect(tryFillCoverageWasm(outline)).toBe(true);
 			const first = extractEdges(parts[0]!.toPath(), scale, 1, 20, true);
-			expect(hasSimpleFill([...first, ...outline])).toBe(false);
+			expect(tryFillCoverageWasm([...first, ...outline])).toBe(false);
 		}
 		for (const fillRule of [FillRule.NonZero, FillRule.EvenOdd]) {
 			for (const flipY of [true, false]) {
@@ -61,6 +69,50 @@ test("wide quadratic runs match scalar rasterization on fresh paths", async () =
 					options,
 				);
 				expect(fast.buffer).toEqual(scalar.buffer);
+			}
+		}
+	} finally {
+		setFillWasmEnabled(!previous.forceDisabled);
+	}
+});
+
+test("overlapping Inter outlines produce every scalar correction on the first draw", async () => {
+	const { parts, scale } = await interLine(
+		"docs/public/fonts/Inter-Variable.ttf",
+		phrase.repeat(2),
+	);
+	const line = PathBuilder.combine(...parts).toPath();
+	const { minX, minY, maxX, maxY } = getPathBounds(line, scale, true)!;
+	const width = maxX - minX + 2,
+		height = maxY - minY + 2;
+	const offsetX = 1 - minX,
+		offsetY = 1 - minY;
+	const outline = extractEdges(line, scale, offsetX, offsetY, true);
+	const previous = fillWasmStatus();
+	ensureFillWasmReady();
+	try {
+		for (const rule of [FillRule.NonZero, FillRule.EvenOdd]) {
+			const expected: number[] = [];
+			setFillWasmEnabled(false);
+			correctFillCoverage(
+				line,
+				width,
+				height,
+				scale,
+				-scale,
+				offsetX,
+				offsetY,
+				rule,
+				(x, y, c) => expected.push((y * width + x) * 256 + c),
+			);
+			expect(expected.length).toBe(181);
+			setFillWasmEnabled(true);
+			if (fillWasmStatus().enabled) {
+				const actual: number[] = [];
+				expect(tryFillCoverageWasm(outline, actual, width, height, rule)).toBe(
+					true,
+				);
+				expect(actual).toEqual(expected);
 			}
 		}
 	} finally {

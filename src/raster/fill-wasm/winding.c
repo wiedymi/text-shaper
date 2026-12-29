@@ -1,24 +1,17 @@
 // Fast sufficient check for a single winding on wide paths. Use exactly
 // the samples of flattenEdge(edge, 0.5), but sort only their x-monotone
-// runs. Any uncertainty returns 0 for the full TypeScript coverage check.
+// runs. Return 1 for single winding, 0 for complete samples that need a row
+// sweep and -1 when only the scalar path can handle this outline.
 // Build with fill.c via build.sh, without fast math or FMA contraction.
 
-typedef struct {
-  double x, y;
-} Point;
-typedef struct {
-  Point a, c, b;
-  double count;
-} Arc;
+#include "winding.h"
+
 typedef struct {
   double left, right, low, high;
   Point *p;
   // Direction along the samples, or the source index during the box pass.
   int step;
 } Run;
-
-static inline double lo(double a, double b) { return a < b ? a : b; }
-static inline double hi(double a, double b) { return a > b ? a : b; }
 
 // Match hasSingleWinding, including interpolation from the lower Y
 // endpoint and the order of operations on a descending line.
@@ -120,13 +113,31 @@ static int may_retrace(Arc *arcs, int n, Run *runs, Run **order) {
              ay = (p->b.y - p->c.y) - (p->c.y - p->a.y);
       double bx = (q->b.x - q->c.x) - (q->c.x - q->a.x),
              by = (q->b.y - q->c.y) - (q->c.y - q->a.y);
-      if (!(__builtin_fabs(ax * by - bx * ay) > tol)) return 1;
+      if (__builtin_fabs(ax * by - bx * ay) > tol) continue;
+      // Parallel curvature alone is common on mirrored stems. On the
+      // dominant axis of the larger curve, v = control - start satisfies
+      // v_small = step * (v_large + first * curvature). Overlapping
+      // intervals have |step| <= 1 and -1 < first < 2. Allow an extra
+      // curvature unit plus rounding error before ruling out retracing.
+      // Leave ties to the full reparameterization in fill-coverage.ts.
+      if (hi(__builtin_fabs(ax), __builtin_fabs(ay)) ==
+          hi(__builtin_fabs(bx), __builtin_fabs(by)))
+        return 1;
+      int use_x = hi(__builtin_fabs(ax), __builtin_fabs(bx)) >=
+                  hi(__builtin_fabs(ay), __builtin_fabs(by));
+      double ap = __builtin_fabs(use_x ? ax : ay), bp = __builtin_fabs(use_x ? bx : by);
+      double av = __builtin_fabs(use_x ? p->c.x - p->a.x : p->c.y - p->a.y);
+      double bv = __builtin_fabs(use_x ? q->c.x - q->a.x : q->c.y - q->a.y);
+      double step = __builtin_sqrt(lo(ap, bp) / hi(ap, bp));
+      double delta = ap > bp ? step * av - bv : step * bv - av;
+      if (!(__builtin_fabs(delta) > 3 * hi(ap, bp) + 256 * __DBL_EPSILON__ * bound))
+        return 1;
     }
   }
   return 0;
 }
 
-// Memory layout shared with hasSimpleFill in index.ts. The scratch
+// Memory layout shared with tryFillCoverageWasm in index.ts. The scratch
 // region holds at most two runs per input edge on average. Rounding at
 // a stationary point can introduce extra runs, so check the cap as we go.
 _Static_assert(sizeof(Arc) == 56 && sizeof(Run) == 40 && sizeof(Run *) == 4 &&
@@ -137,7 +148,7 @@ __attribute__((export_name("simple_fill"))) int simple_fill(Arc *arcs, int n) {
   Run *runs = (Run *)(arcs + n);
   Run **order = (Run **)(runs + capacity);
   Point *p = (Point *)(order + capacity);
-  if (may_retrace(arcs, n, runs, order)) return 0;
+  if (may_retrace(arcs, n, runs, order)) return -1;
   int m = 0;
   for (int i = 0; i < n; i++) {
     Arc *a = arcs + i;
@@ -153,13 +164,13 @@ __attribute__((export_name("simple_fill"))) int simple_fill(Arc *arcs, int n) {
         q->x = u * u * a->a.x + 2 * u * t * a->c.x + t * t * a->b.x;
         q->y = u * u * a->a.y + 2 * u * t * a->c.y + t * t * a->b.y;
       }
-      if (!__builtin_isfinite(q->x - p->x) || !__builtin_isfinite(q->y - p->y)) return 0;
+      if (!__builtin_isfinite(q->x - p->x) || !__builtin_isfinite(q->y - p->y)) return -1;
       int step = (q->x > p->x) - (q->x < p->x);
       if (!step)
         r = 0;
       else {
         if (!r || r->step != step) {
-          if (m == capacity) return 0;
+          if (m == capacity) return -1;
           r = runs + m;
           order[m++] = r;
           r->step = step;
@@ -184,7 +195,7 @@ __attribute__((export_name("simple_fill"))) int simple_fill(Arc *arcs, int n) {
     }
     p++;
   }
-  if (!m) return 0;
+  if (!m) return -1;
   if (!ordered(order, m)) return 0;
   // Sweep the run endpoints. Crossing directions must alternate and
   // the first crossing must have the same direction in every slice.
