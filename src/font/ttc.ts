@@ -11,7 +11,17 @@ export interface TtcHeader {
 	dsigLength?: number;
 }
 
+export function checkTtcIndex(index: number, count: number): void {
+	if (!Number.isInteger(index) || index < 0)
+		throw new Error(`Invalid TTC collection index: ${index}`);
+	if (index >= count)
+		throw new Error(
+			`TTC collection index out of range: ${index} (count ${count})`,
+		);
+}
+
 export function isTtc(buffer: ArrayBuffer): boolean {
+	if (buffer.byteLength < 4) return false;
 	const view = new DataView(buffer);
 	return view.getUint32(0, false) === TTCF_MAGIC;
 }
@@ -41,8 +51,8 @@ export function parseTtcHeader(buffer: ArrayBuffer): TtcHeader {
 
 	if (version === 0x00020000 && reader.remaining >= 12) {
 		const dsigTag = reader.uint32();
-		const dsigOffset = reader.uint32();
 		const dsigLength = reader.uint32();
+		const dsigOffset = reader.uint32();
 		return { version, numFonts, offsets, dsigTag, dsigOffset, dsigLength };
 	}
 

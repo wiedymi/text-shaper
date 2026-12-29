@@ -331,7 +331,7 @@ export enum CharacterShapeSetting {
 export enum FeatureFlags {
 	/** Feature settings are mutually exclusive */
 	Exclusive = 0x8000,
-	/** Use default setting index if not specified */
+	/** An exclusive feature specifies its default index in the low byte. */
 	UseDefault = 0x4000,
 }
 
@@ -353,7 +353,9 @@ export function parseFeat(reader: Reader): FeatTable {
 		const nSettings = reader.uint16();
 		const settingTableOffset = reader.offset32();
 		const featureFlags = reader.uint16();
-		const defaultSettingIndex = featureFlags & 0xff;
+		const explicit = FeatureFlags.Exclusive | FeatureFlags.UseDefault;
+		const defaultSettingIndex =
+			(featureFlags & explicit) === explicit ? featureFlags & 0xff : 0;
 		const nameId = reader.uint16();
 
 		// Parse settings
@@ -414,7 +416,10 @@ export function isExclusiveFeature(feature: FeatureRecord): boolean {
 export function getDefaultSetting(
 	feature: FeatureRecord,
 ): FeatureSetting | undefined {
-	return feature.settings[feature.defaultSettingIndex];
+	// Non-exclusive settings are independent on/off pairs.
+	return isExclusiveFeature(feature)
+		? feature.settings[feature.defaultSettingIndex]
+		: undefined;
 }
 
 /**
@@ -473,11 +478,11 @@ export function aatToOpenTypeTag(
 			}
 			break;
 		case FeatureType.Fractions:
-			if (
-				settingValue === FractionsSetting.VerticalFractions ||
-				settingValue === FractionsSetting.DiagonalFractions
-			) {
-				return "frac";
+			switch (settingValue) {
+				case FractionsSetting.VerticalFractions:
+					return "afrc";
+				case FractionsSetting.DiagonalFractions:
+					return "frac";
 			}
 			break;
 		case FeatureType.NumberCase:
@@ -531,6 +536,8 @@ export function aatToOpenTypeTag(
 					return "calt";
 				case ContextualAlternativesSetting.SwashAlternatesOn:
 					return "swsh";
+				case ContextualAlternativesSetting.ContextualSwashAlternatesOn:
+					return "cswh";
 			}
 			break;
 		case FeatureType.StylisticAlternatives:
@@ -628,6 +635,11 @@ export function openTypeTagToAat(
 				featureType: FeatureType.VerticalPosition,
 				settingValue: VerticalPositionSetting.ScientificInferiors,
 			};
+		case "afrc":
+			return {
+				featureType: FeatureType.Fractions,
+				settingValue: FractionsSetting.VerticalFractions,
+			};
 		case "frac":
 			return {
 				featureType: FeatureType.Fractions,
@@ -680,8 +692,13 @@ export function openTypeTagToAat(
 			};
 		case "swsh":
 			return {
-				featureType: FeatureType.SmartSwashes,
-				settingValue: SmartSwashSetting.WordInitialSwashesOn,
+				featureType: FeatureType.ContextualAlternatives,
+				settingValue: ContextualAlternativesSetting.SwashAlternatesOn,
+			};
+		case "cswh":
+			return {
+				featureType: FeatureType.ContextualAlternatives,
+				settingValue: ContextualAlternativesSetting.ContextualSwashAlternatesOn,
 			};
 		case "calt":
 			return {
@@ -738,12 +755,13 @@ export function openTypeTagToAat(
 		case "nalt":
 			return { featureType: FeatureType.Annotation, settingValue: 0 };
 		case "ruby":
-			return { featureType: FeatureType.RubyKana, settingValue: 0 };
+			// Apple defines selector 2 as Ruby Kana On.
+			return { featureType: FeatureType.RubyKana, settingValue: 2 };
 	}
 
 	// Handle stylistic sets ss01-ss20
-	if (tag.startsWith("ss") && tag.length === 4) {
-		const num = parseInt(tag.slice(2), 10);
+	if (/^ss[0-9]{2}$/.test(tag)) {
+		const num = Number(tag.slice(2));
 		if (num >= 1 && num <= 20) {
 			return {
 				featureType: FeatureType.StylisticAlternatives,

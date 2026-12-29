@@ -499,6 +499,49 @@ describe("BASE table", () => {
 	});
 
 	describe("getMinMaxExtent", () => {
+		test("uses script extents for missing language coordinates", () => {
+			const words = [
+				[1, 0, 8, 0], // BASE header
+				[0, 4], // Horizontal Axis with no baseline tags
+				[1, 0x6379, 0x726c, 8], // BaseScriptList for 'cyrl'
+				[0, 24, 3], // BaseScript header
+				[0x424c, 0x4720, 38], // 'BLG ' language record
+				[0x5255, 0x5320, 48], // 'RUS ' language record
+				[0x5352, 0x4220, 70], // 'SRB ' language record
+				[6, 10, 0, 1, -200, 1, 1652], // Default Cyrillic extents
+				[6, 0, 0, 1, 0], // Bulgarian overrides the minimum with zero
+				[0, 0, 1, 0x7469, 0x746c, 14, 18, 1, -296, 1, 1752], // Russian 'titl' extents
+				[0, 6, 0, 1, 1800], // Serbian overrides the maximum
+			].flat();
+			const view = new DataView(new ArrayBuffer(words.length * 2));
+			for (let i = 0; i < words.length; i++) view.setUint16(i * 2, words[i]!);
+			const base = parseBase(new Reader(view));
+			const scriptTag = 0x6379726c;
+			const russian = 0x52555320;
+
+			expect(
+				base.horizAxis?.baseScriptList[0]?.baseLangSysRecords.get(russian),
+			).toEqual({
+				minCoord: null,
+				maxCoord: null,
+				featMinMaxRecords: [
+					{ featureTag: 0x7469746c, minCoord: -296, maxCoord: 1752 },
+				],
+			});
+			expect(getMinMaxExtent(base, scriptTag, russian)).toEqual({
+				minCoord: -200,
+				maxCoord: 1652,
+			});
+			expect(getMinMaxExtent(base, scriptTag, 0x424c4720)).toEqual({
+				minCoord: 0,
+				maxCoord: 1652,
+			});
+			expect(getMinMaxExtent(base, scriptTag, 0x53524220)).toEqual({
+				minCoord: -200,
+				maxCoord: 1800,
+			});
+		});
+
 		test("returns default MinMax extent", () => {
 			const base: BaseTable = {
 				majorVersion: 1,

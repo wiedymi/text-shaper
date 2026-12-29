@@ -35,9 +35,10 @@ if (result) {
 
 ### Font Size Modes
 
-By default, `fontSize` is treated as the **em size** (CSS-like). Some pipelines
-(e.g. FreeType `REAL_DIM`) interpret `fontSize` as the full font height
-(`ascender - descender + lineGap`). You can switch behavior with `sizeMode`:
+By default, `fontSize` sets the **em size** (CSS-like). Use `sizeMode: "height"`
+to scale `font.height` to the requested pixel size. This height is
+`ascender - descender + lineGap` for TrueType outlines and
+`ascender - descender` for CFF and CFF2 outlines.
 
 ```typescript
 const emSized = rasterizeGlyph(font, glyphId, 48, {
@@ -45,12 +46,12 @@ const emSized = rasterizeGlyph(font, glyphId, 48, {
 });
 
 const heightSized = rasterizeGlyph(font, glyphId, 48, {
-  sizeMode: "height", // FreeType REAL_DIM-style sizing
+  sizeMode: "height",
 });
 ```
 
-Note: for CFF fonts, `sizeMode: "height"` ignores `lineGap` to match FreeType's
-REAL_DIM behavior.
+To extract an outline with FreeType/libass real-dimension sizing, use
+`getGlyphPathAtSize(font, glyphId, 48, "freetype-real-dim")`.
 
 Rasterize a glyph and apply a raster-only transform:
 
@@ -82,11 +83,20 @@ PixelMode.Mono    // 1 bit per pixel, 8 pixels per byte
 // LCD subpixel rendering
 PixelMode.LCD     // 3 bytes per pixel (RGB), horizontal subpixels
 PixelMode.LCD_V   // 3 bytes per pixel (RGB), vertical subpixels
+
+// RGBA bitmap
+PixelMode.RGBA    // 4 bytes per pixel (RGBA)
 ```
+
+Selecting `LCD` or `LCD_V` in `rasterizeGlyph`, `rasterizeText`, or
+`rasterizePath` copies the same coverage into all three channels. Use
+`rasterizeLcd` for separate subpixel coverage.
 
 ## Text Rasterization
 
-Rasterize an entire text string:
+`rasterizeText` maps code points directly to glyphs and uses their nominal
+advances. For ligatures, kerning, or script-specific placement, use `shape`
+with the [Rendering](./rendering.md) helpers.
 
 ```typescript
 import { Font, rasterizeText, PixelMode } from "text-shaper";
@@ -154,6 +164,9 @@ if (uv) {
 const rgba = atlasToRGBA(atlas);  // RGBA with white text
 const alpha = atlasToAlpha(atlas); // Single-channel alpha
 ```
+
+`buildStringAtlas` uses the font's direct character-to-glyph mapping. Pass shaped
+glyph IDs to `buildAtlas` when you render a shaped run.
 
 ## Atlas Options
 
@@ -257,7 +270,7 @@ Convert bitmaps between formats:
 ```typescript
 import { bitmapToRGBA, bitmapToGray } from "text-shaper";
 
-// Grayscale bitmap to RGBA (white text on transparent)
+// Black text on an opaque white background
 const rgba = bitmapToRGBA(bitmap);
 
 // Any bitmap to grayscale
@@ -328,7 +341,7 @@ const blurred = glyph(font, glyphId)
 // Fast blur for large radii
 const fastBlurred = glyph(font, glyphId)
   ?.rasterizeAuto({ padding: 50 })
-  .fastBlur(20)         // O(1) cascade blur
+  .fastBlur(20)         // Cascade blur for Gray bitmaps
   .toRGBA();
 
 // Bitmap emboldening
@@ -343,15 +356,20 @@ const bold = glyph(font, glyphId)
 ```typescript
 // Shadow effect
 const glyphPath = glyph(font, glyphId)?.scale(2);
-const shadow = glyphPath?.clone()
+if (!glyphPath) throw new Error("Glyph not found");
+const shadow = glyphPath.clone()
   .translate(4, 4)
   .rasterizeAuto({ padding: 20 })
   .cascadeBlur(8);
-const main = glyphPath?.rasterizeAuto({ padding: 20 });
-const result = shadow?.composite(main!).toRGBA();
+const main = glyphPath.rasterizeAuto({ padding: 20 });
+
+// Place the main glyph relative to the shadow bitmap's top-left corner.
+const x = main.bearingX - shadow.bearingX;
+const y = shadow.bearingY - main.bearingY;
+const result = shadow.composite(main, x, y).toRGBA();
 
 // Additive blending
-const glow = shadow?.add(main!).toRGBA();
+const glow = shadow.add(main, x, y).toRGBA();
 ```
 
 ### SDF/MSDF for GPU Rendering
@@ -360,13 +378,16 @@ const glow = shadow?.add(main!).toRGBA();
 // Signed Distance Field
 const sdf = glyph(font, glyphId)
   ?.toSdfAuto({ spread: 8, scale: 0.1 })
-  .toGray();
+  .toBitmap();
 
 // Multi-channel SDF (better quality)
 const msdf = glyph(font, glyphId)
   ?.toMsdfAuto({ spread: 8, scale: 0.1 })
-  .toRGBA();
+  .toBitmap();
 ```
+
+Use `sdf.buffer` for single-channel distances and `msdf.buffer` for RGB
+distances. Each bitmap supplies its texture dimensions in `width` and `rows`.
 
 ### Pipe Style
 
@@ -393,14 +414,14 @@ See the [Fluent API Reference](/api/fluent) for complete documentation.
 2. **Enable hinting selectively**: Hinting improves small sizes but adds overhead
 3. **Use appropriate pixel mode**: Gray is faster than LCD
 4. **Batch atlas building**: Build atlases with all needed glyphs upfront
-5. **Power-of-2 textures**: Atlas dimensions are automatically rounded to power-of-2 for GPU compatibility
+5. **Power-of-2 textures** use power-of-two limits for `maxWidth` and `maxHeight`. The atlas rounds up each dimension and then caps it at the configured limit.
 
 ## Example: Canvas Rendering with Atlas
 
 ```typescript
 import { Font, atlasToRGBA, buildAsciiAtlas, shape, UnicodeBuffer } from "text-shaper";
 
-const font = await Font.fromFile("font.ttf");
+const font = await Font.fromURL("/font.ttf");
 const atlas = buildAsciiAtlas(font, { fontSize: 32, hinting: true });
 
 // Shape text
@@ -410,6 +431,7 @@ const shaped = shape(font, buffer);
 // Render to canvas
 const canvas = document.createElement("canvas");
 const ctx = canvas.getContext("2d")!;
+canvas.style.backgroundColor = "black";
 
 const atlasCanvas = document.createElement("canvas");
 atlasCanvas.width = atlas.bitmap.width;
@@ -439,4 +461,6 @@ for (let i = 0; i < shaped.length; i++) {
 
   x += pos.xAdvance * scale;
 }
+
+document.body.appendChild(canvas);
 ```

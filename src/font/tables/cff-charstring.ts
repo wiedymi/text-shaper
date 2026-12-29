@@ -1,7 +1,14 @@
 import type { GlyphId } from "../../types.ts";
-import type { CffTable } from "./cff.ts";
+import {
+	type CffTable,
+	cffFont,
+	cffPrivateDicts,
+	type FDDict,
+	seacGlyphId,
+} from "./cff.ts";
 import type { Cff2Table, ItemVariationStore } from "./cff2.ts";
 import type { Contour, GlyphPoint } from "./glyf.ts";
+import { calculateRegionScalar } from "./hvar.ts";
 
 /**
  * CFF CharString interpreter
@@ -67,6 +74,12 @@ enum Op {
 	blend = 16,
 }
 
+enum CharStringMode {
+	Cff,
+	CffWidth,
+	Cff2,
+}
+
 interface CharStringState {
 	x: number;
 	y: number;
@@ -74,13 +87,18 @@ interface CharStringState {
 	/** Current read position for shift-like operations (O(1) instead of O(n) shift) */
 	stackPos: number;
 	nStems: number;
-	haveWidth: boolean;
-	width: number;
+	/** Undefined before the first stack-clearing operator, null for default width. */
+	width: number | null | undefined;
+	mode: CharStringMode;
+	randomSeed: number;
+	/** An endchar in a subroutine also terminates its callers. */
+	ended?: boolean;
+	seac?: number[];
 	contours: Contour[];
 	currentContour: GlyphPoint[];
 	transientArray: number[];
 	// For subroutine calls
-	callStack: { data: Uint8Array; pos: number }[];
+	callStack: Uint8Array[];
 	// For CFF2 blending
 	vsindex: number;
 	axisCoords: number[] | null;
@@ -104,14 +122,95 @@ function stackClear(state: CharStringState): void {
 	state.stackPos = 0;
 }
 
-/**
- * Execute a CFF charstring and return contours
- */
+function readWidth(state: CharStringState, hasOperand: boolean): void {
+	if (state.width === undefined)
+		state.width = hasOperand ? stackShift(state) : null;
+}
+
+/** Execute a CFF charstring and return contours in font units. */
 export function executeCffCharString(
 	cff: CffTable,
 	glyphId: GlyphId,
 	fontIndex: number = 0,
 ): Contour[] | null {
+	const fd = selectFontDict(cff, glyphId, fontIndex);
+	const state = runCffCharString(cff, glyphId, fontIndex, fd);
+	if (!state) return null;
+	let contours = state.contours;
+	if (state.seac) {
+		const [dx, dy, baseCode, accentCode] = state.seac;
+		const baseId = seacGlyphId(cff, fontIndex, baseCode);
+		const accentId = seacGlyphId(cff, fontIndex, accentCode);
+		if (baseId === undefined || accentId === undefined) return null;
+		// Type 2 forbids nested composites and seac in CID fonts. Run both
+		// components with independent pen origins, widths and hint masks.
+		const base = runCffCharString(cff, baseId, fontIndex);
+		const accent = runCffCharString(cff, accentId, fontIndex);
+		if (!base || !accent || base.seac || accent.seac) return null;
+		contours = base.contours;
+		for (const contour of accent.contours) {
+			for (const point of contour) {
+				point.x += dx;
+				point.y += dy;
+			}
+			contours.push(contour);
+		}
+	}
+
+	const top = cff.topDicts[fontIndex];
+	const matrix = top?.fontMatrix;
+	// A CID Font DICT maps into the Top DICT's glyph space, or into the
+	// em square if the Top DICT leaves its matrix out.
+	if (fd?.fontMatrix) {
+		const scale = matrix ? 1 : 1 / (cffFont.get(top)?.unitsPerEm ?? 1000);
+		transformContours(contours, fd.fontMatrix, scale);
+	}
+	if (matrix) {
+		// The Top DICT scale sets the units per em. Keep the remaining
+		// affine transform in those units when returning the outline.
+		transformContours(contours, matrix, Math.abs(matrix[3] || matrix[1] || 0));
+	}
+	return contours;
+}
+
+function selectFontDict(cff: CffTable, glyphId: GlyphId, fontIndex: number) {
+	if (cff.topDicts[fontIndex]?.ros && cff.charStrings[fontIndex]?.[glyphId]) {
+		const index = cff.fdSelects[fontIndex]?.select(glyphId) ?? 0;
+		return cff.fdArrays[fontIndex]?.[index];
+	}
+}
+
+function transformContours(
+	contours: Contour[],
+	matrix: number[],
+	scale: number,
+): void {
+	if (!scale || matrix.length !== 6) return;
+	const [a, b, c, d, e, f] = matrix;
+	if (a === scale && d === scale && !b && !c && !e && !f) return;
+	if (!matrix.every(Number.isFinite)) return;
+	const xx = a! / scale;
+	const yx = b! / scale;
+	const xy = c! / scale;
+	const yy = d! / scale;
+	const tx = e! / scale;
+	const ty = f! / scale;
+	for (const contour of contours) {
+		for (const point of contour) {
+			const { x, y } = point;
+			point.x = xx * x + xy * y + tx;
+			point.y = yx * x + yy * y + ty;
+		}
+	}
+}
+
+function runCffCharString(
+	cff: CffTable,
+	glyphId: GlyphId,
+	fontIndex: number,
+	fd?: FDDict,
+	mode = CharStringMode.Cff,
+): CharStringState | null {
 	const charStrings = cff.charStrings[fontIndex];
 	if (!charStrings || glyphId >= charStrings.length) return null;
 
@@ -120,20 +219,8 @@ export function executeCffCharString(
 
 	const globalSubrs = cff.globalSubrs;
 
-	// For CID fonts, use fdSelect to get the right FD and its local subrs
-	const topDict = cff.topDicts[fontIndex];
-	const isCID = topDict?.ros !== undefined;
-	let localSubrs: Uint8Array[] = [];
-
-	if (isCID && cff.fdSelects[fontIndex] && cff.fdArrays[fontIndex]) {
-		const fdIndex = cff.fdSelects[fontIndex]?.select(glyphId) ?? 0;
-		const fdArray = cff.fdArrays[fontIndex];
-		const fd = fdArray?.[fdIndex];
-		// Use FD-specific local subrs if available
-		localSubrs = fd?.localSubrs || cff.localSubrs[fontIndex] || [];
-	} else {
-		localSubrs = cff.localSubrs[fontIndex] || [];
-	}
+	const dict = fd ?? cffPrivateDicts.get(cff.topDicts[fontIndex]);
+	const localSubrs = fd?.localSubrs ?? cff.localSubrs[fontIndex] ?? [];
 
 	const state: CharStringState = {
 		x: 0,
@@ -141,8 +228,9 @@ export function executeCffCharString(
 		stack: [],
 		stackPos: 0,
 		nStems: 0,
-		haveWidth: false,
-		width: 0,
+		width: undefined,
+		mode,
+		randomSeed: Math.abs(dict?.initialRandomSeed ?? 0) >>> 0 || 987654321,
 		contours: [],
 		currentContour: [],
 		transientArray: new Array(32).fill(0),
@@ -154,12 +242,15 @@ export function executeCffCharString(
 
 	executeCharString(state, charString, globalSubrs, localSubrs);
 
-	// Close any open contour
-	if (state.currentContour.length > 0) {
+	if (mode === CharStringMode.CffWidth) {
+		state.width =
+			state.width == null
+				? (dict?.defaultWidthX ?? 0)
+				: (dict?.nominalWidthX ?? 0) + state.width;
+	} else if (state.currentContour.length > 0) {
 		state.contours.push(state.currentContour);
 	}
-
-	return state.contours;
+	return state;
 }
 
 /**
@@ -188,8 +279,9 @@ export function executeCff2CharString(
 		stack: [],
 		stackPos: 0,
 		nStems: 0,
-		haveWidth: true, // CFF2 doesn't have width in charstring
-		width: 0,
+		width: null, // CFF2 widths come from hmtx.
+		mode: CharStringMode.Cff2,
+		randomSeed: 0, // CFF2 has no random operator.
 		contours: [],
 		currentContour: [],
 		transientArray: new Array(32).fill(0),
@@ -255,36 +347,39 @@ function executeCharString(
 			const b1 = data[pos++];
 			if (b1 === undefined) return;
 			const op = 0x0c00 | b1;
-			executeOperator(state, op, globalSubrs, localSubrs);
+			// Only the four flex operators use an escape byte in CFF2.
+			if (
+				state.mode === CharStringMode.Cff2 &&
+				(op < Op.hflex || op > Op.flex1)
+			)
+				stackClear(state);
+			else executeOperator(state, op, globalSubrs, localSubrs);
 		} else if (b0 === Op.hintmask || b0 === Op.cntrmask) {
 			// hintmask/cntrmask: process stems from stack, then skip mask bytes
-			const len = stackLen(state);
-			const hasWidth = len % 2 !== 0;
-			if (hasWidth && !state.haveWidth) {
-				const width = stackShift(state);
-				if (width !== undefined) {
-					state.width = width;
-					state.haveWidth = true;
-				}
-			}
+			readWidth(state, stackLen(state) % 2 !== 0);
+			if (state.mode === CharStringMode.CffWidth) return;
 			state.nStems += stackLen(state) / 2;
 			stackClear(state);
 			// Skip mask bytes (ceil(nStems / 8) bytes)
 			const maskBytes = Math.ceil(state.nStems / 8);
 			pos += maskBytes;
+		} else if (b0 === Op.return_ && state.mode !== CharStringMode.Cff2) {
+			if (state.callStack.length) return;
 		} else {
 			// Single-byte operator
 			executeOperator(state, b0, globalSubrs, localSubrs);
-		}
-
-		// Handle return from subroutine
-		if (state.callStack.length > 0) {
-			const frame = state.callStack[state.callStack.length - 1];
-			if (frame && frame.pos >= frame.data.length) {
-				state.callStack.pop();
-			}
+			if (
+				state.ended ||
+				(state.mode === CharStringMode.CffWidth && state.width !== undefined)
+			)
+				return;
 		}
 	}
+}
+
+// Type 2 div and mul return zero when their 16.16 results underflow.
+function zeroOnUnderflow(value: number): number {
+	return Math.abs(value) < 0.5 / 65536 ? 0 : value;
 }
 
 function executeOperator(
@@ -301,14 +396,7 @@ function executeOperator(
 		case Op.hstemhm:
 		case Op.vstemhm: {
 			// Stem hints
-			const len = stackLen(state);
-			const hasWidth = len % 2 !== 0;
-			if (hasWidth && !state.haveWidth) {
-				const width = stackShift(state);
-				if (width === undefined) break;
-				state.width = width;
-				state.haveWidth = true;
-			}
+			readWidth(state, stackLen(state) % 2 !== 0);
 			state.nStems += stackLen(state) / 2;
 			stackClear(state);
 			break;
@@ -320,12 +408,7 @@ function executeOperator(
 			break;
 
 		case Op.rmoveto: {
-			if (stackLen(state) > 2 && !state.haveWidth) {
-				const width = stackShift(state);
-				if (width === undefined) break;
-				state.width = width;
-				state.haveWidth = true;
-			}
+			readWidth(state, stackLen(state) > 2);
 			// Close current contour if any
 			if (state.currentContour.length > 0) {
 				state.contours.push(state.currentContour);
@@ -344,12 +427,7 @@ function executeOperator(
 		}
 
 		case Op.hmoveto: {
-			if (stackLen(state) > 1 && !state.haveWidth) {
-				const width = stackShift(state);
-				if (width === undefined) break;
-				state.width = width;
-				state.haveWidth = true;
-			}
+			readWidth(state, stackLen(state) > 1);
 			if (state.currentContour.length > 0) {
 				state.contours.push(state.currentContour);
 				state.currentContour = [];
@@ -363,12 +441,7 @@ function executeOperator(
 		}
 
 		case Op.vmoveto: {
-			if (stackLen(state) > 1 && !state.haveWidth) {
-				const width = stackShift(state);
-				if (width === undefined) break;
-				state.width = width;
-				state.haveWidth = true;
-			}
+			readWidth(state, stackLen(state) > 1);
 			if (state.currentContour.length > 0) {
 				state.contours.push(state.currentContour);
 				state.currentContour = [];
@@ -611,39 +684,36 @@ function executeOperator(
 			break;
 		}
 
-		case Op.callsubr: {
-			const index = stack.pop();
-			if (index === undefined) break;
-			const biasedIndex = index + getSubrBias(localSubrs.length);
-			const subr = localSubrs[biasedIndex];
-			if (subr) {
-				executeCharString(state, subr, globalSubrs, localSubrs);
-			}
-			break;
-		}
-
+		case Op.callsubr:
 		case Op.callgsubr: {
 			const index = stack.pop();
 			if (index === undefined) break;
-			const biasedIndex = index + getSubrBias(globalSubrs.length);
-			const subr = globalSubrs[biasedIndex];
-			if (subr) {
-				executeCharString(state, subr, globalSubrs, localSubrs);
-			}
+			const subrs = op === Op.callsubr ? localSubrs : globalSubrs;
+			const subr = subrs[index + getSubrBias(subrs.length)];
+			// Type 2 permits ten nested calls and forbids recursive calls.
+			if (
+				!subr ||
+				state.callStack.length >= 10 ||
+				state.callStack.includes(subr)
+			)
+				break;
+			state.callStack.push(subr);
+			executeCharString(state, subr, globalSubrs, localSubrs);
+			state.callStack.pop();
 			break;
 		}
 
-		case Op.return_:
-			// Return from subroutine - handled by caller
-			break;
-
 		case Op.endchar: {
-			if (stackLen(state) > 0 && !state.haveWidth) {
-				const width = stackShift(state);
-				if (width === undefined) break;
-				state.width = width;
-				state.haveWidth = true;
+			// CFF2 ends at the byte range boundary. Explicit terminators are reserved.
+			if (state.mode === CharStringMode.Cff2) {
+				stackClear(state);
+				break;
 			}
+			state.ended = true;
+			// The deprecated composite form has four extra operands.
+			readWidth(state, stackLen(state) % 2 !== 0);
+			if (state.mode === CharStringMode.Cff && stackLen(state) === 4)
+				state.seac = stack.slice(state.stackPos);
 			// Close current contour
 			if (state.currentContour.length > 0) {
 				state.contours.push(state.currentContour);
@@ -838,7 +908,7 @@ function executeOperator(
 			if (b === undefined) break;
 			const a = stack.pop();
 			if (a === undefined) break;
-			stack.push(a / b);
+			stack.push(zeroOnUnderflow(a / b));
 			break;
 		}
 
@@ -893,7 +963,14 @@ function executeOperator(
 		}
 
 		case Op.random_: {
-			stack.push(Math.random());
+			// Use FreeType's 16.16 output and xorshift sequence. Each glyph
+			// starts from its own seed, shared with all of its subroutines.
+			let seed = state.randomSeed;
+			stack.push(((seed & 0xffff) + 1) / 65536);
+			seed ^= seed << 13;
+			seed ^= seed >>> 17;
+			seed ^= seed << 5;
+			state.randomSeed = seed;
 			break;
 		}
 
@@ -902,7 +979,7 @@ function executeOperator(
 			if (b === undefined) break;
 			const a = stack.pop();
 			if (a === undefined) break;
-			stack.push(a * b);
+			stack.push(zeroOnUnderflow(a * b));
 			break;
 		}
 
@@ -932,7 +1009,7 @@ function executeOperator(
 		case Op.index_: {
 			const i = stack.pop();
 			if (i === undefined) break;
-			const idx = stack.length - 1 - i;
+			const idx = stack.length - 1 - Math.max(0, i);
 			stack.push(stack[idx] ?? 0);
 			break;
 		}
@@ -942,9 +1019,10 @@ function executeOperator(
 			if (j === undefined) break;
 			const n = stack.pop();
 			if (n === undefined) break;
-			if (n > 0) {
+			if (n > 0 && n <= stackLen(state) && Number.isInteger(n)) {
 				const items = stack.splice(-n);
-				const shift = ((j % n) + n) % n;
+				// A positive roll moves the top operand to the bottom.
+				const shift = (n - (j % n)) % n;
 				for (let i = 0; i < n; i++) {
 					const item = items[(i + shift) % n];
 					if (item !== undefined) {
@@ -957,15 +1035,21 @@ function executeOperator(
 
 		// CFF2 blend operator
 		case Op.blend: {
-			if (!state.axisCoords || !state.vstore) break;
+			if (!state.vstore) break;
 
 			const n = stack.pop();
-			if (n === undefined) break;
+			if (n === undefined || !Number.isInteger(n) || n <= 0) break;
 			const regionCount =
 				state.vstore.itemVariationData[state.vsindex]?.regionIndexCount ?? 0;
 
 			// For each of n values, there are regionCount deltas
 			const totalDeltaCount = n * regionCount;
+			if (n + totalDeltaCount > stackLen(state)) break;
+			if (!state.axisCoords || totalDeltaCount === 0) {
+				// The default instance still consumes the deltas and count.
+				stack.length -= totalDeltaCount;
+				break;
+			}
 			const deltas = stack.splice(-totalDeltaCount);
 			const defaults = stack.splice(-n);
 
@@ -999,6 +1083,9 @@ function executeOperator(
 		case Op.dotsection:
 			// Deprecated, ignore
 			break;
+
+		default:
+			if (state.mode === CharStringMode.Cff2) stackClear(state);
 	}
 }
 
@@ -1063,33 +1150,7 @@ function computeRegionScalar(
 	if (actualRegionIndex === undefined) return 0;
 
 	const region = vstore.variationRegionList.regions[actualRegionIndex];
-	if (!region) return 0;
-
-	let scalar = 1;
-	for (let i = 0; i < region.axes.length && i < axisCoords.length; i++) {
-		const coords = region.axes[i];
-		if (!coords) continue;
-		const coord = axisCoords[i];
-		if (coord === undefined) continue;
-
-		if (coord < coords.startCoord || coord > coords.endCoord) {
-			return 0;
-		}
-
-		if (coord === coords.peakCoord) {
-			continue;
-		}
-
-		if (coord < coords.peakCoord) {
-			scalar *=
-				(coord - coords.startCoord) / (coords.peakCoord - coords.startCoord);
-		} else {
-			scalar *=
-				(coords.endCoord - coord) / (coords.endCoord - coords.peakCoord);
-		}
-	}
-
-	return scalar;
+	return region ? calculateRegionScalar(region, axisCoords) : 0;
 }
 
 /**
@@ -1097,11 +1158,16 @@ function computeRegionScalar(
  */
 export function getCffGlyphWidth(
 	cff: CffTable,
-	_glyphId: GlyphId,
+	glyphId: GlyphId,
 	fontIndex: number = 0,
 ): number {
-	// Would need to parse charstring just enough to get width
-	// For now, return nominalWidthX as default
-	const _topDict = cff.topDicts[fontIndex];
-	return 0; // Proper implementation would parse the charstring
+	const fd = selectFontDict(cff, glyphId, fontIndex);
+	const state = runCffCharString(
+		cff,
+		glyphId,
+		fontIndex,
+		fd,
+		CharStringMode.CffWidth,
+	);
+	return state?.width ?? 0;
 }

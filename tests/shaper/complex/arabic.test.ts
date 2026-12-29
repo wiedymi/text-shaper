@@ -130,10 +130,8 @@ describe("arabic shaper", () => {
 		});
 
 		describe("left-joining", () => {
-			test("Syriac ALAPH is left-joining", () => {
-				expect(getJoiningType(0x0710)).toBe(ArabicJoiningType.LeftJoining);
-				expect(getJoiningType(0x0711)).toBe(ArabicJoiningType.LeftJoining);
-				expect(getJoiningType(0x0712)).toBe(ArabicJoiningType.LeftJoining);
+			test("Phags-pa superfixed ra is left-joining", () => {
+				expect(getJoiningType(0xa872)).toBe(ArabicJoiningType.LeftJoining);
 			});
 		});
 
@@ -147,16 +145,16 @@ describe("arabic shaper", () => {
 				expect(getJoiningType(0x0041)).toBe(ArabicJoiningType.NonJoining);
 			});
 
-			test("characters outside all ranges are non-joining", () => {
-				expect(getJoiningType(0x0900)).toBe(ArabicJoiningType.NonJoining);
+			test("inherited nonspacing marks are transparent and unrelated letters do not join", () => {
+				expect(getJoiningType(0x0900)).toBe(ArabicJoiningType.Transparent);
 				expect(getJoiningType(0x1000)).toBe(ArabicJoiningType.NonJoining);
 			});
 
 			test("boundary characters", () => {
 				expect(getJoiningType(0x0700)).toBe(ArabicJoiningType.NonJoining);
-				expect(getJoiningType(0x070f)).toBe(ArabicJoiningType.NonJoining);
-				expect(getJoiningType(0x0713)).toBe(ArabicJoiningType.NonJoining);
-				expect(getJoiningType(0x08d2)).toBe(ArabicJoiningType.NonJoining);
+				expect(getJoiningType(0x070f)).toBe(ArabicJoiningType.Transparent);
+				expect(getJoiningType(0x0713)).toBe(ArabicJoiningType.DualJoining);
+				expect(getJoiningType(0x08d2)).toBe(ArabicJoiningType.Transparent);
 			});
 		});
 	});
@@ -350,7 +348,7 @@ describe("arabic shaper", () => {
 
 		test("handles left-joining letter isolated", () => {
 			const infos = [
-				makeInfo(0x0710), // Syriac ALAPH (left-joining)
+				makeInfo(0xa872), // Phags-pa superfixed ra (left-joining)
 			];
 			const actions = analyzeJoining(infos);
 			expect(actions).toEqual([JoiningAction.Isol]);
@@ -358,7 +356,7 @@ describe("arabic shaper", () => {
 
 		test("handles left-joining letter with right neighbor", () => {
 			const infos = [
-				makeInfo(0x0710), // Syriac ALAPH (left-joining)
+				makeInfo(0xa872), // Phags-pa superfixed ra (left-joining)
 				makeInfo(0x0628), // BEH (dual)
 			];
 			const actions = analyzeJoining(infos);
@@ -368,7 +366,7 @@ describe("arabic shaper", () => {
 		test("handles dual-joining before left-joining", () => {
 			const infos = [
 				makeInfo(0x0628), // BEH (dual)
-				makeInfo(0x0710), // Syriac ALAPH (left-joining)
+				makeInfo(0xa872), // Phags-pa superfixed ra (left-joining)
 			];
 			const actions = analyzeJoining(infos);
 			expect(actions).toEqual([JoiningAction.Isol, JoiningAction.Isol]);
@@ -482,7 +480,7 @@ describe("arabic shaper", () => {
 
 		test("handles left-joining with join-causing on right", () => {
 			const infos = [
-				makeInfo(0x0710), // Syriac ALAPH (left-joining)
+				makeInfo(0xa872), // Phags-pa superfixed ra (left-joining)
 				makeInfo(0x0640), // TATWEEL (join-causing)
 			];
 			const actions = analyzeJoining(infos);
@@ -492,7 +490,7 @@ describe("arabic shaper", () => {
 		test("handles left-joining with right-joining on left", () => {
 			const infos = [
 				makeInfo(0x0627), // ALEF (right)
-				makeInfo(0x0710), // Syriac ALAPH (left-joining)
+				makeInfo(0xa872), // Phags-pa superfixed ra (left-joining)
 			];
 			const actions = analyzeJoining(infos);
 			expect(actions).toEqual([JoiningAction.Isol, JoiningAction.Isol]);
@@ -501,7 +499,7 @@ describe("arabic shaper", () => {
 		test("handles left-joining between two dual-joining", () => {
 			const infos = [
 				makeInfo(0x0628), // BEH (dual)
-				makeInfo(0x0710), // Syriac ALAPH (left-joining)
+				makeInfo(0xa872), // Phags-pa superfixed ra (left-joining)
 				makeInfo(0x064a), // YEH (dual)
 			];
 			const actions = analyzeJoining(infos);
@@ -583,7 +581,7 @@ describe("arabic shaper", () => {
 
 		test("handles left-joining letter isolated", () => {
 			const infos = [
-				makeInfo(0x0710), // Syriac ALAPH (left-joining) - isolated
+				makeInfo(0xa872), // Phags-pa superfixed ra (left-joining) - isolated
 			];
 			setupArabicMasks(infos);
 			expect(infos[0]!.mask & 0xf).toBe(0x1); // isol
@@ -591,7 +589,7 @@ describe("arabic shaper", () => {
 
 		test("handles left-joining letter with right neighbor", () => {
 			const infos = [
-				makeInfo(0x0710), // Syriac ALAPH (left-joining)
+				makeInfo(0xa872), // Phags-pa superfixed ra (left-joining)
 				makeInfo(0x0628), // BEH (dual)
 			];
 			setupArabicMasks(infos);
@@ -601,7 +599,7 @@ describe("arabic shaper", () => {
 		test("handles left-joining after dual-joining", () => {
 			const infos = [
 				makeInfo(0x0628), // BEH (dual)
-				makeInfo(0x0710), // Syriac ALAPH (left-joining)
+				makeInfo(0xa872), // Phags-pa superfixed ra (left-joining)
 			];
 			setupArabicMasks(infos);
 			expect(infos[0]!.mask & 0xf).toBe(0x1); // isol
@@ -611,7 +609,7 @@ describe("arabic shaper", () => {
 		test("handles left-joining with right-joining on left", () => {
 			const infos = [
 				makeInfo(0x0627), // ALEF (right)
-				makeInfo(0x0710), // Syriac ALAPH (left-joining)
+				makeInfo(0xa872), // Phags-pa superfixed ra (left-joining)
 			];
 			setupArabicMasks(infos);
 			expect(infos[0]!.mask & 0xf).toBe(0x1); // isol
@@ -620,7 +618,7 @@ describe("arabic shaper", () => {
 
 		test("handles left-joining with join-causing on right", () => {
 			const infos = [
-				makeInfo(0x0710), // Syriac ALAPH (left-joining)
+				makeInfo(0xa872), // Phags-pa superfixed ra (left-joining)
 				makeInfo(0x0640), // TATWEEL (join-causing)
 			];
 			setupArabicMasks(infos);

@@ -124,6 +124,9 @@ static void curve_init(CurveCheck *s, Point begin, Point end) {
 static int curve_subdivide(const CurveCheck *s, Point begin, Point p) {
   i32 x = p.x - begin.x;
   i32 y = p.y - begin.y;
+  // Coincident endpoints have no chord to project onto. A loop can
+  // still enclose area if its controls are away from the endpoint.
+  if (!s->r2) return imax(iabs(x), iabs(y)) > OUTLINE_ERROR;
   i64 dot = (i64)s->r.x * x + (i64)s->r.y * y;
   i64 cross = (i64)s->r.x * y - (i64)s->r.y * x;
   return dot < -s->er || dot > s->r2 + s->er ||
@@ -682,6 +685,10 @@ int ass_fill_path(i32 cmd_off, i32 cmd_count, i32 width, i32 height,
     lines = g_line[0];
   }
   if (g_y_min <= 0) {
+    // At the top clip, count crossings along the already clipped left
+    // edge from outside the outline. Reusing the horizontal split's
+    // count here would count a corner at (0,0) twice.
+    winding = 0;
     if (!poly_split_vert(lines, count, g_line[1], &unused,
                          g_line[0], &count, &winding, 0)) return 0;
   }

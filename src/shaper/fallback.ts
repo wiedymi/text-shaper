@@ -1,40 +1,27 @@
-import type { Font } from "../font/font.ts";
+import {
+	type GlyphBuffer,
+	markAttachmentParents,
+} from "../buffer/glyph-buffer.ts";
+import type { Face } from "../font/face.ts";
+import { contourBounds, type Font } from "../font/font.ts";
 import { getGlyphClass } from "../font/tables/gdef.ts";
 import { getKernValue } from "../font/tables/kern.ts";
-import type { GlyphInfo, GlyphPosition } from "../types.ts";
-import { GlyphClass } from "../types.ts";
+import { getKerxValue } from "../font/tables/kerx.ts";
+import { EMPTY_CLASS_DEF } from "../layout/structures/class-def.ts";
+import {
+	BufferFlags,
+	GlyphClass,
+	type GlyphInfo,
+	type GlyphPosition,
+} from "../types.ts";
 import { getCombiningClass, reorderMarks } from "../unicode/normalize.ts";
-
-// The fallback mark ranges fit in the BMP. One bit per code point
-// lets width initialization check them without another scan of the run.
-const markBits = new Uint32Array(0x10000 >>> 5);
-
-function addMarkRange(start: number, end: number): void {
-	for (let cp = start; cp < end; cp++) markBits[cp >>> 5]! |= 1 << (cp & 31);
-}
-
-addMarkRange(0x0300, 0x0370); // Latin combining
-addMarkRange(0x0591, 0x05c8); // Hebrew
-addMarkRange(0x0610, 0x0900); // Arabic and extended
-addMarkRange(0x093c, 0x0970); // Devanagari marks
-addMarkRange(0x09bc, 0x09ff); // Bengali marks
-addMarkRange(0x0a3c, 0x0a75); // Gurmukhi marks
-addMarkRange(0x0abc, 0x0aff); // Gujarati marks
-addMarkRange(0x0b3c, 0x0b70); // Oriya marks
-addMarkRange(0x0bcd, 0x0bd8); // Tamil marks
-addMarkRange(0x0c4d, 0x0c70); // Telugu marks
-addMarkRange(0x0cbc, 0x0cff); // Kannada marks
-addMarkRange(0x0d4d, 0x0d70); // Malayalam marks
-addMarkRange(0x0dca, 0x0df5); // Sinhala marks
-addMarkRange(0x0e31, 0x0e50); // Thai marks
-addMarkRange(0x0eb1, 0x0ed0); // Lao marks
-addMarkRange(0x0f18, 0x0f88); // Tibetan marks
-addMarkRange(0x1037, 0x103b); // Myanmar marks
-addMarkRange(0x1ab0, 0x1b00); // Combining Extended
-addMarkRange(0x1dc0, 0x1e00); // Combining Supplement
-addMarkRange(0x302a, 0x3030); // Hangul combining
-addMarkRange(0x3099, 0x309b); // Kana voicing
-addMarkRange(0xfe20, 0xfe30); // Combining half marks
+import { isHangulTone } from "./complex/hangul.ts";
+import {
+	isCombiningMark,
+	isHiddenControl,
+	isIgnorable,
+	isNonspacingMark,
+} from "./glyph-properties.ts";
 
 export enum PositionFlags {
 	None = 0,
@@ -42,9 +29,11 @@ export enum PositionFlags {
 	HasIgnorables = 2,
 }
 
+// Enclosing marks and some nonspacing marks have combining class zero.
+// Use the same Unicode categories as the shaper, including non-BMP marks.
 export function fallbackMarkBit(cp: number): PositionFlags {
-	return cp >= 0 && cp < 0x10000
-		? (markBits[cp >>> 5]! >>> (cp & 31)) & PositionFlags.HasFallbackMarks
+	return isCombiningMark(cp) || getCombiningClass(cp)
+		? PositionFlags.HasFallbackMarks
 		: PositionFlags.None;
 }
 
@@ -66,47 +55,161 @@ export function applyFallbackMarkPositioning(
 	}
 }
 
+function fallbackBounds(font: Font, id: number, coords?: number[]) {
+	if (!id || !font.getGlyphBounds) return null;
+	try {
+		return coords
+			? contourBounds(font.getGlyphContoursWithVariation(id, coords))
+			: font.getGlyphBounds(id);
+	} catch (error) {
+		// Optional outlines must not make metric-only shaping fail.
+		if (error instanceof RangeError) return null;
+		throw error;
+	}
+}
+
 // Shaping has already checked the code points while assigning advances.
 export function positionFallbackMarks(
 	font: Font,
 	infos: GlyphInfo[],
 	positions: GlyphPosition[],
+	direction: "ltr" | "rtl" = "ltr",
+	face?: Face,
+	flags = BufferFlags.Default,
+	vertical = false,
+	horizontalBuffer?: GlyphBuffer,
 ): void {
 	// Keep the nearest base as we advance. Searching backwards per mark
 	// makes a single long run of combining characters quadratic.
 	let baseIndex = -1;
+	let controlWidth = 0;
+	let top = -Infinity;
+	let bottom = Infinity;
+	let baseBounds: ReturnType<typeof fallbackBounds> | undefined;
+	const coords = face?.normalizedCoords;
+	const variations = coords?.some(Boolean) ? coords : undefined;
+	const metrics = face ?? font;
+	// The public helper also accepts a newly initialized, all-zero buffer.
+	// Once callers supply advances, use the actual pen position after kerning.
+	const hasAdvances = face || positions.some((pos) => pos?.xAdvance);
 	const gdef = font.gdef;
+	const hasGlyphClasses = gdef && gdef.glyphClassDef !== EMPTY_CLASS_DEF;
+	let parents: Map<GlyphInfo, GlyphInfo> | undefined;
 	for (let i = 0; i < infos.length; i++) {
 		const info = infos[i]!;
-		const cls = getGlyphClass(gdef, info.glyphId);
+		if (isHangulTone(info.codepoint)) continue;
+		if (isHiddenControl(font, info)) {
+			if (flags & BufferFlags.PreserveDefaultIgnorables)
+				controlWidth += vertical
+					? positions[i]!.yAdvance
+					: positions[i]!.xAdvance;
+			continue;
+		}
 		const ccc = getCombiningClass(info.codepoint);
+		let cls = getGlyphClass(gdef, info.glyphId);
+		// A shared glyph ID must not turn a letter into a fallback mark
+		// just because another character triggered this pass.
+		if (cls === GlyphClass.Mark && !ccc && !isCombiningMark(info.codepoint))
+			cls = GlyphClass.Base;
+		// With no glyph class table, class-zero nonspacing and enclosing
+		// marks still attach to the previous base.
+		if (
+			cls === 0 &&
+			!ccc &&
+			!hasGlyphClasses &&
+			!isIgnorable(info.codepoint) &&
+			isCombiningMark(info.codepoint) &&
+			!/\p{Mc}/u.test(String.fromCodePoint(info.codepoint))
+		)
+			cls = GlyphClass.Mark;
 		const previous = baseIndex;
-		if (cls === GlyphClass.Base || (cls === 0 && ccc === 0)) baseIndex = i;
+		if (
+			cls === GlyphClass.Base ||
+			cls === GlyphClass.Ligature ||
+			(cls === 0 && ccc === 0)
+		) {
+			baseIndex = i;
+			controlWidth = 0;
+			top = -Infinity;
+			bottom = Infinity;
+			baseBounds = undefined;
+		}
 		if (previous < 0 || (cls !== GlyphClass.Mark && ccc === 0)) continue;
 
 		const pos = positions[i]!;
 		const base = positions[previous]!;
-		const width = font.advanceWidth(infos[previous]!.glyphId);
-		const markWidth = font.advanceWidth(info.glyphId);
+		const markWidth = metrics.advanceWidth(info.glyphId);
+		// Some zero-width signs place their ink beside the pen. A mark
+		// that straddles the pen still needs a horizontal attachment.
+		if (!vertical && !ccc && !markWidth && !pos.xAdvance) {
+			const ink = fallbackBounds(font, info.glyphId, variations);
+			if (!ink || ink.xMin >= 0 || ink.xMax <= 0) continue;
+		}
+		const width = metrics.advanceWidth(infos[previous]!.glyphId);
 		// Full-cell marks in a fixed-pitch font already contain the vertical
 		// placement in their outlines. Overlay their cell on the base cell.
 		const fullCell =
 			width > 0 && width === markWidth && font.post?.isFixedPitch;
-		pos.xOffset = base.xOffset + (width - markWidth) / 2 - width;
+		let dx = (width - markWidth) / 2;
+		let dy = fullCell ? 0 : fallbackHeight(ccc) * font.unitsPerEm;
+		if (dy !== 0 && ccc !== 1) {
+			// An outline can already sit above the baseline or have a negative
+			// bearing. Align its ink and keep the next mark clear of this one.
+			if (baseBounds === undefined)
+				baseBounds = fallbackBounds(font, infos[previous]!.glyphId, variations);
+			const mark = fallbackBounds(font, info.glyphId, variations);
+			if (baseBounds && mark) {
+				const inkWidth = mark.xMax - mark.xMin;
+				dx = Math.trunc((width - inkWidth) / 2) - mark.xMin;
+				const attached = ccc === 23 || (ccc >= 200 && ccc <= 216);
+				const gap = attached ? 0 : Math.trunc(font.unitsPerEm / 16);
+				if (dy > 0) {
+					dy = Math.max(top, baseBounds.yMax) + gap - mark.yMin;
+					// Keep half the built-in clearance of a high accent.
+					if (dy < 0) dy = Math.floor(dy / 2);
+					top = mark.yMax + dy;
+				} else {
+					dy = Math.min(0, Math.min(bottom, baseBounds.yMin) - gap - mark.yMax);
+					bottom = mark.yMin + dy;
+				}
+			}
+		}
+		const advance = hasAdvances ? base.xAdvance : width;
+		pos.xOffset =
+			base.xOffset +
+			dx +
+			(vertical
+				? 0
+				: direction === "ltr"
+					? -advance - controlWidth
+					: controlWidth);
 		pos.yOffset =
-			base.yOffset + (fullCell ? 0 : fallbackHeight(ccc) * font.unitsPerEm);
+			base.yOffset + dy + (vertical ? base.yAdvance + controlWidth : 0);
 		pos.xAdvance = 0;
 		pos.yAdvance = 0;
+		if (horizontalBuffer) {
+			parents ??= new Map();
+			parents.set(info, infos[previous]!);
+		}
 	}
+	if (parents) markAttachmentParents.set(horizontalBuffer!, parents);
 }
 
 // Approximate vertical placement in em units when the font has no anchors.
 function fallbackHeight(ccc: number): number {
 	if (ccc === 1) return 0.3;
 	if (ccc >= 7 && ccc <= 9) return -0.1;
-	if (ccc >= 10 && ccc <= 22) return -0.2;
-	if (ccc >= 23 && ccc <= 35) return ccc < 30 ? -0.15 : 0.6;
+	// Hebrew holam and the points after meteg go above the letter.
+	if (ccc >= 10 && ccc <= 22) return ccc === 19 ? 0.6 : -0.2;
+	// Only kasratan and kasra go below in the Arabic vowel classes.
+	if (ccc >= 23 && ccc <= 36) return ccc === 29 || ccc === 32 ? -0.15 : 0.6;
+	// Thai, Lao and Tibetan vowels and tones.
+	if (ccc === 107 || ccc === 122 || ccc === 130) return 0.6;
 	if (
+		ccc === 103 ||
+		ccc === 118 ||
+		ccc === 129 ||
+		ccc === 132 ||
 		ccc === 200 ||
 		ccc === 202 ||
 		ccc === 218 ||
@@ -121,34 +224,55 @@ function fallbackHeight(ccc: number): number {
 }
 
 /**
- * Apply fallback kerning using kern table
+ * Apply fallback kerning using Apple or legacy pair data
  */
 export function applyFallbackKerning(
 	font: Font,
 	infos: GlyphInfo[],
 	positions: GlyphPosition[],
 ): void {
-	const kern = font.kern;
-	if (!kern) return;
+	positionFallbackKerning(font, infos, positions, false);
+}
 
-	for (let i = 0; i < infos.length - 1; i++) {
-		const info1 = infos[i];
-		const info2 = infos[i + 1];
-		if (!info1 || !info2) continue;
+// The shaper still holds logical order here. Legacy pairs use visual order.
+export function positionFallbackKerning(
+	font: Font,
+	infos: GlyphInfo[],
+	positions: GlyphPosition[],
+	rtl: boolean,
+): void {
+	const kerx = font.kerx;
+	const kern = kerx ? null : font.kern;
+	if (!kern && !kerx) return;
 
-		const pos1 = positions[i];
-		if (!pos1) continue;
-
-		// Skip marks
-		const class1 = font.gdef ? getGlyphClass(font.gdef, info1.glyphId) : 0;
-		const class2 = font.gdef ? getGlyphClass(font.gdef, info2.glyphId) : 0;
-		if (class1 === GlyphClass.Mark || class2 === GlyphClass.Mark) continue;
-
-		// Get kerning from kern table
-		const kernValue = getKernValue(kern, info1.glyphId, info2.glyphId);
-		if (kernValue !== 0) {
-			pos1.xAdvance += kernValue;
+	const classes = font.gdef?.glyphClassDef;
+	let previous = -1;
+	for (let i = 0; i < infos.length; i++) {
+		const info = infos[i];
+		if (!info) {
+			previous = -1;
+			continue;
 		}
+		if (isHiddenControl(font, info)) continue;
+		// AAT can replace a Unicode nonspacing mark with a spacing glyph.
+		const mark =
+			classes && classes !== EMPTY_CLASS_DEF
+				? classes.get(info.glyphId) === GlyphClass.Mark
+				: isNonspacingMark(info.codepoint) &&
+					(!kerx || !positions[i]?.xAdvance);
+		if (mark) continue;
+		if (previous >= 0) {
+			const left = rtl ? i : previous;
+			const right = rtl ? previous : i;
+			const a = infos[left]!.glyphId;
+			const b = infos[right]!.glyphId;
+			const pos = positions[left];
+			if (pos)
+				pos.xAdvance += kerx
+					? getKerxValue(kerx, a, b)
+					: getKernValue(kern!, a, b);
+		}
+		previous = i;
 	}
 }
 

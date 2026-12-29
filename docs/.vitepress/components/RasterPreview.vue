@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, watch, onMounted, nextTick } from 'vue'
+import { ref, watch, onMounted, onUnmounted, nextTick } from 'vue'
 
 const props = defineProps<{
   font: any
@@ -15,6 +15,7 @@ const displayMode = ref<'pixels' | 'smooth'>('pixels')
 const supersampling = ref<1 | 2>(1)
 const gammaCorrection = ref(true)
 const dpr = ref(1)
+let resolutionQuery: MediaQueryList | undefined
 
 const canvas = ref<HTMLCanvasElement | null>(null)
 const rasterInfo = ref<{
@@ -38,7 +39,11 @@ async function rasterize() {
   try {
     const { rasterizeGlyph, PixelMode, bitmapToRGBA, resizeBitmapBilinear } = await import('text-shaper')
 
-    const codepoint = character.value.codePointAt(0) || 0
+    const codepoint = character.value.codePointAt(0)
+    if (codepoint === undefined) {
+      rasterInfo.value = null
+      return
+    }
     const glyphId = props.font.glyphId(codepoint)
 
     if (glyphId === 0 && codepoint !== 0) {
@@ -90,11 +95,12 @@ async function rasterize() {
 
     // Report the logical bitmap size (at fontSize, not zoomed)
     const logicalScale = isSmooth ? (zoom.value * currentDpr) : 1
+    const bearingScale = logicalScale * (isSmooth ? ssaa : 1)
     rasterInfo.value = {
       width: Math.round(finalBitmap.width / logicalScale),
       height: Math.round(finalBitmap.rows / logicalScale),
-      bearingX: Math.round(result.bearingX / logicalScale),
-      bearingY: Math.round(result.bearingY / logicalScale),
+      bearingX: Math.round(result.bearingX / bearingScale),
+      bearingY: Math.round(result.bearingY / bearingScale),
       advance,
       renderSize: Math.round(renderSize),
     }
@@ -211,9 +217,17 @@ watch(
   () => nextTick(() => rasterize())
 )
 
-onMounted(() => {
+function updatePixelDensity() {
+  resolutionQuery?.removeEventListener('change', updatePixelDensity)
   dpr.value = window.devicePixelRatio || 1
+  resolutionQuery = window.matchMedia(`(resolution: ${dpr.value}dppx)`)
+  resolutionQuery.addEventListener('change', updatePixelDensity)
   rasterize()
+}
+
+onMounted(updatePixelDensity)
+onUnmounted(() => {
+  resolutionQuery?.removeEventListener('change', updatePixelDensity)
 })
 </script>
 
@@ -291,7 +305,7 @@ onMounted(() => {
     <template v-else>
       <div v-if="error" class="error">{{ error }}</div>
 
-      <div class="preview-section">
+      <div v-show="character && !error" class="preview-section">
         <label>Rasterized Bitmap</label>
         <div class="canvas-container">
           <canvas ref="canvas" :class="{ pixelated: displayMode === 'pixels' }"></canvas>
@@ -324,7 +338,7 @@ onMounted(() => {
             <strong>Mono:</strong> 1-bit black and white. No anti-aliasing.
           </p>
           <p v-else-if="pixelMode === 'lcd'">
-            <strong>LCD:</strong> Subpixel rendering for LCD displays. Uses RGB channels for horizontal subpixels.
+            <strong>LCD:</strong> The preview copies the same coverage into all three RGB channels.
           </p>
         </div>
 

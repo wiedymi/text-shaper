@@ -2,43 +2,77 @@
  * High-level rasterization API
  */
 
-import type { Font } from "../font/font.ts";
-import { CompositeFlag } from "../font/tables/glyf.ts";
-import { getAdvanceWidthDelta, getLsbDelta } from "../font/tables/hvar.ts";
+import {
+	applyAdvanceDelta,
+	variationAdvanceDelta,
+	variationLeftBearing,
+} from "../font/face.ts";
+import { contourBounds, type Font } from "../font/font.ts";
+import {
+	applyVariationDeltas,
+	CompositeFlag,
+	type CompositeGlyph,
+	type Contour,
+	type SimpleGlyph,
+	shouldScaleComponentOffset,
+} from "../font/tables/glyf.ts";
+import { applyCvar, type PointDelta, parseCvar } from "../font/tables/gvar.ts";
+import { HeadFlags } from "../font/tables/head.ts";
+import { getVerticalMetrics } from "../font/tables/vmtx.ts";
+import { getAdvanceHeightDelta, getTsbDelta } from "../font/tables/vvar.ts";
 import {
 	createHintingEngine,
-	type GlyphOutline,
 	type HintedGlyph,
 	type HintingEngine,
-	hintGlyph,
+	hintGlyphWithMetrics,
 	loadCVTProgram,
 	loadFontProgram,
-	setSize,
+	prepareSize,
+	verticalPhantomX,
 } from "../hinting/programs.ts";
 import { scaleFUnits } from "../hinting/scale.ts";
-import type { Matrix2D, Matrix3x3 } from "../render/outline-transform.ts";
-import { type GlyphPath, getGlyphPath } from "../render/path.ts";
-import type { GlyphId } from "../types.ts";
+import { getTwilightSelections } from "../hinting/types.ts";
+import {
+	type Matrix2D,
+	type Matrix3x3,
+	resolvePathBounds,
+	scaleOutline,
+} from "../render/outline-transform.ts";
+import {
+	contourToPath,
+	type GlyphPath,
+	getGlyphPath,
+	getVariationContours,
+	STROKE_OVERLAP,
+} from "../render/path.ts";
+import {
+	buildGlyphPoints26,
+	GlyphVariation,
+	getRasterDeltas,
+	glyphVariation,
+	scaleComponentOffset,
+	transformAxis,
+} from "../render/truetype.ts";
+import { type GlyphId, tag } from "../types.ts";
 import {
 	ensureAssRasterWasmReady,
 	fillAssPathWasm,
 	isAssRasterWasmEnabled,
 } from "./ass-wasm/index.ts";
 import { transformBitmap2D, transformBitmap3D } from "./bitmap-utils.ts";
-import { PoolOverflowError } from "./cell.ts";
 import {
 	ensureFillWasmReady,
 	fillGlyphGrayWasm,
 	isFillWasmEnabled,
 } from "./fill-wasm/index.ts";
-import { GrayRaster } from "./gray-raster.ts";
+import { ONE_PIXEL } from "./fixed-point.ts";
+import { GrayRaster, RASTER_BAND_HEIGHT } from "./gray-raster.ts";
 import {
 	decomposeContours,
 	decomposePath,
-	getContourBounds,
-	getPathBounds,
+	getFillRuleFromFlags,
 } from "./outline-decompose.ts";
-import { resolveFontScale, resolveFontSize } from "./size.ts";
+import { resolveFontHeight, resolveFontSize } from "./size.ts";
 import {
 	type Bitmap,
 	createBitmap,
@@ -52,7 +86,11 @@ import {
 } from "./types.ts";
 
 /** Cached hinting engines per font */
-const hintingEngineCache = new WeakMap<Font, HintingEngine>();
+type FontHintingEngine = HintingEngine & {
+	cvar?: ReturnType<typeof parseCvar>;
+};
+const hintingEngineCache = new WeakMap<Font, FontHintingEngine>();
+const cvarTag = tag("cvar");
 
 /** Shared GrayRaster instance for reuse (avoids 2KB allocation per glyph) */
 let sharedRaster: GrayRaster | null = null;
@@ -127,6 +165,8 @@ function createBitmapShared(
 	height: number,
 	pixelMode: PixelMode,
 ): Bitmap {
+	width = Math.ceil(width);
+	height = Math.ceil(height);
 	const bytesPerPixel =
 		pixelMode === PixelMode.RGBA
 			? 4
@@ -152,158 +192,150 @@ function createBitmapShared(
 	};
 }
 
-/** Cached hinted glyphs per font */
-const hintedGlyphCache = new WeakMap<Font, Map<string, HintedGlyph | null>>();
+type FittedGlyph = ReturnType<typeof hintGlyphWithMetrics>;
 
-function shouldScaleComponentOffset(flags: number): boolean {
-	if (flags & CompositeFlag.UnscaledComponentOffset) return false;
-	if (flags & CompositeFlag.ScaledComponentOffset) return true;
-	return false;
+interface CachedHint {
+	glyphId: GlyphId;
+	bearing: number;
+	advance: number;
+	vertical: ReturnType<typeof verticalMetrics>;
+	outline: FittedGlyph | null;
+	components?: CachedHint[];
+}
+
+const hintedGlyphCache = new WeakMap<Font, Map<string, CachedHint | null>>();
+
+// Keep device outlines at different sizes under one per-font limit.
+// A font can stay live while a document visits thousands of glyphs.
+const MAX_COVERAGE_PATHS = 256;
+const glyphCoveragePaths = new WeakMap<
+	Font,
+	Map<string, { outline: HintedGlyph | null; path: GlyphPath }>
+>();
+
+// Metric tables can be edited after fitting. Even a blank component can
+// supply the parent with phantom points.
+function hasCurrentMetrics(font: Font, cached: CachedHint): boolean {
+	if (
+		font.leftSideBearing(cached.glyphId) !== cached.bearing ||
+		font.advanceWidth(cached.glyphId) !== cached.advance
+	)
+		return false;
+	// The glyph header is unchanged, so compare the vertical inputs without yMax.
+	const vertical = verticalMetrics(font, cached.glyphId, 0);
+	if (
+		vertical.top !== cached.vertical.top ||
+		vertical.height !== cached.vertical.height
+	)
+		return false;
+	if (cached.components) {
+		for (const component of cached.components) {
+			if (!hasCurrentMetrics(font, component)) return false;
+		}
+	}
+	return true;
 }
 
 function roundOffsetToGrid(value26: number): number {
 	return Math.round(value26 / 64) * 64;
 }
 
-type Points26 = {
-	xCoords: number[];
-	yCoords: number[];
-	flags: Uint8Array;
-	contourEnds: number[];
-};
-
-function buildGlyphPoints26(
+// TrueType vertical phantom positions in design units. Without vmtx, use
+// the typographic ascender and descender, falling back to hhea.
+function verticalMetrics(
 	font: Font,
 	glyphId: GlyphId,
-	scale: number,
-	depth: number = 0,
-	options?: { roundCompositeOffsets?: boolean },
-): Points26 | null {
-	if (depth > 32) return null;
-	const glyph = font.getGlyph(glyphId);
-	if (!glyph || glyph.type === "empty") return null;
-	const roundCompositeOffsets = options?.roundCompositeOffsets ?? true;
-
-	if (glyph.type === "simple") {
-		const xCoords: number[] = [];
-		const yCoords: number[] = [];
-		const flags: number[] = [];
-		const contourEnds: number[] = [];
-		let pointIndex = 0;
-		for (const contour of glyph.contours) {
-			for (const point of contour) {
-				xCoords.push(Math.round(point.x * scale));
-				yCoords.push(Math.round(point.y * scale));
-				flags.push(point.onCurve ? 1 : 0);
-				pointIndex++;
-			}
-			contourEnds.push(pointIndex - 1);
-		}
-		return {
-			xCoords,
-			yCoords,
-			flags: new Uint8Array(flags),
-			contourEnds,
-		};
+	yMax: number,
+	axisCoords?: number[],
+	deltas?: PointDelta[],
+) {
+	const vmtx = font.vmtx;
+	const os2 = vmtx ? null : font.os2;
+	const metric = vmtx && getVerticalMetrics(vmtx, glyphId);
+	let top = metric
+		? yMax + metric.topSideBearing
+		: (os2?.sTypoAscender ?? font.ascender ?? 0);
+	const height = metric
+		? metric.advanceHeight
+		: Math.abs(top - (os2?.sTypoDescender ?? font.descender ?? 0));
+	let heightDelta: number | undefined;
+	if (metric && axisCoords && font.vvar) {
+		top += getTsbDelta(font.vvar, glyphId, axisCoords);
+		heightDelta = getAdvanceHeightDelta(font.vvar, glyphId, axisCoords);
+	} else if (deltas) {
+		// The final two gvar deltas move the top and bottom independently.
+		const dy = deltas[deltas.length - 2]!.y;
+		top += dy;
+		heightDelta = dy - deltas[deltas.length - 1]!.y;
 	}
-
-	const xCoords: number[] = [];
-	const yCoords: number[] = [];
-	const flags: number[] = [];
-	const contourEnds: number[] = [];
-	const parentPoints: { x: number; y: number }[] = [];
-	let pointIndex = 0;
-
-	for (const component of glyph.components) {
-		const comp = buildGlyphPoints26(font, component.glyphId, scale, depth + 1, {
-			roundCompositeOffsets,
-		});
-		if (!comp || comp.xCoords.length === 0) continue;
-
-		const [a, b, c, d] = component.transform;
-		const hasXY = (component.flags & CompositeFlag.ArgsAreXYValues) !== 0;
-
-		const tx: number[] = new Array(comp.xCoords.length);
-		const ty: number[] = new Array(comp.yCoords.length);
-		for (let i = 0; i < comp.xCoords.length; i++) {
-			const cx = comp.xCoords[i]!;
-			const cy = comp.yCoords[i]!;
-			tx[i] = Math.round(a * cx + c * cy);
-			ty[i] = Math.round(b * cx + d * cy);
-		}
-
-		let dx26 = 0;
-		let dy26 = 0;
-
-		if (hasXY) {
-			const rawDx = component.arg1;
-			const rawDy = component.arg2;
-			if (shouldScaleComponentOffset(component.flags)) {
-				const dx = Math.round(rawDx * scale);
-				const dy = Math.round(rawDy * scale);
-				dx26 = Math.round(a * dx + c * dy);
-				dy26 = Math.round(b * dx + d * dy);
-			} else {
-				dx26 = Math.round(rawDx * scale);
-				dy26 = Math.round(rawDy * scale);
-			}
-
-			if (
-				roundCompositeOffsets &&
-				component.flags & CompositeFlag.RoundXYToGrid
-			) {
-				dx26 = roundOffsetToGrid(dx26);
-				dy26 = roundOffsetToGrid(dy26);
-			}
-		} else {
-			const parentIndex = component.arg1;
-			const compIndex = component.arg2;
-			if (
-				parentIndex >= 0 &&
-				parentIndex < parentPoints.length &&
-				compIndex >= 0 &&
-				compIndex < tx.length
-			) {
-				const parentPoint = parentPoints[parentIndex]!;
-				dx26 = parentPoint.x - tx[compIndex]!;
-				dy26 = parentPoint.y - ty[compIndex]!;
-			}
-		}
-
-		for (let i = 0; i < tx.length; i++) {
-			const x = tx[i]! + dx26;
-			const y = ty[i]! + dy26;
-			xCoords.push(x);
-			yCoords.push(y);
-			flags.push(comp.flags[i] ?? 0);
-			parentPoints.push({ x, y });
-		}
-
-		for (let i = 0; i < comp.contourEnds.length; i++) {
-			contourEnds.push(pointIndex + comp.contourEnds[i]!);
-		}
-		pointIndex += tx.length;
-	}
-
-	if (xCoords.length === 0) return null;
 	return {
-		xCoords,
-		yCoords,
-		flags: new Uint8Array(flags),
-		contourEnds,
+		top,
+		height: metric
+			? applyAdvanceDelta(height, heightDelta)
+			: height + (heightDelta ?? 0),
+	};
+}
+
+function scalePhantoms(
+	engine: HintingEngine,
+	font: Font,
+	glyphId: GlyphId,
+	xMin: number | undefined,
+	yMax: number,
+	deltas: PointDelta[] | undefined,
+	axisCoords?: number[],
+) {
+	const lsb = font.leftSideBearing(glyphId);
+	const phantoms = deltas && !font.hvar ? deltas : undefined;
+	const first = phantoms ? phantoms.length - 4 : 0;
+	const leftDelta = phantoms?.[first]?.x ?? 0;
+	const origin = (xMin ?? lsb) - lsb + leftDelta;
+	const baseAdvance = font.advanceWidth(glyphId);
+	const advance = applyAdvanceDelta(
+		baseAdvance,
+		phantoms
+			? phantoms[first + 1]!.x - leftDelta
+			: axisCoords && variationAdvanceDelta(font, glyphId, axisCoords),
+	);
+	const { ctx } = engine;
+	const vertical = verticalMetrics(font, glyphId, yMax, axisCoords, deltas);
+	const x = scaleFUnits(
+		verticalPhantomX(ctx, phantoms ? baseAdvance : advance),
+		ctx.scaleFix,
+	);
+	return {
+		left: scaleFUnits(origin, ctx.scaleFix),
+		right: scaleFUnits(origin + advance, ctx.scaleFix),
+		top: { x, y: scaleFUnits(vertical.top, ctx.scaleFix) },
+		bottom: { x, y: scaleFUnits(vertical.top - vertical.height, ctx.scaleFix) },
 	};
 }
 
 function hintCompositeGlyph(
 	engine: HintingEngine,
 	font: Font,
-	glyph: NonNullable<ReturnType<Font["getGlyph"]>>,
-	ppem: number,
+	glyphId: GlyphId,
+	glyph: CompositeGlyph,
+	fontSize: number,
+	pointSize: number,
 	depth: number,
-): HintedGlyph | null {
-	if (glyph.type !== "composite") return null;
-	if (depth > 16) return null;
+	axisCoords?: number[],
+	componentHints?: CachedHint[],
+): FittedGlyph | null {
+	if (depth > 16 || glyph.components.length === 0) return null;
 
+	const deltas = getRasterDeltas(font, glyphId, glyph, axisCoords);
+	let { left, right, top, bottom } = scalePhantoms(
+		engine,
+		font,
+		glyphId,
+		glyph.xMin,
+		glyph.yMax,
+		deltas,
+		axisCoords,
+	);
+	const control = engine.ctx.defaultGS.instructControl;
+	const light = engine.ctx.lightMode && !(control & 4);
 	const xCoords: number[] = [];
 	const yCoords: number[] = [];
 	const flags: number[] = [];
@@ -317,11 +349,24 @@ function hintCompositeGlyph(
 			engine,
 			font,
 			component.glyphId,
-			ppem,
+			fontSize,
+			pointSize,
 			depth + 1,
+			axisCoords,
+			componentHints,
 		);
-		if (!hinted || hinted.xCoords.length === 0) continue;
+		if (!hinted) {
+			// Fall back to the complete unhinted outline, including this component.
+			return null;
+		}
 
+		if (component.flags & CompositeFlag.UseMyMetrics) {
+			left = hinted.left;
+			right = hinted.right;
+			top = hinted.top;
+			bottom = hinted.bottom;
+		}
+		if (hinted.xCoords.length === 0) continue;
 		const [a, b, c, d] = component.transform;
 		const hasXY = (component.flags & CompositeFlag.ArgsAreXYValues) !== 0;
 
@@ -329,18 +374,18 @@ function hintCompositeGlyph(
 		let dy26 = 0;
 
 		if (hasXY) {
-			let dx = component.arg1;
-			let dy = component.arg2;
+			const dx = component.arg1 + (deltas?.[i]?.x ?? 0);
+			const dy = component.arg2 + (deltas?.[i]?.y ?? 0);
+			const scaleFix = engine.ctx.scaleFix;
 			if (shouldScaleComponentOffset(component.flags)) {
-				const scaledX = a * dx + c * dy;
-				const scaledY = b * dx + d * dy;
-				dx = scaledX;
-				dy = scaledY;
+				dx26 = scaleComponentOffset(a * dx + c * dy, scaleFix);
+				dy26 = scaleComponentOffset(b * dx + d * dy, scaleFix);
+			} else {
+				dx26 = scaleFUnits(dx, scaleFix);
+				dy26 = scaleFUnits(dy, scaleFix);
 			}
-			dx26 = scaleFUnits(dx, engine.ctx.scaleFix);
-			dy26 = scaleFUnits(dy, engine.ctx.scaleFix);
-			if (component.flags & CompositeFlag.RoundXYToGrid) {
-				dx26 = roundOffsetToGrid(dx26);
+			if (!(control & 1) && component.flags & CompositeFlag.RoundXYToGrid) {
+				if (!light) dx26 = roundOffsetToGrid(dx26);
 				dy26 = roundOffsetToGrid(dy26);
 			}
 		} else {
@@ -353,20 +398,21 @@ function hintCompositeGlyph(
 				compIndex < hinted.xCoords.length
 			) {
 				const parentPoint = parentPoints[parentIndex]!;
-				const compX =
-					a * hinted.xCoords[compIndex]! + c * hinted.yCoords[compIndex]!;
-				const compY =
-					b * hinted.xCoords[compIndex]! + d * hinted.yCoords[compIndex]!;
-				dx26 = Math.round(parentPoint.x - compX);
-				dy26 = Math.round(parentPoint.y - compY);
+				const x = hinted.xCoords[compIndex]! + hinted.left;
+				const y = hinted.yCoords[compIndex]!;
+				const compX = transformAxis(a, x, c, y);
+				const compY = transformAxis(b, x, d, y);
+				dx26 = parentPoint.x - compX;
+				dy26 = parentPoint.y - compY;
 			}
 		}
 
 		for (let j = 0; j < hinted.xCoords.length; j++) {
-			const hx = hinted.xCoords[j]!;
+			// Components are placed before subtracting the final glyph origin.
+			const hx = hinted.xCoords[j]! + hinted.left;
 			const hy = hinted.yCoords[j]!;
-			const x = Math.round(a * hx + c * hy + dx26);
-			const y = Math.round(b * hx + d * hy + dy26);
+			const x = transformAxis(a, hx, c, hy) + dx26;
+			const y = transformAxis(b, hx, d, hy) + dy26;
 			xCoords.push(x);
 			yCoords.push(y);
 			flags.push(hinted.flags[j] ?? 0);
@@ -379,81 +425,167 @@ function hintCompositeGlyph(
 		pointIndex += hinted.xCoords.length;
 	}
 
-	if (xCoords.length === 0) return null;
-	return {
+	const points = {
 		xCoords,
 		yCoords,
 		flags: new Uint8Array(flags),
 		contourEnds,
-		error: null,
 	};
+	if (xCoords.length > 0 && glyph.instructions.length > 0) {
+		return hintGlyphWithMetrics(
+			engine,
+			{ ...points, instructions: glyph.instructions, isComposite: true },
+			{ left, right, top, bottom },
+		);
+	}
+	if (left) {
+		for (let i = 0; i < xCoords.length; i++) xCoords[i] -= left;
+	}
+	return { ...points, left, right, top, bottom, error: null };
+}
+
+function prepareVariation(
+	engine: FontHintingEngine,
+	font: Font,
+	coords: number[],
+	axisCoords?: number[],
+): void {
+	let i = 0;
+	while (i < coords.length && coords[i] === (axisCoords?.[i] ?? 0)) i++;
+	if (i === coords.length) return;
+
+	const values = engine.cvtOriginal;
+	if (values?.length && !engine.cvar) {
+		const reader = font.getTableReader(cvarTag);
+		engine.cvar = reader ? parseCvar(reader, coords.length, values.length) : [];
+	}
+	// Callers may reuse and mutate the same array for the next glyph.
+	for (; i < coords.length; i++) coords[i] = axisCoords?.[i] ?? 0;
+	if (values && engine.cvar?.length) {
+		values.set(font.cvtTable!.values);
+		if (axisCoords) applyCvar(engine.cvar, coords, values);
+	}
+	// PREP can read the axes even when the font has no cvar table.
+	engine.cvtBase = undefined;
 }
 
 /** Get cached hinted glyph or compute and cache it */
 function getCachedHintedGlyph(
-	engine: HintingEngine,
+	engine: FontHintingEngine,
 	font: Font,
 	glyphId: GlyphId,
-	ppem: number,
+	fontSize: number,
 	pointSize: number,
 	depth: number = 0,
-): HintedGlyph | null {
-	const pointKey = Math.round(pointSize * 64);
-	const key = `${glyphId}:${ppem}:${pointKey}:${engine.ctx.lightMode ? "light" : "full"}`;
-	let cache = hintedGlyphCache.get(font);
-	if (!cache) {
+	axisCoords?: number[],
+	parentHints?: CachedHint[],
+): FittedGlyph | null {
+	const ppem = Math.round(fontSize);
+	const roundedScale = (ppem * 64) / font.unitsPerEm;
+	const scale =
+		(font.head?.flags ?? 0) & HeadFlags.ForcePPEMToInteger
+			? roundedScale
+			: (fontSize * 64) / font.unitsPerEm;
+	const scaleFix = Math.round(scale * 0x10000);
+	// MPS writes the size to an Int32Array, truncating fractional 26.6 units.
+	const pointKey = Math.trunc(pointSize * 64);
+	const key = `${glyphId}:${ppem}:${scaleFix}:${pointKey}:${engine.ctx.renderMode}:${engine.ctx.lightMode ? "light" : "full"}`;
+	// A nondefault instance must neither read nor replace the default outline.
+	let cache = axisCoords ? undefined : hintedGlyphCache.get(font);
+	if (!axisCoords && !cache) {
 		cache = new Map();
 		hintedGlyphCache.set(font, cache);
 	}
 
-	const cached = cache.get(key);
-	if (cached !== undefined) return cached;
+	const cached = cache?.get(key);
+	const useCache =
+		cached === null || (cached && hasCurrentMetrics(font, cached));
+	const { ctx } = engine;
+	// A size change runs PREP and resets the twilight zone. A cached outline
+	// cannot skip that change once this font has used the zone.
+	if (!depth && (!useCache || getTwilightSelections(ctx))) {
+		if (ctx.variationCoords) {
+			prepareVariation(engine, font, ctx.variationCoords, axisCoords);
+		}
+		if (prepareSize(engine, ppem, pointSize, scale)) return null;
+	}
+	if (useCache) {
+		if (cached) parentHints?.push(cached);
+		return cached?.outline ?? null;
+	}
+
+	// When PREP disables fitting, keep the requested scale unless the font
+	// explicitly requires integer ppem.
+	if (
+		(ctx.defaultGS.instructControl & 1) !== 0 &&
+		scaleFix !== Math.round(roundedScale * 0x10000)
+	) {
+		return null;
+	}
 
 	const glyph = font.getGlyph(glyphId);
-	if (!glyph || glyph.type === "empty") {
-		cache.set(key, null);
+	if (!glyph) {
+		cache?.set(key, null);
 		return null;
 	}
 
-	const error = setSize(engine, ppem, pointSize);
-	if (error) {
-		cache.set(key, null);
-		return null;
-	}
-
-	if (glyph.type === "composite" && glyph.instructions.length === 0) {
-		const compositeHinted = hintCompositeGlyph(
+	const twilightSelections = getTwilightSelections(ctx);
+	let hinted: FittedGlyph | null;
+	let componentHints: CachedHint[] | undefined;
+	if (glyph.type === "composite") {
+		if (cache) componentHints = [];
+		hinted = hintCompositeGlyph(
 			engine,
 			font,
+			glyphId,
 			glyph,
-			ppem,
+			fontSize,
+			pointSize,
 			depth,
+			axisCoords,
+			componentHints,
 		);
-		if (compositeHinted && compositeHinted.xCoords.length > 0) {
-			cache.set(key, compositeHinted);
-			return compositeHinted;
-		}
+	} else if (glyph.type === "empty" || glyph.contours.length === 0) {
+		// A blank child can supply all four phantom points to a composite.
+		const deltas = getRasterDeltas(font, glyphId, glyph, axisCoords);
+		hinted = {
+			...scalePhantoms(engine, font, glyphId, 0, 0, deltas, axisCoords),
+			xCoords: [],
+			yCoords: [],
+			flags: new Uint8Array(0),
+			contourEnds: [],
+			error: null,
+		};
+	} else {
+		const outline = glyphToOutline(font, glyphId, glyph, axisCoords);
+		hinted =
+			outline &&
+			hintGlyphWithMetrics(
+				engine,
+				outline,
+				axisCoords ? "variable" : undefined,
+			);
 	}
-
-	// Compute hinted glyph from flattened outline
-	const outline = glyphToOutline(font, glyphId, engine.ctx.scale);
-	if (!outline) {
-		cache.set(key, null);
-		return null;
+	if (hinted?.error) hinted = null;
+	// Readers depend on earlier glyphs, and writers must run on each draw.
+	// The same restriction applies if a composite's component used the zone.
+	if (cache && getTwilightSelections(ctx) === twilightSelections) {
+		const entry = {
+			glyphId,
+			bearing: font.leftSideBearing(glyphId),
+			advance: font.advanceWidth(glyphId),
+			vertical: verticalMetrics(font, glyphId, 0),
+			outline: hinted,
+			components: componentHints,
+		};
+		cache.set(key, entry);
+		parentHints?.push(entry);
 	}
-
-	const hinted = hintGlyph(engine, outline);
-	if (hinted.error || hinted.xCoords.length === 0) {
-		cache.set(key, null);
-		return null;
-	}
-
-	cache.set(key, hinted);
 	return hinted;
 }
 
 /** Get or create hinting engine for a font */
-function getHintingEngine(font: Font): HintingEngine | null {
+function getHintingEngine(font: Font): FontHintingEngine | null {
 	if (!font.isTrueType || !font.hasHinting) return null;
 
 	let engine = hintingEngineCache.get(font);
@@ -465,12 +597,21 @@ function getHintingEngine(font: Font): HintingEngine | null {
 	const maxp = font.maxp;
 	engine = createHintingEngine(
 		font.unitsPerEm,
-		"maxStackElements" in maxp ? maxp.maxStackElements : 256,
+		// Some fonts report zero but still push operands in PREP. FreeType
+		// reserves an extra 32 slots beyond the declared stack size.
+		"maxStackElements" in maxp ? maxp.maxStackElements + 32 : 256,
 		"maxStorage" in maxp ? maxp.maxStorage : 64,
-		"maxFunctionDefs" in maxp ? maxp.maxFunctionDefs : 64,
+		// The engine reserves the same capacity for FDEF and IDEF.
+		// FreeType keeps at least 64 slots for fonts that understate the count.
+		"maxFunctionDefs" in maxp
+			? Math.max(64, maxp.maxFunctionDefs, maxp.maxInstructionDefs ?? 0)
+			: 64,
 		"maxTwilightPoints" in maxp ? maxp.maxTwilightPoints : 16,
 		cvtValues,
 	);
+
+	const axes = font.fvar?.axes.length;
+	if (axes) engine.ctx.variationCoords = new Array<number>(axes).fill(0);
 
 	const fpgm = font.fpgm;
 	if (fpgm) loadFontProgram(engine, fpgm.instructions);
@@ -486,84 +627,44 @@ function getHintingEngine(font: Font): HintingEngine | null {
 function glyphToOutline(
 	font: Font,
 	glyphId: GlyphId,
-	scale?: number,
-): GlyphOutline | null {
-	const glyph = font.getGlyph(glyphId);
-	if (!glyph || glyph.type === "empty") return null;
+	glyph: SimpleGlyph,
+	axisCoords?: number[],
+) {
+	const deltas = getRasterDeltas(font, glyphId, glyph, axisCoords);
+	const contours = deltas
+		? applyVariationDeltas(glyph.contours, deltas)
+		: glyph.contours;
+	if (!contours?.length) return null;
 
 	const xCoords: number[] = [];
 	const yCoords: number[] = [];
 	const flags: number[] = [];
 	const contourEnds: number[] = [];
 
-	// Get metrics for phantom points
-	const advanceWidth = font.advanceWidth(glyphId);
-	const lsb = font.leftSideBearing(glyphId);
-
-	if (glyph.type === "composite" && glyph.instructions.length > 0 && scale) {
-		const points26 = buildGlyphPoints26(font, glyphId, scale);
-		if (!points26 || points26.xCoords.length === 0) return null;
-		const invScale = 1 / scale;
-		for (let i = 0; i < points26.xCoords.length; i++) {
-			xCoords.push(points26.xCoords[i]! * invScale);
-			yCoords.push(points26.yCoords[i]! * invScale);
-			flags.push(points26.flags[i] ?? 0);
-		}
-		for (let i = 0; i < points26.contourEnds.length; i++) {
-			contourEnds.push(points26.contourEnds[i]!);
-		}
-	} else {
-		const contours =
-			glyph.type === "simple" ? glyph.contours : font.getGlyphContours(glyphId);
-		if (!contours || contours.length === 0) return null;
-
-		let pointIndex = 0;
-		for (let i = 0; i < contours.length; i++) {
-			const contour = contours[i]!;
-			for (let j = 0; j < contour.length; j++) {
-				const point = contour[j]!;
-				xCoords.push(point.x);
-				yCoords.push(point.y);
-				flags.push(point.onCurve ? 1 : 0);
-				pointIndex++;
-			}
-			contourEnds.push(pointIndex - 1);
-		}
-	}
-
-	return {
-		xCoords,
-		yCoords,
-		flags: new Uint8Array(flags),
-		contourEnds,
-		instructions: glyph.instructions,
-		lsb,
-		advanceWidth,
-		isComposite: glyph.type === "composite",
-	};
-}
-
-function glyphToOutlineWithVariation(
-	font: Font,
-	glyphId: GlyphId,
-	axisCoords: number[],
-): GlyphOutline | null {
-	const glyph = font.getGlyph(glyphId);
-	if (!glyph || glyph.type === "empty") return null;
-
-	const contours = font.getGlyphContoursWithVariation(glyphId, axisCoords);
-	if (!contours || contours.length === 0) return null;
-
-	const xCoords: number[] = [];
-	const yCoords: number[] = [];
-	const flags: number[] = [];
-	const contourEnds: number[] = [];
-
+	// Without HVAR the first two gvar phantoms can each move by a
+	// fraction of a font unit. Keep both displacements until scaling.
+	let horizontalOrigin: number | undefined;
+	let horizontalEnd: number | undefined;
 	let advanceWidth = font.advanceWidth(glyphId);
-	let lsb = font.leftSideBearing(glyphId);
-	if (axisCoords.length > 0 && font.hvar) {
-		advanceWidth += getAdvanceWidthDelta(font.hvar, glyphId, axisCoords);
-		lsb += getLsbDelta(font.hvar, glyphId, axisCoords);
+	let lsb: number;
+	if (deltas && !font.hvar) {
+		const left = deltas[deltas.length - 4]!.x;
+		lsb = font.leftSideBearing(glyphId);
+		horizontalOrigin = (glyph.xMin ?? lsb) - lsb + left;
+		// The vertical phantoms still use the original advance for centering.
+		horizontalEnd =
+			horizontalOrigin +
+			applyAdvanceDelta(advanceWidth, deltas[deltas.length - 3]!.x - left);
+	} else {
+		lsb = axisCoords
+			? variationLeftBearing(font, glyphId, axisCoords, contours)
+			: font.leftSideBearing(glyphId);
+		if (axisCoords) {
+			advanceWidth = applyAdvanceDelta(
+				advanceWidth,
+				variationAdvanceDelta(font, glyphId, axisCoords),
+			);
+		}
 	}
 
 	let pointIndex = 0;
@@ -579,6 +680,13 @@ function glyphToOutlineWithVariation(
 		contourEnds.push(pointIndex - 1);
 	}
 
+	const vertical = verticalMetrics(
+		font,
+		glyphId,
+		glyph.yMax,
+		axisCoords,
+		deltas,
+	);
 	return {
 		xCoords,
 		yCoords,
@@ -587,7 +695,10 @@ function glyphToOutlineWithVariation(
 		instructions: glyph.instructions,
 		lsb,
 		advanceWidth,
-		isComposite: glyph.type === "composite",
+		horizontalOrigin,
+		horizontalEnd,
+		verticalOrigin: vertical.top,
+		advanceHeight: vertical.height,
 	};
 }
 
@@ -599,14 +710,14 @@ function glyphToOutlineWithVariation(
  * no winding leaks across scanlines.
  */
 function decomposeHintedGlyph(
-	raster: GrayRaster,
+	raster: Pick<GrayRaster, "moveTo" | "lineTo" | "conicTo">,
 	hinted: HintedGlyph,
 	offsetX: number,
 	offsetY: number,
 ): void {
 	const { xCoords, yCoords, flags, contourEnds } = hinted;
-	const offX = offsetX << 8;
-	const offY = offsetY << 8;
+	const offX = Math.round(offsetX * 256);
+	const offY = Math.round(offsetY * 256);
 
 	let first = 0;
 	for (let c = 0; c < contourEnds.length; c++) {
@@ -687,27 +798,143 @@ function decomposeHintedGlyph(
 	}
 }
 
-/** Threshold for using band processing (height in pixels) */
-const BAND_PROCESSING_THRESHOLD = 256;
+function sameGlyphGeometry(a: HintedGlyph, b: HintedGlyph): boolean {
+	return (
+		a === b ||
+		(a.xCoords.length === b.xCoords.length &&
+			a.contourEnds.length === b.contourEnds.length &&
+			a.xCoords.every(
+				(x, i) =>
+					x === b.xCoords[i] &&
+					a.yCoords[i] === b.yCoords[i] &&
+					a.flags[i] === b.flags[i],
+			) &&
+			a.contourEnds.every((end, i) => end === b.contourEnds[i]))
+	);
+}
+
+function glyphCoveragePath(
+	font: Font,
+	glyphId: GlyphId,
+	size: number,
+	outline: HintedGlyph | Contour[],
+): GlyphPath {
+	let paths = glyphCoveragePaths.get(font);
+	if (!paths) {
+		paths = new Map();
+		glyphCoveragePaths.set(font, paths);
+	}
+	const key = `${glyphId}:${size}`;
+	let cached = paths.get(key);
+	if (!cached) {
+		if (paths.size >= MAX_COVERAGE_PATHS) {
+			const oldest = paths.keys().next().value;
+			if (oldest !== undefined) paths.delete(oldest);
+		}
+		cached = { outline: null, path: { commands: [], bounds: null } };
+		paths.set(key, cached);
+	}
+
+	const isVariation = Array.isArray(outline);
+	if (
+		!isVariation &&
+		cached.outline &&
+		sameGlyphGeometry(outline, cached.outline)
+	)
+		return cached.path;
+
+	const { commands } = cached.path;
+	cached.outline = null;
+	commands.length = 0;
+	if (isVariation) {
+		// Rebuild from the current variation, even when the axes are unchanged.
+		// The coverage cache checks all coordinates on this stable array before
+		// reusing a frame, so changes to source contours are visible too.
+		for (const contour of outline) {
+			for (const command of contourToPath(contour)) commands.push(command);
+		}
+		return cached.path;
+	}
+
+	// Use the same implied conics and subpixel positions as the ordinary sweep.
+	decomposeHintedGlyph(
+		{
+			moveTo: (x, y) => commands.push({ type: "M", x, y }),
+			lineTo: (x, y) => commands.push({ type: "L", x, y }),
+			conicTo: (x1, y1, x, y) => commands.push({ type: "Q", x1, y1, x, y }),
+		},
+		outline,
+		0,
+		0,
+	);
+	cached.outline = outline;
+	return cached.path;
+}
+
+function renderGlyphOutline(
+	raster: GrayRaster,
+	bitmap: Bitmap,
+	outline: HintedGlyph,
+	font: Font,
+	glyphId: GlyphId,
+	size: number,
+	offsetX: number,
+	offsetY: number,
+): void {
+	raster.renderWithBands(bitmap, () =>
+		decomposeHintedGlyph(raster, outline, offsetX, offsetY),
+	);
+	const scale = 1 / ONE_PIXEL;
+	raster.correctPathCoverage(
+		bitmap,
+		glyphCoveragePath(font, glyphId, size, outline),
+		scale,
+		scale,
+		offsetX,
+		offsetY,
+		FillRule.NonZero,
+	);
+}
 
 /**
  * Rasterize a glyph path to a bitmap
  * @param path Glyph path to rasterize
  * @param options Rasterization options including dimensions, scale, and pixel mode
  * @returns Rendered bitmap of the glyph
+ * @throws {RangeError} If a required number is missing or a dimension, scale, or offset is non-finite.
  */
 export function rasterizePath(
 	path: GlyphPath,
 	options: RasterizeOptions,
 ): Bitmap {
 	const {
-		width,
-		height,
-		scale,
+		width: widthPx,
+		height: heightPx,
 		offsetX = 0,
 		offsetY = 0,
+	} = options;
+	let scale = options.scale;
+	if (
+		!Number.isFinite(widthPx) ||
+		!Number.isFinite(heightPx) ||
+		!Number.isFinite(scale) ||
+		!Number.isFinite(offsetX) ||
+		!Number.isFinite(offsetY)
+	) {
+		throw new RangeError(
+			"Raster dimensions, scale, and offsets must be finite",
+		);
+	}
+	if (!Number.isFinite(scale * ONE_PIXEL)) {
+		// Keep the device coordinates unchanged when the subpixel scale overflows.
+		path = scaleOutline(path, ONE_PIXEL);
+		scale /= ONE_PIXEL;
+	}
+	const width = Math.ceil(widthPx);
+	const height = Math.ceil(heightPx);
+	const {
 		pixelMode = PixelMode.Gray,
-		fillRule = FillRule.NonZero,
+		fillRule = getFillRuleFromFlags(path),
 		flipY = true,
 		rasterizer = "freetype",
 		out,
@@ -746,6 +973,32 @@ export function rasterizePath(
 		bitmap = createBitmap(width, height, pixelMode);
 	}
 
+	const scaleY = flipY ? -scale : scale;
+
+	if (
+		fillRule === FillRule.NonZero &&
+		((path.flags ?? 0) & STROKE_OVERLAP) !== 0
+	) {
+		const profile = height <= RASTER_BAND_HEIGHT && fillProfileOn;
+		const start = profile ? performance.now() : 0;
+		if (
+			getSharedRaster().renderOverlaidStroke(
+				bitmap,
+				path,
+				scale,
+				scaleY,
+				offsetX,
+				offsetY,
+			)
+		) {
+			if (profile) {
+				fillProfileMs += performance.now() - start;
+				fillProfileCount++;
+			}
+			return bitmap;
+		}
+	}
+
 	if (
 		rasterizer === "libass" &&
 		pixelMode === PixelMode.Gray &&
@@ -768,6 +1021,15 @@ export function rasterizePath(
 				bitmap.buffer,
 			)
 		) {
+			getSharedRaster().correctPathCoverage(
+				bitmap,
+				path,
+				scale,
+				scaleY,
+				offsetX,
+				offsetY,
+				fillRule,
+			);
 			if (profile) {
 				fillProfileMs += performance.now() - start;
 				fillProfileCount++;
@@ -776,62 +1038,71 @@ export function rasterizePath(
 		}
 	}
 
-	// Reuse shared rasterizer
 	const raster = getSharedRaster();
-	raster.setClip(0, 0, width, height);
-
-	// Use band processing for large glyphs to ensure bounded memory
-	if (height > BAND_PROCESSING_THRESHOLD) {
-		const decomposeFn = () =>
-			decomposePath(raster, path, scale, offsetX, offsetY, flipY);
+	const singleBand = height <= RASTER_BAND_HEIGHT;
+	const profile = singleBand && fillProfileOn;
+	const tp = profile ? performance.now() : 0;
+	// Record the flattened polyline for the optional gray WebAssembly kernel.
+	// A dense path may need more cells than the kernel can hold.
+	let filled = false;
+	if (singleBand && pixelMode === PixelMode.Gray && bitmap.pitch === width) {
+		initFillWasm();
+		if (isFillWasmEnabled()) {
+			let fits: boolean;
+			raster.beginRecord();
+			try {
+				decomposePath(raster, path, scale, offsetX, offsetY, flipY);
+			} finally {
+				fits = raster.endRecord();
+			}
+			filled =
+				fits &&
+				fillGlyphGrayWasm(
+					raster.getCmd(),
+					raster.getCmdCount(),
+					width,
+					height,
+					fillRule,
+					bitmap.buffer,
+				);
+		}
+	}
+	if (!filled) {
 		raster.renderWithBands(
 			bitmap,
-			decomposeFn,
-			{ minY: 0, maxY: height },
+			() => decomposePath(raster, path, scale, offsetX, offsetY, flipY),
+			undefined,
 			fillRule,
 		);
-	} else {
-		// Small glyph - render in single pass with full height band.
-		// Optional WASM fast path for the common gray, top-down fill: record the
-		// post-flatten polyline (bezier subdivision still runs in JS), then run the
-		// self-verified wasm kernel. Any decline falls back to the scalar sweep.
-		const profile = fillProfileOn;
-		const tp = profile ? performance.now() : 0;
-		if (pixelMode === PixelMode.Gray && bitmap.pitch === width) {
-			initFillWasm();
-			if (isFillWasmEnabled()) {
-				raster.beginRecord();
-				decomposePath(raster, path, scale, offsetX, offsetY, flipY);
-				raster.endRecord();
-				if (
-					fillGlyphGrayWasm(
-						raster.getCmd(),
-						raster.getCmdCount(),
-						width,
-						height,
-						fillRule,
-						bitmap.buffer,
-					)
-				) {
-					if (profile) {
-						fillProfileMs += performance.now() - tp;
-						fillProfileCount++;
-					}
-					return bitmap;
-				}
-			}
-		}
-		raster.setBandBounds(0, height);
-		raster.reset();
-		decomposePath(raster, path, scale, offsetX, offsetY, flipY);
-		raster.sweep(bitmap, fillRule);
-		if (profile) {
-			fillProfileMs += performance.now() - tp;
-			fillProfileCount++;
-		}
+	}
+	raster.correctPathCoverage(
+		bitmap,
+		path,
+		scale,
+		scaleY,
+		offsetX,
+		offsetY,
+		fillRule,
+	);
+	if (profile) {
+		fillProfileMs += performance.now() - tp;
+		fillProfileCount++;
 	}
 
 	return bitmap;
+}
+
+// Match decomposePath and decomposeContours. A 26.6 control box can cut off
+// the last subpixel when the outline itself is drawn on the finer raster grid.
+function unhintedBounds(box: GlyphPath["bounds"], scale: number) {
+	if (!box) return null;
+	const s = scale * ONE_PIXEL;
+	return {
+		minX: Math.floor(Math.round(box.xMin * s) / ONE_PIXEL),
+		minY: Math.floor(Math.round(-box.yMax * s) / ONE_PIXEL),
+		maxX: Math.ceil(Math.round(box.xMax * s) / ONE_PIXEL),
+		maxY: Math.ceil(Math.round(-box.yMin * s) / ONE_PIXEL),
+	};
 }
 
 /**
@@ -840,7 +1111,8 @@ export function rasterizePath(
  * @param glyphId ID of the glyph to rasterize
  * @param fontSize Font size in pixels
  * @param options Optional rendering settings (pixel mode, padding, hinting)
- * @returns Rasterized glyph with bitmap and bearing information, or null if glyph is empty
+ * @returns A bitmap with bearings, or null when the outline lookup fails.
+ * A blank glyph can return a 1 × 1 bitmap with zero bearings.
  */
 export function rasterizeGlyph(
 	font: Font,
@@ -856,7 +1128,8 @@ export function rasterizeGlyph(
 	const effectiveSize = resolveFontSize(font, fontSize, sizeMode);
 
 	// Try hinted rendering if requested
-	if (useHinting && font.hasHinting) {
+	// Below one rounded pixel per em there is no grid to fit.
+	if (useHinting && Math.round(effectiveSize) > 0 && font.hasHinting) {
 		const pointSize = sizeMode === "height" ? fontSize : effectiveSize;
 		const result = rasterizeHintedGlyph(
 			font,
@@ -871,24 +1144,21 @@ export function rasterizeGlyph(
 	}
 
 	// Fall back to unhinted rendering
-	if (font.isTrueType) {
-		const scale26 = (effectiveSize * 64) / font.unitsPerEm;
-		const points26 = buildGlyphPoints26(font, glyphId, scale26, 0, {
-			roundCompositeOffsets: false,
-		});
-		if (points26) {
-			const raster = rasterizeTrueTypePoints26(points26, padding, pixelMode);
-			if (raster) return raster;
-		}
-	}
+	const trueType = rasterizeUnhintedTrueType(
+		font,
+		glyphId,
+		effectiveSize,
+		padding,
+		pixelMode,
+	);
+	if (trueType) return trueType;
 
 	const path = getGlyphPath(font, glyphId);
 	if (!path) return null;
 
 	const scale = effectiveSize / font.unitsPerEm;
 
-	// Get bounds
-	const bounds = getPathBounds(path, scale, true, true);
+	const bounds = unhintedBounds(resolvePathBounds(path), scale);
 	if (!bounds) {
 		return {
 			bitmap: createBitmap(1, 1, pixelMode),
@@ -928,6 +1198,10 @@ export function rasterizeGlyph(
 	};
 }
 
+/**
+ * Rasterize a glyph at normalized coordinates in fvar axis order.
+ * A blank outline returns a 1 × 1 bitmap with zero bearings.
+ */
 export function rasterizeGlyphWithVariation(
 	font: Font,
 	glyphId: GlyphId,
@@ -953,26 +1227,36 @@ export function rasterizeGlyphWithVariation(
 	const sizeMode = options?.sizeMode;
 	const effectiveSize = resolveFontSize(font, fontSize, sizeMode);
 
-	if (useHinting && font.hasHinting) {
+	if (useHinting && Math.round(effectiveSize) > 0 && font.hasHinting) {
 		const pointSize = sizeMode === "height" ? fontSize : effectiveSize;
-		const result = rasterizeHintedGlyphWithVariation(
+		const result = rasterizeHintedGlyph(
 			font,
 			glyphId,
 			effectiveSize,
 			padding,
 			pixelMode,
-			axisCoords,
 			pointSize,
 			hintTarget,
+			axisCoords,
 		);
 		if (result) return result;
 	}
 
-	const contours = font.getGlyphContoursWithVariation(glyphId, axisCoords);
-	if (!contours || contours.length === 0) return null;
+	const trueType = rasterizeUnhintedTrueType(
+		font,
+		glyphId,
+		effectiveSize,
+		padding,
+		pixelMode,
+		axisCoords,
+	);
+	if (trueType) return trueType;
+
+	const contours = getVariationContours(font, glyphId, axisCoords);
+	if (!contours) return null;
 
 	const scale = effectiveSize / font.unitsPerEm;
-	const bounds = getContourBounds(contours, scale, true, true);
+	const bounds = unhintedBounds(contourBounds(contours), scale);
 	if (!bounds) {
 		return {
 			bitmap: createBitmap(1, 1, pixelMode),
@@ -993,25 +1277,21 @@ export function rasterizeGlyphWithVariation(
 
 	const bitmap = createBitmap(width, height, pixelMode);
 	const raster = getSharedRaster();
-	raster.setClip(0, 0, width, height);
 	const offsetX = -bounds.minX + padding;
 	const offsetY = -bounds.minY + padding;
+	raster.renderWithBands(bitmap, () =>
+		decomposeContours(raster, contours, scale, offsetX, offsetY, true),
+	);
 
-	if (height > BAND_PROCESSING_THRESHOLD) {
-		const decomposeFn = () =>
-			decomposeContours(raster, contours, scale, offsetX, offsetY, true);
-		raster.renderWithBands(
-			bitmap,
-			decomposeFn,
-			{ minY: 0, maxY: height },
-			FillRule.NonZero,
-		);
-	} else {
-		raster.setBandBounds(0, height);
-		raster.reset();
-		decomposeContours(raster, contours, scale, offsetX, offsetY, true);
-		raster.sweep(bitmap, FillRule.NonZero);
-	}
+	raster.correctPathCoverage(
+		bitmap,
+		glyphCoveragePath(font, glyphId, effectiveSize, contours),
+		scale,
+		-scale,
+		offsetX,
+		offsetY,
+		FillRule.NonZero,
+	);
 
 	return {
 		bitmap,
@@ -1071,11 +1351,11 @@ function rasterizeHintedGlyph(
 	pixelMode: PixelMode,
 	pointSize: number = fontSize,
 	hintTarget: HintTarget = "auto",
+	axisCoords?: number[],
 ): RasterizedGlyph | null {
 	const engine = getHintingEngine(font);
 	if (!engine) return null;
 
-	const ppem = Math.round(fontSize);
 	engine.ctx.lightMode = resolveHintLightMode(hintTarget, pixelMode);
 	engine.ctx.renderMode =
 		pixelMode === PixelMode.Mono
@@ -1089,14 +1369,21 @@ function rasterizeHintedGlyph(
 		engine.ctx.renderMode !== "mono" && !engine.ctx.lightMode;
 
 	// Get cached hinted glyph (includes outline computation and hinting)
-	const hinted = getCachedHintedGlyph(engine, font, glyphId, ppem, pointSize);
+	const hinted = getCachedHintedGlyph(
+		engine,
+		font,
+		glyphId,
+		fontSize,
+		pointSize,
+		0,
+		axisCoords,
+	);
 	if (!hinted) return null;
-	const hintedForRaster = hinted;
 
 	// Calculate bounds from hinted coordinates (26.6 fixed point)
 	// Keep in 26.6 format, divide once at end (batch conversion)
-	const xCoords = hintedForRaster.xCoords;
-	const yCoords = hintedForRaster.yCoords;
+	const xCoords = hinted.xCoords;
+	const yCoords = hinted.yCoords;
 	let minX26 = xCoords[0];
 	let minY26 = yCoords[0];
 	let maxX26 = xCoords[0];
@@ -1114,7 +1401,7 @@ function rasterizeHintedGlyph(
 		return { bitmap: createBitmap(1, 1, pixelMode), bearingX: 0, bearingY: 0 };
 	}
 
-	const glyphBounds = font.getGlyphBounds(glyphId);
+	const glyphBounds = axisCoords ? null : font.getGlyphBounds(glyphId);
 	if (glyphBounds) {
 		const scale = fontSize / font.unitsPerEm;
 		const unhintedWidth = (glyphBounds.xMax - glyphBounds.xMin) * scale;
@@ -1152,32 +1439,20 @@ function rasterizeHintedGlyph(
 
 	// Reuse shared rasterizer
 	const raster = getSharedRaster();
-	raster.setClip(0, 0, width, height);
-	raster.setBandBounds(0, height);
-	raster.reset();
 
 	const offsetX = -bMinX + padding;
 	const offsetY = bMaxY + padding;
 
-	const decomposeFn = () =>
-		decomposeHintedGlyph(raster, hintedForRaster, offsetX, offsetY);
-
-	try {
-		decomposeFn();
-		raster.sweep(tempBitmap, FillRule.NonZero);
-	} catch (e) {
-		if (e instanceof PoolOverflowError) {
-			raster.reset();
-			raster.renderWithBands(
-				tempBitmap,
-				decomposeFn,
-				{ minY: 0, maxY: height, minX: 0, maxX: width },
-				FillRule.NonZero,
-			);
-		} else {
-			throw e;
-		}
-	}
+	renderGlyphOutline(
+		raster,
+		tempBitmap,
+		hinted,
+		font,
+		glyphId,
+		fontSize,
+		offsetX,
+		offsetY,
+	);
 
 	// Copy to owned buffer (shared buffer will be reused on next call)
 	const bitmap = createBitmap(width, height, pixelMode);
@@ -1190,115 +1465,35 @@ function rasterizeHintedGlyph(
 	};
 }
 
-function rasterizeHintedGlyphWithVariation(
+function rasterizeUnhintedTrueType(
 	font: Font,
 	glyphId: GlyphId,
-	fontSize: number,
+	effectiveSize: number,
 	padding: number,
 	pixelMode: PixelMode,
-	axisCoords: number[],
-	pointSize: number = fontSize,
-	hintTarget: HintTarget = "auto",
+	axisCoords?: number[],
 ): RasterizedGlyph | null {
-	const engine = getHintingEngine(font);
-	if (!engine) return null;
-
-	const ppem = Math.round(fontSize);
-	engine.ctx.lightMode = resolveHintLightMode(hintTarget, pixelMode);
-	engine.ctx.renderMode =
-		pixelMode === PixelMode.Mono
-			? "mono"
-			: pixelMode === PixelMode.LCD
-				? "lcd"
-				: pixelMode === PixelMode.LCD_V
-					? "lcd_v"
-					: "gray";
-	engine.ctx.grayscale =
-		engine.ctx.renderMode !== "mono" && !engine.ctx.lightMode;
-
-	const error = setSize(engine, ppem, pointSize);
-	if (error) return null;
-
-	const outline = glyphToOutlineWithVariation(font, glyphId, axisCoords);
-	if (!outline) return null;
-
-	const hinted = hintGlyph(engine, outline);
-	if (hinted.error || hinted.xCoords.length === 0) return null;
-
-	const xCoords = hinted.xCoords;
-	const yCoords = hinted.yCoords;
-	let minX26 = xCoords[0];
-	let minY26 = yCoords[0];
-	let maxX26 = xCoords[0];
-	let maxY26 = yCoords[0];
-	for (let i = 1; i < xCoords.length; i++) {
-		const x = xCoords[i];
-		const y = yCoords[i];
-		if (x < minX26) minX26 = x;
-		if (x > maxX26) maxX26 = x;
-		if (y < minY26) minY26 = y;
-		if (y > maxY26) maxY26 = y;
+	if (!font.isTrueType) return null;
+	let coords = axisCoords;
+	if (coords) {
+		const variation = glyphVariation(font, glyphId, coords);
+		if (variation === GlyphVariation.Active) return null;
+		// With no active region, use the same points and grid as the default.
+		if (variation === GlyphVariation.Inactive) coords = undefined;
 	}
-	if (!Number.isFinite(minX26)) {
-		return { bitmap: createBitmap(1, 1, pixelMode), bearingX: 0, bearingY: 0 };
+	const scale26 = (effectiveSize * 64) / font.unitsPerEm;
+	const points = buildGlyphPoints26(
+		font,
+		glyphId,
+		Math.round(scale26 * 0x10000),
+		coords,
+	);
+	if (!points?.xCoords.length) return null;
+	const { xCoords, yCoords } = points;
+	// Translate once, after placing every component in the parent frame.
+	if (points.left) {
+		for (let i = 0; i < xCoords.length; i++) xCoords[i] -= points.left;
 	}
-
-	const bMinX = Math.floor(minX26 / 64);
-	const bMinY = Math.floor(minY26 / 64);
-	const bMaxX = Math.floor((maxX26 + 63) / 64);
-	const bMaxY = Math.floor((maxY26 + 63) / 64);
-	const width = bMaxX - bMinX + padding * 2;
-	const height = bMaxY - bMinY + padding * 2;
-	if (width <= 0 || height <= 0) {
-		return { bitmap: createBitmap(1, 1, pixelMode), bearingX: 0, bearingY: 0 };
-	}
-
-	const tempBitmap = createBitmapShared(width, height, pixelMode);
-	const raster = getSharedRaster();
-	raster.setClip(0, 0, width, height);
-	raster.setBandBounds(0, height);
-	raster.reset();
-
-	const offsetX = -bMinX + padding;
-	const offsetY = bMaxY + padding;
-	const decomposeFn = () =>
-		decomposeHintedGlyph(raster, hinted, offsetX, offsetY);
-
-	try {
-		decomposeFn();
-		raster.sweep(tempBitmap, FillRule.NonZero);
-	} catch (e) {
-		if (e instanceof PoolOverflowError) {
-			raster.reset();
-			raster.renderWithBands(
-				tempBitmap,
-				decomposeFn,
-				{ minY: 0, maxY: height, minX: 0, maxX: width },
-				FillRule.NonZero,
-			);
-		} else {
-			throw e;
-		}
-	}
-
-	const bitmap = createBitmap(width, height, pixelMode);
-	bitmap.buffer.set(tempBitmap.buffer);
-
-	return {
-		bitmap,
-		bearingX: bMinX - padding,
-		bearingY: bMaxY + padding,
-	};
-}
-
-function rasterizeTrueTypePoints26(
-	points: Points26,
-	padding: number,
-	pixelMode: PixelMode,
-): RasterizedGlyph | null {
-	const xCoords = points.xCoords;
-	const yCoords = points.yCoords;
-	if (xCoords.length === 0) return null;
 
 	let minX26 = xCoords[0]!;
 	let minY26 = yCoords[0]!;
@@ -1329,9 +1524,6 @@ function rasterizeTrueTypePoints26(
 
 	const tempBitmap = createBitmapShared(width, height, pixelMode);
 	const raster = getSharedRaster();
-	raster.setClip(0, 0, width, height);
-	raster.setBandBounds(0, height);
-	raster.reset();
 
 	const offsetX = -bMinX + padding;
 	const offsetY = bMaxY + padding;
@@ -1343,24 +1535,16 @@ function rasterizeTrueTypePoints26(
 		error: null,
 	};
 
-	const decomposeFn = () =>
-		decomposeHintedGlyph(raster, hinted, offsetX, offsetY);
-	try {
-		decomposeFn();
-		raster.sweep(tempBitmap, FillRule.NonZero);
-	} catch (e) {
-		if (e instanceof PoolOverflowError) {
-			raster.reset();
-			raster.renderWithBands(
-				tempBitmap,
-				decomposeFn,
-				{ minY: 0, maxY: height, minX: 0, maxX: width },
-				FillRule.NonZero,
-			);
-		} else {
-			throw e;
-		}
-	}
+	renderGlyphOutline(
+		raster,
+		tempBitmap,
+		hinted,
+		font,
+		glyphId,
+		effectiveSize,
+		offsetX,
+		offsetY,
+	);
 
 	const bitmap = createBitmap(width, height, pixelMode);
 	bitmap.buffer.set(tempBitmap.buffer);
@@ -1373,7 +1557,7 @@ function rasterizeTrueTypePoints26(
 }
 
 /**
- * Rasterize text string using shaped glyphs
+ * Rasterize text using the font's character-to-glyph mapping and nominal advances.
  * @param font Font to use for rendering
  * @param text Text string to rasterize
  * @param fontSize Font size in pixels
@@ -1389,15 +1573,22 @@ export function rasterizeText(
 	// This would integrate with the shaper
 	// For now, simple glyph-by-glyph rendering
 
-	const scale = resolveFontScale(font, fontSize, options?.sizeMode);
+	const sizeUnits =
+		resolveFontHeight(font, fontSize, options?.sizeMode) ?? font.unitsPerEm;
+	const scale = fontSize / sizeUnits;
+	// Add nominal advances before scaling. Multiply before dividing so an
+	// exact pixel boundary does not pick up error from a precomputed scale.
+	const toPixels = (units: number) => (units * fontSize) / sizeUnits;
 	const padding = options?.padding ?? 0;
 	const pixelMode = options?.pixelMode ?? PixelMode.Gray;
 
 	// Get glyphs for text
 	const glyphs: { glyphId: GlyphId; advance: number }[] = [];
 	let totalAdvance = 0;
-	let maxAscent = 0;
-	let maxDescent = 0;
+	let minX = 0;
+	let maxX = 0;
+	let minY = 0;
+	let maxY = 0;
 
 	const textArray = [...text];
 	for (let i = 0; i < textArray.length; i++) {
@@ -1408,12 +1599,14 @@ export function rasterizeText(
 		const glyphId = font.glyphId(codepoint);
 		if (glyphId === undefined) continue;
 
-		const advance = font.advanceWidth(glyphId) * scale;
+		const advance = font.advanceWidth(glyphId);
 		const path = getGlyphPath(font, glyphId);
 
 		if (path?.bounds) {
-			maxAscent = Math.max(maxAscent, -path.bounds.yMin * scale);
-			maxDescent = Math.max(maxDescent, path.bounds.yMax * scale);
+			minX = Math.min(minX, totalAdvance + path.bounds.xMin);
+			maxX = Math.max(maxX, totalAdvance + path.bounds.xMax);
+			minY = Math.min(minY, path.bounds.yMin);
+			maxY = Math.max(maxY, path.bounds.yMax);
 		}
 
 		glyphs.push({ glyphId, advance });
@@ -1423,27 +1616,29 @@ export function rasterizeText(
 	if (glyphs.length === 0) return null;
 
 	// Create bitmap
-	const width = Math.ceil(totalAdvance) + padding * 2;
-	const height = Math.ceil(maxAscent + maxDescent) + padding * 2;
+	// Include the nominal advance and overhanging ink. A negative scale
+	// reverses the projected edges.
+	const startX = toPixels(Math.min(minX, totalAdvance));
+	const endX = toPixels(Math.max(maxX, totalAdvance));
+	const left = Math.floor(Math.min(startX, endX));
+	const width = Math.ceil(Math.max(startX, endX)) - left + padding * 2;
+	const height = Math.ceil(Math.abs(toPixels(maxY - minY))) + padding * 2;
 
 	const bitmap = createBitmap(width, height, pixelMode);
 	const raster = getSharedRaster();
-	raster.setClip(0, 0, width, height);
-	raster.setBandBounds(0, height);
 
 	// Render each glyph
-	let x = padding;
-	const baseline = maxDescent + padding;
+	let pen = 0;
+	const baseline = Math.max(toPixels(minY), toPixels(maxY)) + padding;
 
 	for (let i = 0; i < glyphs.length; i++) {
 		const glyph = glyphs[i]!;
 		const path = getGlyphPath(font, glyph.glyphId);
 		if (path) {
-			raster.reset();
-			decomposePath(raster, path, scale, x, baseline, true);
-			raster.sweep(bitmap);
+			const x = padding - left + toPixels(pen);
+			raster.renderTextGlyph(bitmap, path, scale, x, baseline, i > 0);
 		}
-		x += glyph.advance;
+		pen += glyph.advance;
 	}
 
 	return bitmap;
@@ -1524,7 +1719,9 @@ export function bitmapToRGBA(bitmap: Bitmap): Uint8Array {
  */
 export function bitmapToGray(bitmap: Bitmap): Uint8Array {
 	if (bitmap.pixelMode === PixelMode.Gray && bitmap.pitch === bitmap.width) {
-		return bitmap.buffer;
+		const size = bitmap.width * bitmap.rows;
+		if (bitmap.buffer.length === size) return bitmap.buffer;
+		if (bitmap.buffer.length > size) return bitmap.buffer.subarray(0, size);
 	}
 
 	const gray = new Uint8Array(bitmap.width * bitmap.rows);

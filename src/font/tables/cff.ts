@@ -77,6 +77,7 @@ export interface PrivateDict {
 
 export interface FDDict extends PrivateDict {
 	fontName?: string;
+	fontMatrix?: number[];
 	/** Private dict offset and size [size, offset] */
 	private?: [number, number];
 	/** Local subroutines for this FD (parsed from private dict subrs offset) */
@@ -86,6 +87,68 @@ export interface FDDict extends PrivateDict {
 export interface FDSelect {
 	format: number;
 	select: (glyphId: number) => number;
+}
+
+// Preserve lazy head access when a caller parses a CFF reader directly.
+// As with private dicts, key by Top DICT so copies of the table still work.
+export const cffFont = new WeakMap<
+	Reader | TopDict,
+	{ readonly unitsPerEm: number }
+>();
+
+// Retain the parsed non-CID width defaults without changing the public TopDict.
+export const cffPrivateDicts = new WeakMap<TopDict, PrivateDict>();
+
+// Only the four-operand Type 2 endchar needs to look up a glyph by name.
+const charsets = new WeakMap<TopDict, Reader>();
+
+// Adobe StandardEncoding assigns SIDs 1–95 to codes 32–126. The remaining
+// defined codes below correspond to SIDs 96–149 in order (CFF appendix B).
+// biome-ignore format: one StandardEncoding row at a time
+const extendedCodes = [
+	161, 162, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175,
+	177, 178, 179, 180, 182, 183, 184, 185, 186, 187, 188, 189, 191,
+	193, 194, 195, 196, 197, 198, 199, 200, 202, 203, 205, 206, 207,
+	208, 225, 227, 232, 233, 234, 235, 241, 245, 248, 249, 250, 251,
+];
+
+/** Resolve a StandardEncoding component code through the font's charset. */
+export function seacGlyphId(
+	cff: CffTable,
+	fontIndex: number,
+	code: number,
+): number | undefined {
+	const dict = cff.topDicts[fontIndex];
+	if (!dict || dict.ros || !Number.isInteger(code)) return;
+	let sid = code - 31;
+	if (code < 32 || code > 126) {
+		const extra = extendedCodes.indexOf(code);
+		if (extra < 0) return;
+		sid = 96 + extra;
+	}
+	const charset = dict.charset ?? 0;
+	if (charset === 0) return sid; // ISOAdobe
+	if (charset === 1 || charset === 2) {
+		// Only these nine names also occur in Expert and ExpertSubset.
+		const i = [1, 13, 14, 15, 99, 27, 28, 109, 110].indexOf(sid);
+		return charset === 1
+			? [1, 12, 13, 14, 15, 26, 27, 46, 47][i]
+			: [1, 8, 9, 10, 11, 22, 23, 41, 42][i];
+	}
+	return charsets.get(dict)?.readAt(0, (r) => {
+		const format = r.uint8();
+		if (format > 2) return;
+		// Glyph 0 is .notdef. Each range holds a first SID and zero, one
+		// or two bytes giving the number of additional consecutive SIDs.
+		let id = 1;
+		const count = cff.charStrings[fontIndex]!.length;
+		while (id < count && r.remaining >= 2 + format) {
+			const first = r.uint16();
+			const left = format === 0 ? 0 : format === 1 ? r.uint8() : r.uint16();
+			if (sid >= first && sid <= first + left) return id + sid - first;
+			id += left + 1;
+		}
+	});
 }
 
 // Standard strings defined in CFF spec
@@ -546,6 +609,9 @@ enum PrivateDictOp {
 
 /**
  * Parse CFF table - Compact Font Format for PostScript outlines
+ * A CID Font DICT without a Top DICT matrix uses the owning font's em.
+ * Use font.getTableReader(Tags.CFF) to retain that em size. A standalone
+ * CFF reader has no head table and defaults to 1000 units per em.
  * @param reader - Reader positioned at start of CFF table
  * @returns Parsed CFF table with CharStrings, DICTs, and subroutines
  */
@@ -599,6 +665,26 @@ export function parseCff(reader: Reader): CffTable {
 
 	for (let i = 0; i < topDicts.length; i++) {
 		const topDict = topDicts[i]!;
+		if (topDict.ros) {
+			const font = cffFont.get(reader);
+			if (font) cffFont.set(topDict, font);
+		}
+		const charset = topDict.charset ?? 0;
+		if (!topDict.ros && charset > 2 && Number.isInteger(charset)) {
+			let end = reader.length - startOffset;
+			for (const next of [
+				topDict.charStrings,
+				topDict.encoding,
+				topDict.private?.[1],
+			]) {
+				if (next !== undefined && next > charset && next < end) end = next;
+			}
+			if (charset < end)
+				charsets.set(
+					topDict,
+					reader.slice(startOffset + charset, end - charset),
+				);
+		}
 		// CharStrings
 		if (topDict.charStrings !== undefined) {
 			reader.seek(startOffset + topDict.charStrings);
@@ -611,9 +697,10 @@ export function parseCff(reader: Reader): CffTable {
 		if (topDict.private) {
 			const [privateSize, privateOffset] = topDict.private;
 			const privateDict = parsePrivateDict(
-				reader.slice(privateOffset, privateSize),
+				reader.slice(startOffset + privateOffset, privateSize),
 				strings,
 			);
+			cffPrivateDicts.set(topDict, privateDict);
 
 			if (privateDict.subrs !== undefined) {
 				reader.seek(startOffset + privateOffset + privateDict.subrs);
@@ -797,7 +884,8 @@ function parseReal(reader: Reader): number {
 		}
 	}
 
-	return parseFloat(str);
+	// A decimal with no digits encodes zero, with or without a decimal point.
+	return str === "" || str === "." ? 0 : parseFloat(str);
 }
 
 /**

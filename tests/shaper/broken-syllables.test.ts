@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import {
 	BufferFlags,
 	ClusterLevel,
+	Direction,
 	Font,
 	GlyphBuffer,
 	shape,
@@ -344,6 +345,11 @@ test("ordering combining marks keeps source clusters in character mode", () => {
 	expect(input.codepoints).toEqual([0x1000, 0x103a, 0x1037]);
 });
 
+// A space glyph lets these assertions inspect the retained non-joiner.
+const fontWithSpace = await Font.fromFile(
+	"tests/fixtures/NotoSansNewa-Regular.ttf",
+);
+
 test("a non-joiner ends a modifier group but keeps the following mark's source index", () => {
 	for (const [codepoints, clusters] of [
 		[
@@ -356,7 +362,7 @@ test("a non-joiner ends a modifier group but keeps the following mark's source i
 		],
 	] as const) {
 		const input = new UnicodeBuffer().addCodepoints([...codepoints], 13);
-		const out = shape(font, input, { script: "deva" });
+		const out = shape(fontWithSpace, input, { script: "deva" });
 		expect(out.infos.map((g) => g.cluster)).toEqual(
 			clusters.map((i) => 13 + i),
 		);
@@ -372,7 +378,7 @@ test("monotone character mode merges only the signs that crossed", () => {
 		const input = new UnicodeBuffer()
 			.addCodepoints([...codepoints])
 			.setClusterLevel(ClusterLevel.MonotoneCharacters);
-		const out = shape(font, input, { script });
+		const out = shape(fontWithSpace, input, { script });
 		expect(out.infos.map((g) => g.cluster)).toEqual([...expected]);
 	}
 });
@@ -592,5 +598,103 @@ test.skipIf(!(await Bun.file(thaiPath).exists()))(
 		expect(out.glyphIds()).toEqual([29, 45, 103, 44]);
 		expect(out.clusters()).toEqual([0, 0, 2, 2]);
 		expect(out.positions[3]).toMatchObject({ xOffset: 28, yOffset: -57 });
+	},
+);
+
+function checkBackwardMyanmarClusters(f: Font, glyphs: number[]): void {
+	const reused = new GlyphBuffer();
+	for (const level of [0, 1, 2] as const) {
+		const input = new UnicodeBuffer()
+			.addCodepoints([0x103c, 0x1019], 4)
+			.setFlags(BufferFlags.DoNotInsertDottedCircle)
+			.setDirection(Direction.BTT)
+			.setClusterLevel(level);
+		shapeInto(f, input, reused);
+		expect(reused.infos.map((g) => g.codepoint)).toEqual([0x103c, 0x1019]);
+		expect(reused.glyphIds()).toEqual(glyphs);
+		expect(reused.clusters()).toEqual(
+			level === ClusterLevel.Characters ? [4, 5] : [4, 4],
+		);
+		expect(shape(f, input).infos).toEqual(reused.infos);
+		expect(input.clusters).toEqual([4, 5]);
+	}
+}
+
+test("Myanmar keeps backward clusters monotone with missing glyphs", () => {
+	checkBackwardMyanmarClusters(font, [
+		font.glyphId(0x103c),
+		font.glyphId(0x1019),
+	]);
+});
+
+test.skipIf(!(await Bun.file(myanmarPath).exists()))(
+	"Noto Sans Myanmar keeps backward clusters monotone without dotted circles",
+	async () =>
+		checkBackwardMyanmarClusters(await Font.fromFile(myanmarPath), [47, 29]),
+);
+
+test("Shan E is reordered as a left vowel without changing its source", () => {
+	const nominal = {
+		glyphId: (cp: number) => cp,
+		advanceWidth: () => 100,
+	} as unknown as Font;
+	const result = new GlyphBuffer();
+	for (const level of [0, 1, 2] as const) {
+		const codepoints = [0x1075, 0x1084, 0x1085, 0x1076];
+		const input = new UnicodeBuffer()
+			.addCodepoints(codepoints, 4)
+			.setClusterLevel(level);
+		shapeInto(nominal, input, result);
+		expect(result.glyphIds()).toEqual([0x1084, 0x1075, 0x1085, 0x1076]);
+		expect(result.clusters()).toEqual([
+			level === ClusterLevel.Characters ? 5 : 4,
+			4,
+			level === ClusterLevel.MonotoneGraphemes ? 4 : 6,
+			7,
+		]);
+		expect(result.infos).toEqual(shape(nominal, input).infos);
+		expect(input.clusters).toEqual([4, 5, 6, 7]);
+		expect(input.codepoints).toEqual(codepoints);
+
+		const following = new UnicodeBuffer()
+			.addCodepoints([0x1084, 0x1075])
+			.setClusterLevel(level);
+		shapeInto(nominal, following, result);
+		expect(result.glyphIds()).toEqual([0x1084, 0x25cc, 0x1075]);
+		following.setFlags(BufferFlags.DoNotInsertDottedCircle);
+		shapeInto(nominal, following, result);
+		expect(result.glyphIds()).toEqual([0x1084, 0x1075]);
+
+		const rightVowel = new UnicodeBuffer()
+			.addCodepoints([0x1075, 0x1083, 0x1076])
+			.setClusterLevel(level);
+		shapeInto(nominal, rightVowel, result);
+		expect(result.glyphIds()).toEqual([0x1075, 0x1083, 0x1076]);
+	}
+});
+
+test.skipIf(!(await Bun.file(myanmarPath).exists()))(
+	"Shan E reordering keeps the following vowel anchored to the base",
+	async () => {
+		const f = await Font.fromFile(myanmarPath);
+		const result = new GlyphBuffer();
+		for (const level of [0, 1, 2] as const) {
+			const input = new UnicodeBuffer()
+				.addCodepoints([0x1075, 0x1084, 0x1085, 0x1076])
+				.setClusterLevel(level);
+			shapeInto(f, input, result);
+			expect(result.serialize()).toBe(
+				`[118=${level === 2 ? 1 : 0}+592|103=0+667|119=${level === 0 ? 0 : 2}@-30,0+0|104=3+672]`,
+			);
+			expect(result.serialize()).toBe(shape(f, input).serialize());
+
+			const invalid = new UnicodeBuffer()
+				.addCodepoints([0x1075, 0x1084, 0x103c])
+				.setClusterLevel(level);
+			shapeInto(f, invalid, result);
+			expect(result.serialize()).toBe(
+				`[118=${level === 2 ? 1 : 0}+592|103=0+667|47=${level === 0 ? 0 : 2}+229|386=${level === 0 ? 0 : 2}+594]`,
+			);
+		}
 	},
 );

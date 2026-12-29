@@ -189,9 +189,7 @@ export class Reader {
 
 	/** 64-bit signed integer (seconds since 1904-01-01) */
 	longDateTime(): bigint {
-		const high = this.uint32();
-		const low = this.uint32();
-		return (BigInt(high) << 32n) | BigInt(low);
+		return this.data.getBigInt64(this.take(8));
 	}
 
 	/** 4-byte ASCII tag as packed uint32 */
@@ -327,8 +325,14 @@ export class Reader {
 
 	// String readers
 
+	private checkStringLength(length: number): void {
+		if (!Number.isSafeInteger(length) || length < 0 || length > this.remaining)
+			throw new RangeError("Invalid string length");
+	}
+
 	/** Read ASCII string of given length */
 	ascii(length: number): string {
+		this.checkStringLength(length);
 		let result = "";
 		for (let i = 0; i < length; i++) {
 			result += String.fromCharCode(this.uint8());
@@ -338,12 +342,20 @@ export class Reader {
 
 	/** Read UTF-16BE string (used in 'name' table) */
 	utf16be(length: number): string {
+		this.checkStringLength(length);
+		if (length & 1) throw new RangeError("Incomplete UTF-16 code unit");
+		let result = "";
 		const chars: number[] = [];
 		const charCount = length / 2;
 		for (let i = 0; i < charCount; i++) {
 			chars.push(this.uint16());
+			// Bound the argument count without changing UTF-16 code units.
+			if (chars.length === 8192) {
+				result += String.fromCharCode(...chars);
+				chars.length = 0;
+			}
 		}
-		return String.fromCharCode(...chars);
+		return result + String.fromCharCode(...chars);
 	}
 
 	// Utility methods

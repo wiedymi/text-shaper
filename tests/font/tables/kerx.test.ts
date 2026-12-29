@@ -37,7 +37,7 @@ function createKerxData(subtables: ArrayBuffer[]): ArrayBuffer {
 function createFormat0Subtable(pairs: { left: number; right: number; value: number }[]): ArrayBuffer {
 	const headerSize = 12;
 	const format0Header = 16;
-	const pairSize = 8;
+	const pairSize = 6;
 	const length = headerSize + format0Header + pairs.length * pairSize;
 
 	const buffer = new ArrayBuffer(length);
@@ -58,8 +58,7 @@ function createFormat0Subtable(pairs: { left: number; right: number; value: numb
 		view.setUint16(offset, pair.left, false);
 		view.setUint16(offset + 2, pair.right, false);
 		view.setInt16(offset + 4, pair.value, false);
-		view.setUint16(offset + 6, 0, false);
-		offset += 8;
+		offset += pairSize;
 	}
 
 	return buffer;
@@ -93,12 +92,11 @@ function createFormat2Subtable(
 	rightFirst: number,
 	rightClasses: number[],
 	kerningValues: number[][],
-	kerxHeaderSize: number = 8,
 ): ArrayBuffer {
 	const subtableHeaderSize = 12;
 	const format2HeaderSize = 16;
-	const leftClassSize = 4 + leftClasses.length;
-	const rightClassSize = 4 + rightClasses.length;
+	const leftClassSize = 6 + 2 * leftClasses.length;
+	const rightClassSize = 6 + 2 * rightClasses.length;
 	const numRows = Math.max(...leftClasses) + 1;
 	const numCols = Math.max(...rightClasses) + 1;
 	const kerningSize = numRows * numCols * 2;
@@ -119,12 +117,9 @@ function createFormat2Subtable(
 
 	// Format 2 header
 	const rowWidth = numCols * 2;
-	view.setUint16(12, rowWidth, false);
-	view.setUint16(14, 0, false);
+	view.setUint32(12, rowWidth, false);
 
-	// Offsets are relative to the kerx table start, not subtable start
-	// So we need to add kerxHeaderSize to convert from subtable-relative to kerx-relative
-	const leftClassTableOffset = kerxHeaderSize + subtableHeaderSize + format2HeaderSize;
+	const leftClassTableOffset = subtableHeaderSize + format2HeaderSize;
 	const rightClassTableOffset = leftClassTableOffset + leftClassPadded;
 	const kerningArrayOffset = rightClassTableOffset + rightClassPadded;
 
@@ -134,18 +129,20 @@ function createFormat2Subtable(
 
 	// Left class table
 	let offset = subtableHeaderSize + format2HeaderSize;
-	view.setUint16(offset, leftFirst, false);
-	view.setUint16(offset + 2, leftClasses.length, false);
+	view.setUint16(offset, 8, false); // AAT trimmed array
+	view.setUint16(offset + 2, leftFirst, false);
+	view.setUint16(offset + 4, leftClasses.length, false);
 	for (let i = 0; i < leftClasses.length; i++) {
-		view.setUint8(offset + 4 + i, leftClasses[i]!);
+		view.setUint16(offset + 6 + i * 2, leftClasses[i]! * rowWidth, false);
 	}
 
 	// Right class table
 	offset = subtableHeaderSize + format2HeaderSize + leftClassPadded;
-	view.setUint16(offset, rightFirst, false);
-	view.setUint16(offset + 2, rightClasses.length, false);
+	view.setUint16(offset, 8, false); // AAT trimmed array
+	view.setUint16(offset + 2, rightFirst, false);
+	view.setUint16(offset + 4, rightClasses.length, false);
 	for (let i = 0; i < rightClasses.length; i++) {
-		view.setUint8(offset + 4 + i, rightClasses[i]!);
+		view.setUint16(offset + 6 + i * 2, rightClasses[i]! * 2, false);
 	}
 
 	// Kerning array
@@ -163,7 +160,7 @@ function createFormat2Subtable(
 
 function createFormat6Subtable(): ArrayBuffer {
 	const headerSize = 12;
-	const format6Size = 24;
+	const format6Size = 20 + 2 * 8 + 10 * 20 * 2;
 	const length = headerSize + format6Size;
 
 	const buffer = new ArrayBuffer(length);
@@ -177,10 +174,13 @@ function createFormat6Subtable(): ArrayBuffer {
 	view.setUint32(12, 0, false);
 	view.setUint16(16, 10, false);
 	view.setUint16(18, 20, false);
-	view.setUint32(20, 36, false);
-	view.setUint32(24, 56, false);
-	view.setUint32(28, 96, false);
-	view.setUint32(32, 296, false);
+	view.setUint32(20, 32, false);
+	view.setUint32(24, 40, false);
+	view.setUint32(28, 48, false);
+	for (const offset of [32, 40]) {
+		view.setUint16(offset, 8, false);
+		view.setUint16(offset + 4, 1, false);
+	}
 
 	return buffer;
 }

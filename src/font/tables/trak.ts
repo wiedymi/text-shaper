@@ -36,8 +36,8 @@ export interface TrackTableEntry {
 /**
  * Parse trak table
  */
-export function parseTrak(reader: Reader): TrakTable {
-	const tableReader = reader; // Keep reference to table start for offset resolution
+export function parseTrak(source: Reader): TrakTable {
+	const reader = source.offset ? source.sliceFrom(source.offset) : source;
 	const version = reader.uint32() / 65536; // Fixed 16.16
 	const format = reader.uint16();
 	const horizOffset = reader.offset16();
@@ -48,11 +48,11 @@ export function parseTrak(reader: Reader): TrakTable {
 	let vertData: TrackData | null = null;
 
 	if (horizOffset !== 0) {
-		horizData = parseTrackData(reader.sliceFrom(horizOffset), tableReader);
+		horizData = parseTrackData(reader.sliceFrom(horizOffset), reader);
 	}
 
 	if (vertOffset !== 0) {
-		vertData = parseTrackData(reader.sliceFrom(vertOffset), tableReader);
+		vertData = parseTrackData(reader.sliceFrom(vertOffset), reader);
 	}
 
 	return {
@@ -146,11 +146,32 @@ export function getTrackingValue(
 		}
 
 		if (lower && upper && lower !== upper) {
-			// Interpolate between tracks
-			const t = (track - lower.track) / (upper.track - lower.track);
-			const lowerValue = getSizeValue(trackData, lower, pointSize);
-			const upperValue = getSizeValue(trackData, upper, pointSize);
-			return Math.round(lowerValue + t * (upperValue - lowerValue));
+			const lowerSize = getSizeInterpolation(trackData, lower, pointSize);
+			const upperSize = getSizeInterpolation(trackData, upper, pointSize);
+			const [lowerValue, lowerSpan] = weightedSizeValue(lowerSize, pointSize);
+			const [upperValue, upperSpan] = weightedSizeValue(upperSize, pointSize);
+			const sizeSpan =
+				lowerSpan === upperSpan ? lowerSpan : lowerSpan * upperSpan;
+			const weightedValue =
+				lowerValue * (sizeSpan / lowerSpan) * (upper.track - track) +
+				upperValue * (sizeSpan / upperSpan) * (track - lower.track);
+			const result = weightedValue / (sizeSpan * (upper.track - lower.track));
+			const twiceMidpoint = twiceNearbyMidpoint(result);
+			if (twiceMidpoint !== null) {
+				const low = exactSizeDifference(lowerSize, pointSize, twiceMidpoint);
+				const high = exactSizeDifference(upperSize, pointSize, twiceMidpoint);
+				const weights = exactWeights(lower.track, track, upper.track);
+				if (low && high && weights) {
+					const [lowNumerator, lowDenominator] = low;
+					const [highNumerator, highDenominator] = high;
+					const [lowWeight, highWeight] = weights;
+					const difference =
+						lowNumerator * highDenominator * lowWeight +
+						highNumerator * lowDenominator * highWeight;
+					return difference < 0n ? Math.floor(result) : Math.ceil(result);
+				}
+			}
+			return Math.round(result);
 		} else if (lower) {
 			trackEntry = lower;
 		} else if (upper) {
@@ -162,14 +183,29 @@ export function getTrackingValue(
 
 	if (!trackEntry) return 0;
 
-	return getSizeValue(trackData, trackEntry, pointSize);
+	const size = getSizeInterpolation(trackData, trackEntry, pointSize);
+	const [value, span] = weightedSizeValue(size, pointSize);
+	const result = value / span;
+	const twiceMidpoint = twiceNearbyMidpoint(result);
+	if (twiceMidpoint !== null) {
+		const exact = exactSizeDifference(size, pointSize, twiceMidpoint);
+		if (exact) return exact[0] < 0n ? Math.floor(result) : Math.ceil(result);
+	}
+	return Math.round(result);
 }
 
-function getSizeValue(
+interface SizeInterval {
+	start: number;
+	end: number;
+	startValue: number;
+	endValue: number;
+}
+
+function getSizeInterpolation(
 	trackData: TrackData,
 	entry: TrackTableEntry,
 	pointSize: number,
-): number {
+): number | SizeInterval {
 	const sizes = trackData.sizeTable;
 	const values = entry.perSizeTracking;
 
@@ -207,12 +243,87 @@ function getSizeValue(
 			continue;
 
 		if (pointSize >= size1 && pointSize <= size2) {
-			const t = (pointSize - size1) / (size2 - size1);
-			return Math.round(value1 + t * (value2 - value1));
+			return { start: size1, end: size2, startValue: value1, endValue: value2 };
 		}
 	}
 
 	return 0;
+}
+
+function weightedSizeValue(
+	size: number | SizeInterval,
+	pointSize: number,
+): [numerator: number, span: number] {
+	if (typeof size === "number") return [size, 1];
+	const { start, end, startValue, endValue } = size;
+	return [
+		startValue * (end - pointSize) + endValue * (pointSize - start),
+		end - start,
+	];
+}
+
+function twiceNearbyMidpoint(value: number): bigint | null {
+	const midpoint = Math.floor(value) + 0.5;
+	// Cover the floating-point error of the weighted sum of signed 16-bit values.
+	// The bound selects the exact comparison.
+	return Math.abs(value - midpoint) <= 16 * Number.EPSILON * 32768 &&
+		Number.isSafeInteger(2 * midpoint)
+		? BigInt(2 * midpoint)
+		: null;
+}
+
+function exactSizeDifference(
+	size: number | SizeInterval,
+	pointSize: number,
+	twiceMidpoint: bigint,
+): [numerator: bigint, span: bigint] | null {
+	if (typeof size === "number") {
+		return Number.isSafeInteger(size)
+			? [2n * BigInt(size) - twiceMidpoint, 1n]
+			: null;
+	}
+	const { start, end, startValue, endValue } = size;
+	if (!Number.isSafeInteger(startValue) || !Number.isSafeInteger(endValue))
+		return null;
+	const weights = exactWeights(start, pointSize, end);
+	if (!weights) return null;
+	const [lowWeight, highWeight] = weights;
+	return [
+		(2n * BigInt(startValue) - twiceMidpoint) * lowWeight +
+			(2n * BigInt(endValue) - twiceMidpoint) * highWeight,
+		lowWeight + highWeight,
+	];
+}
+
+function exactWeights(
+	start: number,
+	value: number,
+	end: number,
+): [bigint, bigint] | null {
+	if (
+		!Number.isFinite(start) ||
+		!Number.isFinite(value) ||
+		!Number.isFinite(end)
+	)
+		return null;
+	const startBinary = binaryInteger(start);
+	const valueBinary = binaryInteger(value);
+	const endBinary = binaryInteger(end);
+	const shift = Math.max(startBinary.shift, valueBinary.shift, endBinary.shift);
+	const left = startBinary.integer << BigInt(shift - startBinary.shift);
+	const middle = valueBinary.integer << BigInt(shift - valueBinary.shift);
+	const right = endBinary.integer << BigInt(shift - endBinary.shift);
+	return [right - middle, middle - left];
+}
+
+// Move the binary point until the finite Number is an exact integer.
+function binaryInteger(value: number): { integer: bigint; shift: number } {
+	let shift = 0;
+	while (!Number.isInteger(value)) {
+		value *= 2 ** 32;
+		shift += 32;
+	}
+	return { integer: BigInt(value), shift };
 }
 
 /**

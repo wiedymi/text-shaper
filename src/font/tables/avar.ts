@@ -3,7 +3,7 @@ import type { Reader } from "../binary/reader.ts";
 
 /**
  * Axis Variations table (avar)
- * Maps user-facing axis values to normalized coordinates
+ * Remaps already normalized coordinates.
  */
 export interface AvarTable {
 	majorVersion: uint16;
@@ -68,8 +68,6 @@ export function applyAvarMapping(
 	return mapAxisCoordinate(segmentMap, coord, false);
 }
 
-// The public mapping helper retains full precision. Font instances use
-// single precision for interpolation before converting to fixed point.
 export function mapAxisCoordinate(
 	segmentMap: AxisSegmentMap,
 	coord: number,
@@ -112,14 +110,16 @@ export function mapAxisCoordinate(
 		if (!map1 || !map2) continue;
 
 		if (coord >= map1.fromCoordinate && coord <= map2.fromCoordinate) {
-			// Linear interpolation
-			const t =
-				(coord - map1.fromCoordinate) /
-				(map2.fromCoordinate - map1.fromCoordinate);
-			const offset = t * (map2.toCoordinate - map1.toCoordinate);
-			return singlePrecision
-				? Math.fround(map1.toCoordinate + Math.fround(offset))
-				: map1.toCoordinate + offset;
+			const position = coord - map1.fromCoordinate;
+			const fromSpan = map2.fromCoordinate - map1.fromCoordinate;
+			const toSpan = map2.toCoordinate - map1.toCoordinate;
+			// HarfBuzz multiplies before dividing and rounds both operations
+			// to single precision. The order can change the final 16.16 tick.
+			if (singlePrecision) {
+				const offset = Math.fround(Math.fround(position * toSpan) / fromSpan);
+				return Math.fround(map1.toCoordinate + offset);
+			}
+			return map1.toCoordinate + (position / fromSpan) * toSpan;
 		}
 	}
 

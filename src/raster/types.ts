@@ -23,7 +23,8 @@ export enum PixelMode {
 /**
  * Font size interpretation mode
  * - "em": fontSize is treated as em size (CSS-like)
- * - "height": fontSize is treated as ascender-descender-lineGap height
+ * - "height": fontSize is treated as font.height (ascender - descender + lineGap
+ *   for TrueType outlines, ascender - descender for CFF and CFF2 outlines)
  */
 export type FontSizeMode = "em" | "height";
 
@@ -267,6 +268,9 @@ export function createBitmap(
 	height: number,
 	pixelMode: PixelMode = PixelMode.Gray,
 ): Bitmap {
+	// A fractional extent still needs storage for its last column and row.
+	width = Math.ceil(width);
+	height = Math.ceil(height);
 	let bytesPerPixel: number;
 	switch (pixelMode) {
 		case PixelMode.Mono:

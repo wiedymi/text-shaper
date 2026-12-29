@@ -15,9 +15,10 @@ export interface PostTable {
 	maxMemType42: uint32;
 	minMemType1: uint32;
 	maxMemType1: uint32;
-	// Version 2.0 only
+	// Versions 2.0 and 2.5
 	numberOfGlyphs?: uint16;
 	glyphNameIndex?: uint16[];
+	// Custom names in version 2.0
 	names?: string[];
 }
 
@@ -289,9 +290,10 @@ const standardNames: string[] = [
  * @returns Parsed post table
  */
 export function parsePost(reader: Reader): PostTable {
-	const versionMajor = reader.uint16();
-	const versionMinor = reader.uint16();
-	const version = versionMajor + versionMinor / 0x10000;
+	const rawVersion = reader.uint32();
+	// OpenType encodes the minor version as decimal digits in Version16Dot16.
+	const isVersion25 = rawVersion === 0x00025000;
+	const version = isVersion25 ? 2.5 : rawVersion / 0x10000;
 
 	const italicAngle = reader.fixed();
 	const underlinePosition = reader.int16();
@@ -347,6 +349,17 @@ export function parsePost(reader: Reader): PostTable {
 		result.numberOfGlyphs = numberOfGlyphs;
 		result.glyphNameIndex = glyphNameIndex;
 		result.names = customNames;
+	} else if (isVersion25) {
+		const numberOfGlyphs = reader.uint16();
+		const glyphNameIndex: uint16[] = [];
+		for (let glyphId = 0; glyphId < numberOfGlyphs; glyphId++) {
+			const index = glyphId + reader.int8();
+			glyphNameIndex.push(
+				index >= 0 && index < standardNames.length ? index : 0,
+			);
+		}
+		result.numberOfGlyphs = numberOfGlyphs;
+		result.glyphNameIndex = glyphNameIndex;
 	}
 
 	return result;
@@ -360,8 +373,8 @@ export function getGlyphName(post: PostTable, glyphId: number): string | null {
 		return name !== undefined ? name : null;
 	}
 
-	// Version 2: indexed names
-	if (post.version === 2.0 && post.glyphNameIndex) {
+	// Versions 2.0 and 2.5: indexed names
+	if ((post.version === 2.0 || post.version === 2.5) && post.glyphNameIndex) {
 		const index = post.glyphNameIndex[glyphId];
 		if (index === undefined) return null;
 

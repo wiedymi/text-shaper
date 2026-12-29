@@ -5,9 +5,10 @@
 import { parseSuperRound } from "../rounding.ts";
 import { scaleFUnits } from "../scale.ts";
 import {
-	type ExecContext,
 	CodeRange,
+	type ExecContext,
 	RoundMode,
+	selectPointZone,
 	TouchFlag,
 	type UnitVector,
 } from "../types.ts";
@@ -76,18 +77,43 @@ function vectorFromPoints(
 		return { vec: { x: 0x4000, y: 0 }, isZero: true };
 	}
 
-	const len = Math.sqrt(dx * dx + dy * dy);
-	if (len === 0) {
-		return { vec: { x: 0x4000, y: 0 }, isZero: true };
+	return { vec: normalizeVector(dx, dy), isZero: false };
+}
+
+/** Normalize in 16.16 before truncating each component to TrueType 2.14. */
+function normalizeVector(x: number, y: number): UnitVector {
+	if (!x || !y) return { x: Math.sign(x) * 0x4000, y: Math.sign(y) * 0x4000 };
+
+	// Match FreeType's FT_Vector_NormLen. Scale the length estimate into
+	// [2/3, 4/3] so the reciprocal converges without losing short vectors.
+	const one = 0x10000;
+	const ax = Math.abs(x);
+	const ay = Math.abs(y);
+	const length = Math.max(ax, ay) + Math.floor(Math.min(ax, ay) / 2);
+	let scale = 2 ** (Math.clz32(length) - 15);
+	if (length >= Math.floor((4 * one) / (3 * scale))) scale /= 2;
+	const a = Math.floor(ax * scale);
+	const b = Math.floor(ay * scale);
+	const scaledLength =
+		scale > 1
+			? Math.max(a, b) + Math.floor(Math.min(a, b) / 2)
+			: Math.floor(length * scale);
+
+	// Newton's method for the reciprocal square root. The two truncations
+	// in the correction preserve the fixed-point stopping condition.
+	let reciprocal = 2 * one - scaledLength;
+	let u = 0;
+	let v = 0;
+	for (let i = 0; i < 8; i++) {
+		u = Math.floor((a * reciprocal) / one);
+		v = Math.floor((b * reciprocal) / one);
+		const error = Math.trunc((one * one - u * u - v * v) / 512);
+		const correction = Math.trunc((error * (reciprocal >> 8)) / one);
+		if (correction <= 0) break;
+		reciprocal += correction;
 	}
 
-	return {
-		vec: {
-			x: Math.round((dx / len) * 0x4000),
-			y: Math.round((dy / len) * 0x4000),
-		},
-		isZero: false,
-	};
+	return { x: Math.sign(x) * (u >> 2), y: Math.sign(y) * (v >> 2) };
 }
 
 /** SPVTL - Set projection vector to line */
@@ -95,11 +121,11 @@ export function SPVTL(ctx: ExecContext, perpendicular: boolean): void {
 	const p2 = ctx.stack[--ctx.stackTop];
 	const p1 = ctx.stack[--ctx.stackTop];
 
-	// FreeType: args[0] from zp1, args[1] from zp2 -> vector = zp1[p2] - zp2[p1]
+	// The line runs from the top operand in zp2 to the lower operand in zp1.
 	const { vec: proj, isZero } = vectorFromPoints(
 		ctx,
-		p2,
 		p1,
+		p2,
 		ctx.GS.gep1,
 		ctx.GS.gep2,
 		false,
@@ -123,8 +149,8 @@ export function SFVTL(ctx: ExecContext, perpendicular: boolean): void {
 
 	const { vec, isZero } = vectorFromPoints(
 		ctx,
-		p2,
 		p1,
+		p2,
 		ctx.GS.gep1,
 		ctx.GS.gep2,
 		false,
@@ -139,21 +165,22 @@ export function SFVTL(ctx: ExecContext, perpendicular: boolean): void {
 	ctx.GS.freeVector = vec;
 }
 
-/** SDPVTL - Set dual projection vector to line (only sets dualVector, not projVector) */
+/** SDPVTL - Set dual and current projection vectors to line */
 export function SDPVTL(ctx: ExecContext, perpendicular: boolean): void {
 	const p2 = ctx.stack[--ctx.stackTop];
 	const p1 = ctx.stack[--ctx.stackTop];
 
 	// SDPVTL uses original points for dual vector and current points for proj.
-	const dual = vectorFromPoints(ctx, p2, p1, ctx.GS.gep1, ctx.GS.gep2, true);
-	const proj = vectorFromPoints(ctx, p2, p1, ctx.GS.gep1, ctx.GS.gep2, false);
+	const dual = vectorFromPoints(ctx, p1, p2, ctx.GS.gep1, ctx.GS.gep2, true);
+	const proj = vectorFromPoints(ctx, p1, p2, ctx.GS.gep1, ctx.GS.gep2, false);
 
 	if (perpendicular && !dual.isZero) {
 		const temp = dual.vec.x;
 		dual.vec.x = -dual.vec.y;
 		dual.vec.y = temp;
 	}
-	if (perpendicular && !proj.isZero) {
+	// Coincident originals disable perpendicular mode for both projections.
+	if (perpendicular && !dual.isZero && !proj.isZero) {
 		const temp = proj.vec.x;
 		proj.vec.x = -proj.vec.y;
 		proj.vec.y = temp;
@@ -163,38 +190,22 @@ export function SDPVTL(ctx: ExecContext, perpendicular: boolean): void {
 	ctx.GS.projVector = proj.vec;
 }
 
+function stackVector(ctx: ExecContext): UnitVector {
+	// Use the signed low word of each padded 2.14 stack operand.
+	const y = (ctx.stack[--ctx.stackTop] << 16) >> 16;
+	const x = (ctx.stack[--ctx.stackTop] << 16) >> 16;
+	return x || y ? normalizeVector(x, y) : { x: 0x4000, y: 0 };
+}
+
 /** SPVFS - Set projection vector from stack */
 export function SPVFS(ctx: ExecContext): void {
-	const y = ctx.stack[--ctx.stackTop];
-	const x = ctx.stack[--ctx.stackTop];
-
-	// Normalize
-	const len = Math.sqrt(x * x + y * y);
-	if (len === 0) {
-		ctx.GS.projVector = { x: 0x4000, y: 0 };
-	} else {
-		ctx.GS.projVector = {
-			x: Math.round((x / len) * 0x4000),
-			y: Math.round((y / len) * 0x4000),
-		};
-	}
+	ctx.GS.projVector = stackVector(ctx);
 	ctx.GS.dualVector = { ...ctx.GS.projVector };
 }
 
 /** SFVFS - Set freedom vector from stack */
 export function SFVFS(ctx: ExecContext): void {
-	const y = ctx.stack[--ctx.stackTop];
-	const x = ctx.stack[--ctx.stackTop];
-
-	const len = Math.sqrt(x * x + y * y);
-	if (len === 0) {
-		ctx.GS.freeVector = { x: 0x4000, y: 0 };
-	} else {
-		ctx.GS.freeVector = {
-			x: Math.round((x / len) * 0x4000),
-			y: Math.round((y / len) * 0x4000),
-		};
-	}
+	ctx.GS.freeVector = stackVector(ctx);
 }
 
 /** GPV - Get projection vector */
@@ -241,7 +252,7 @@ export function SZP0(ctx: ExecContext): void {
 		return;
 	}
 	ctx.GS.gep0 = zone;
-	ctx.zp0 = zone === 0 ? ctx.twilight : ctx.pts;
+	ctx.zp0 = selectPointZone(ctx, zone);
 }
 
 /** SZP1 - Set zone pointer 1 */
@@ -252,7 +263,7 @@ export function SZP1(ctx: ExecContext): void {
 		return;
 	}
 	ctx.GS.gep1 = zone;
-	ctx.zp1 = zone === 0 ? ctx.twilight : ctx.pts;
+	ctx.zp1 = selectPointZone(ctx, zone);
 }
 
 /** SZP2 - Set zone pointer 2 */
@@ -263,7 +274,7 @@ export function SZP2(ctx: ExecContext): void {
 		return;
 	}
 	ctx.GS.gep2 = zone;
-	ctx.zp2 = zone === 0 ? ctx.twilight : ctx.pts;
+	ctx.zp2 = selectPointZone(ctx, zone);
 }
 
 /** SZPS - Set all zone pointers */
@@ -276,7 +287,7 @@ export function SZPS(ctx: ExecContext): void {
 	ctx.GS.gep0 = zone;
 	ctx.GS.gep1 = zone;
 	ctx.GS.gep2 = zone;
-	const z = zone === 0 ? ctx.twilight : ctx.pts;
+	const z = selectPointZone(ctx, zone);
 	ctx.zp0 = z;
 	ctx.zp1 = z;
 	ctx.zp2 = z;
@@ -324,7 +335,13 @@ export function SDB(ctx: ExecContext): void {
 
 /** SDS - Set delta shift */
 export function SDS(ctx: ExecContext): void {
-	ctx.GS.deltaShift = ctx.stack[--ctx.stackTop];
+	const shift = ctx.stack[--ctx.stackTop];
+	// A 26.6 pixel value has six fractional bits for DELTAP and DELTAC.
+	if (shift < 0 || shift > 6) {
+		ctx.error = `SDS: invalid delta shift ${shift}`;
+		return;
+	}
+	ctx.GS.deltaShift = shift;
 }
 
 // Rounding state
@@ -369,7 +386,7 @@ export function SROUND(ctx: ExecContext): void {
 /** S45ROUND - Super round 45 degrees */
 export function S45ROUND(ctx: ExecContext): void {
 	const selector = ctx.stack[--ctx.stackTop];
-	parseSuperRound(selector, ctx.GS);
+	parseSuperRound(selector, ctx.GS, true);
 	ctx.GS.roundState = RoundMode.Super45;
 }
 
@@ -402,9 +419,18 @@ export function INSTCTRL(ctx: ExecContext): void {
 	const selector = ctx.stack[--ctx.stackTop];
 	const value = ctx.stack[--ctx.stackTop];
 
+	// A function defined in fpgm executes on behalf of the calling program.
+	const program = ctx.callStackTop
+		? ctx.callStack[0].callerRange
+		: ctx.currentRange;
+
 	// Bit 0: inhibit grid-fitting
-	// Bit 1: ignore CVT values
-	if (selector === 1 || selector === 2 || (selector === 3 && ctx.currentRange === CodeRange.CVT)) {
+	// Bit 1: reset graphics state before running glyph instructions
+	if (
+		selector === 1 ||
+		selector === 2 ||
+		(selector === 3 && program === CodeRange.CVT)
+	) {
 		const flag = 1 << (selector - 1);
 		if (value) {
 			ctx.GS.instructControl |= flag;
@@ -414,7 +440,7 @@ export function INSTCTRL(ctx: ExecContext): void {
 	}
 
 	// Bit 2 (selector 3): native ClearType mode toggle for glyph programs.
-	if (selector === 3 && ctx.currentRange === CodeRange.Glyph && ctx.lightMode) {
+	if (selector === 3 && program === CodeRange.Glyph && ctx.lightMode) {
 		// Mirror FreeType: value is expected to be 0 or flag (4).
 		ctx.backwardCompatibility = (value & 4) ^ 4;
 	}
@@ -438,9 +464,11 @@ export function GETINFO(ctx: ExecContext): void {
 
 	// Bit 1: glyph rotated
 	// Bit 2: glyph stretched
+	// Bit 3: variation-aware interpreter and a variable font.
+	if (selector & 8 && ctx.variationCoords) result |= 1 << 10;
 
 	// Bit 5: grayscale rendering
-	if ((selector & 32) && grayscale) {
+	if (selector & 32 && grayscale) {
 		result |= 1 << 12;
 	}
 
@@ -452,7 +480,7 @@ export function GETINFO(ctx: ExecContext): void {
 		}
 
 		// Bit 8: vertical LCD subpixels
-		if ((selector & 256) && isLcdV) {
+		if (selector & 256 && isLcdV) {
 			result |= 1 << 15;
 		}
 
@@ -462,12 +490,12 @@ export function GETINFO(ctx: ExecContext): void {
 		}
 
 		// Bit 11: symmetrical smoothing
-		if ((selector & 2048) && !isMono) {
+		if (selector & 2048 && !isMono) {
 			result |= 1 << 18;
 		}
 
 		// Bit 12: ClearType hinting + grayscale rendering
-		if ((selector & 4096) && !isLcd && !isLcdV) {
+		if (selector & 4096 && !isLcd && !isLcdV) {
 			result |= 1 << 19;
 		}
 	}

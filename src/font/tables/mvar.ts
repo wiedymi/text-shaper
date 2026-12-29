@@ -1,10 +1,10 @@
-import type { Tag, uint16, uint32 } from "../../types.ts";
+import type { Tag } from "../../types.ts";
 import { tag } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
 import {
-	calculateRegionScalar,
 	type ItemVariationStore,
-	type VariationRegion,
+	parseItemVariationStore,
+	variationDelta,
 } from "./hvar.ts";
 
 /**
@@ -25,13 +25,14 @@ export interface MvarValueRecord {
 }
 
 /**
- * Common MVAR value tags
+ * Common MVAR value tags. The gasp tags adjust the maximum ppem of
+ * their numbered range.
  */
 export const MvarTags = {
 	// Horizontal metrics
-	hasc: tag("hasc"), // horizontal ascender
-	hdsc: tag("hdsc"), // horizontal descender
-	hlgp: tag("hlgp"), // horizontal line gap
+	hasc: tag("hasc"), // OS/2 sTypoAscender
+	hdsc: tag("hdsc"), // OS/2 sTypoDescender
+	hlgp: tag("hlgp"), // OS/2 sTypoLineGap
 	hcla: tag("hcla"), // horizontal clipping ascent
 	hcld: tag("hcld"), // horizontal clipping descent
 	hcof: tag("hcof"), // horizontal caret offset
@@ -59,26 +60,40 @@ export const MvarTags = {
 	spyo: tag("spyo"), // superscript y offset
 	strs: tag("strs"), // strikeout size
 	stro: tag("stro"), // strikeout offset
+
+	// PostScript table values
 	undo: tag("undo"), // underline offset
 	unds: tag("unds"), // underline size
 
-	// Glyph bounds
-	gsp0: tag("gsp0"), // glyph bounding box x min
-	gsp1: tag("gsp1"), // glyph bounding box y min
-	gsp2: tag("gsp2"), // glyph bounding box x max
-	gsp3: tag("gsp3"), // glyph bounding box y max
+	// gasp range thresholds
+	gsp0: tag("gsp0"),
+	gsp1: tag("gsp1"),
+	gsp2: tag("gsp2"),
+	gsp3: tag("gsp3"),
 } as const;
 
 /**
  * Parse MVAR table
  */
 export function parseMvar(reader: Reader): MvarTable {
+	const tableStart = reader.offset;
 	const majorVersion = reader.uint16();
 	const minorVersion = reader.uint16();
 	reader.uint16(); // reserved
 	const valueRecordSize = reader.uint16();
 	const valueRecordCount = reader.uint16();
 	const itemVariationStoreOffset = reader.offset16();
+	if (valueRecordCount) {
+		if (!itemVariationStoreOffset)
+			throw new RangeError("Missing MVAR variation store");
+		const recordsLength = valueRecordCount * valueRecordSize;
+		if (
+			valueRecordSize < 8 ||
+			recordsLength > reader.remaining ||
+			itemVariationStoreOffset < reader.offset - tableStart + recordsLength
+		)
+			throw new RangeError("Invalid MVAR value record size or table length");
+	}
 
 	// Parse value records
 	const valueRecords: MvarValueRecord[] = [];
@@ -88,16 +103,15 @@ export function parseMvar(reader: Reader): MvarTable {
 			deltaSetOuterIndex: reader.uint16(),
 			deltaSetInnerIndex: reader.uint16(),
 		});
-		// Skip any additional bytes if valueRecordSize > 8
-		if (valueRecordSize > 8) {
-			reader.skip(valueRecordSize - 8);
-		}
+		reader.skip(valueRecordSize - 8);
 	}
 
-	// Parse item variation store
-	const itemVariationStore = parseItemVariationStore(
-		reader.sliceFrom(itemVariationStoreOffset),
-	);
+	// Empty MVAR tables omit the store. Keep the public store shape intact.
+	const itemVariationStore = itemVariationStoreOffset
+		? parseItemVariationStore(
+				reader.sliceFrom(tableStart + itemVariationStoreOffset),
+			)
+		: { format: 1, variationRegions: [], itemVariationData: [] };
 
 	return {
 		majorVersion,
@@ -105,89 +119,6 @@ export function parseMvar(reader: Reader): MvarTable {
 		itemVariationStore,
 		valueRecords,
 	};
-}
-
-function parseItemVariationStore(reader: Reader): ItemVariationStore {
-	const format = reader.uint16();
-	const variationRegionListOffset = reader.offset32();
-	const itemVariationDataCount = reader.uint16();
-
-	const itemVariationDataOffsets: uint32[] = [];
-	for (let i = 0; i < itemVariationDataCount; i++) {
-		itemVariationDataOffsets.push(reader.offset32());
-	}
-
-	// Parse variation regions
-	const regionReader = reader.sliceFrom(variationRegionListOffset);
-	const axisCount = regionReader.uint16();
-	const regionCount = regionReader.uint16();
-
-	const variationRegions: VariationRegion[] = [];
-	for (let i = 0; i < regionCount; i++) {
-		const regionAxes: {
-			startCoord: number;
-			peakCoord: number;
-			endCoord: number;
-		}[] = [];
-		for (let j = 0; j < axisCount; j++) {
-			regionAxes.push({
-				startCoord: regionReader.f2dot14(),
-				peakCoord: regionReader.f2dot14(),
-				endCoord: regionReader.f2dot14(),
-			});
-		}
-		variationRegions.push({ regionAxes });
-	}
-
-	// Parse item variation data
-	const itemVariationData: {
-		itemCount: uint16;
-		regionIndexes: uint16[];
-		deltaSets: number[][];
-	}[] = [];
-	for (let i = 0; i < itemVariationDataOffsets.length; i++) {
-		const offset = itemVariationDataOffsets[i]!;
-		const dataReader = reader.sliceFrom(offset);
-		const itemCount = dataReader.uint16();
-		const wordDeltaCount = dataReader.uint16();
-		const regionIndexCount = dataReader.uint16();
-
-		const regionIndexes: uint16[] = [];
-		for (let i = 0; i < regionIndexCount; i++) {
-			regionIndexes.push(dataReader.uint16());
-		}
-
-		// Parse delta sets
-		const longWords = (wordDeltaCount & 0x8000) !== 0;
-		const wordCount = wordDeltaCount & 0x7fff;
-		const shortCount = regionIndexCount - wordCount;
-
-		const deltaSets: number[][] = [];
-		for (let i = 0; i < itemCount; i++) {
-			const deltas: number[] = [];
-			// Read word-sized deltas
-			for (let j = 0; j < wordCount; j++) {
-				if (longWords) {
-					deltas.push(dataReader.int32());
-				} else {
-					deltas.push(dataReader.int16());
-				}
-			}
-			// Read short-sized deltas
-			for (let j = 0; j < shortCount; j++) {
-				if (longWords) {
-					deltas.push(dataReader.int16());
-				} else {
-					deltas.push(dataReader.int8());
-				}
-			}
-			deltaSets.push(deltas);
-		}
-
-		itemVariationData.push({ itemCount, regionIndexes, deltaSets });
-	}
-
-	return { format, variationRegions, itemVariationData };
 }
 
 /**
@@ -202,50 +133,30 @@ export function getMetricDelta(
 	const record = mvar.valueRecords.find((r) => r.valueTag === valueTag);
 	if (!record) return 0;
 
-	const outer = record.deltaSetOuterIndex;
-	const inner = record.deltaSetInnerIndex;
-
-	const varData = mvar.itemVariationStore.itemVariationData[outer];
-	if (!varData || inner >= varData.itemCount) {
-		return 0;
-	}
-
-	const deltaSet = varData.deltaSets[inner];
-	if (!deltaSet) {
-		return 0;
-	}
-
-	// Calculate total delta
-	let delta = 0;
-	for (let i = 0; i < varData.regionIndexes.length; i++) {
-		const regionIndex = varData.regionIndexes[i]!;
-		const region = mvar.itemVariationStore.variationRegions[regionIndex];
-		if (!region) continue;
-
-		const scalar = calculateRegionScalar(region, coords);
-		const regionDelta = deltaSet[i] ?? 0;
-		delta += scalar * regionDelta;
-	}
-
-	return Math.round(delta);
+	return variationDelta(
+		mvar.itemVariationStore,
+		record.deltaSetOuterIndex,
+		record.deltaSetInnerIndex,
+		coords,
+	);
 }
 
 /**
- * Get horizontal ascender delta
+ * Get the delta for the OS/2 sTypoAscender field.
  */
 export function getHAscenderDelta(mvar: MvarTable, coords: number[]): number {
 	return getMetricDelta(mvar, MvarTags.hasc, coords);
 }
 
 /**
- * Get horizontal descender delta
+ * Get the delta for the OS/2 sTypoDescender field.
  */
 export function getHDescenderDelta(mvar: MvarTable, coords: number[]): number {
 	return getMetricDelta(mvar, MvarTags.hdsc, coords);
 }
 
 /**
- * Get horizontal line gap delta
+ * Get the delta for the OS/2 sTypoLineGap field.
  */
 export function getHLineGapDelta(mvar: MvarTable, coords: number[]): number {
 	return getMetricDelta(mvar, MvarTags.hlgp, coords);

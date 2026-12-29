@@ -4,14 +4,13 @@ import { GlyphBuffer } from "../../src/buffer/glyph-buffer.ts";
 import { UnicodeBuffer } from "../../src/buffer/unicode-buffer.ts";
 import { Font } from "../../src/font/font.ts";
 import type { CmapTable } from "../../src/font/tables/cmap.ts";
+import { feature } from "../../src/shaper/features.ts";
 import { releaseBuffer, shape, shapeInto } from "../../src/shaper/shaper.ts";
-import {
-	applyVariationSelectors,
-	hideVariationSelectors,
-} from "../../src/shaper/variation-selectors.ts";
+import { applyVariationSelectors } from "../../src/shaper/variation-selectors.ts";
 import {
 	BufferFlags,
 	ClusterLevel,
+	Direction,
 	type GlyphInfo,
 	type GlyphPosition,
 } from "../../src/types.ts";
@@ -99,10 +98,53 @@ test("format 14 remaps the base and merges then removes the selector", () => {
 	expect(buffer.infos[0]?.glyphId).toBe(42);
 	expect(buffer.infos[1]?.cluster).toBe(3);
 
-	hideVariationSelectors(buffer);
+	buffer.compact();
 	expect(buffer.infos).toEqual([
 		{ glyphId: 42, cluster: 3, mask: 0xffffffff, codepoint: baseCodepoint },
 	]);
+});
+
+test("GSUB can give an unmatched variation selector a visible glyph", async () => {
+	const font = await Font.fromFile(
+		"tests/fixtures/variation-selector-substitution.ttf",
+	);
+	const output = new GlyphBuffer();
+	// U+FE0F selects glyph 5 through cmap for A and through GSUB after B.
+	for (const level of [
+		ClusterLevel.MonotoneGraphemes,
+		ClusterLevel.MonotoneCharacters,
+		ClusterLevel.Characters,
+	]) {
+		for (const flags of [
+			BufferFlags.Default,
+			BufferFlags.PreserveDefaultIgnorables,
+			BufferFlags.RemoveDefaultIgnorables,
+		]) {
+			const input = new UnicodeBuffer().addStr("B\ufe0fA", 17);
+			input.setClusterLevel(level).setFlags(flags);
+			shapeInto(font, input, output);
+			expect(output.glyphIds()).toEqual([3, 5, 2]);
+			expect(output.clusters()).toEqual([
+				17,
+				level === ClusterLevel.MonotoneGraphemes ? 17 : 18,
+				19,
+			]);
+			expect(output.positions.map((position) => position.xAdvance)).toEqual([
+				400, 400, 400,
+			]);
+			expect(output.infos).toEqual(shape(font, input).infos);
+			const disabled = { features: [feature("ccmp", false)] };
+			shapeInto(font, input, output, disabled);
+			expect(output.glyphIds()).toEqual([3, 2]);
+			input.clear().addStr("A\ufe0fB", 17);
+			shapeInto(font, input, output);
+			expect(output.glyphIds()).toEqual([5, 3]);
+			expect(output.clusters()).toEqual([17, 19]);
+			input.setDirection(Direction.BTT);
+			shapeInto(font, input, output);
+			expect(output.glyphIds()).toEqual([3, 5]);
+		}
+	}
 });
 
 describe("variation selectors and positioning", () => {
@@ -149,6 +191,33 @@ describe("variation selectors and positioning", () => {
 		expect(shape(font, input).glyphIds()).toEqual(
 			input.codepoints.map((cp) => font.glyphId(cp)),
 		);
+	});
+
+	test("BTT keeps unpaired leading selectors apart from a following variation sequence", () => {
+		const input = new UnicodeBuffer()
+			.addStr("\ufe0f\u{e0100}A\ufe0f", 7)
+			.setDirection(Direction.BTT)
+			.setClusterLevel(ClusterLevel.Characters);
+		const output = new GlyphBuffer();
+		shapeInto(font, input, output);
+		expect(output.clusters()).toEqual([9, 7, 8]);
+		expect(output.glyphIds()).toEqual([
+			font.glyphId(0x41),
+			font.glyphId(0x20),
+			font.glyphId(0x20),
+		]);
+		expect(output.positions.map((p) => p.yAdvance)).toEqual([-2478, 0, 0]);
+		expect(output.infos).toEqual(shape(font, input).infos);
+		input.setFlags(BufferFlags.RemoveDefaultIgnorables);
+		shapeInto(font, input, output);
+		expect(output.clusters()).toEqual([9]);
+		input.setFlags(BufferFlags.PreserveDefaultIgnorables);
+		shapeInto(font, input, output);
+		expect(output.glyphIds()).toEqual([
+			font.glyphId(0x41),
+			font.glyphId(0xfe0f),
+			font.glyphId(0xe0100),
+		]);
 	});
 
 	test("reused runs honor custom glyph mappings after a cached run", async () => {

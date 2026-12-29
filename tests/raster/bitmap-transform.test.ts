@@ -129,3 +129,65 @@ describe("raster/bitmap-transform", () => {
 		expect(result.bearingY).toBe(4);
 	});
 });
+
+test("affine placement keeps half-covered mono pixels after a whole-pixel shift", () => {
+	const bitmap = createBitmap(2, 2, PixelMode.Mono);
+	bitmap.buffer.set([0x80, 0x40]);
+	// Column 1 maps to the boundary between the two source pixels in each row.
+	for (const x of [0.75, 1.75]) {
+		const result = transformBitmap2D(bitmap, [0.75, 0, 0, 1, 0, 0], {
+			offsetX26: x * 64,
+		});
+		expect(result.bearingX).toBe(Math.floor(x));
+		expect(result.bitmap.buffer).toEqual(Uint8Array.of(0x40, 0x40));
+	}
+});
+
+test("perspective placement preserves half coverage at the left edge", () => {
+	const bitmap = createBitmap(2, 2, PixelMode.Mono);
+	bitmap.buffer.set([0x80, 0x40]);
+	// The first sample is at the projected left edge, halfway onto the first pixel.
+	for (const x of [0.5, 1.5]) {
+		const result = transformBitmap3D(
+			bitmap,
+			[
+				[0.75, 0, 0],
+				[0, 1, 0],
+				[0.125, 0, 1],
+			],
+			{ offsetX26: x * 64 },
+		);
+		expect(result.bearingX).toBe(Math.floor(x));
+		expect(result.bitmap.buffer).toEqual(Uint8Array.of(0x80, 0x40));
+	}
+});
+
+for (const perspective of [0, 0.125]) {
+	test(`a 3×3 matrix preserves half coverage with a built-in translation and perspective ${perspective}`, () => {
+		const bitmap = createBitmap(2, 2, PixelMode.Mono);
+		bitmap.buffer.set([0x80, 0x40]);
+		const x = perspective ? 0.5 : 2.75;
+		const result = transformBitmap3D(bitmap, [
+			[0.75 + perspective * x, 0, x],
+			[0, 1, 0],
+			[perspective, 0, 1],
+		]);
+		expect(result.bitmap.buffer).toEqual(
+			Uint8Array.of(perspective ? 0x80 : 0x40, 0x40),
+		);
+	});
+}
+
+for (const factor of [2 ** -21, 2 ** 21]) {
+	test(`multiplying all projective coefficients by ${factor} preserves the bitmap`, () => {
+		const bitmap = createBitmap(4, 2);
+		bitmap.buffer.set([10, 20, 30, 40, 50, 60, 70, 80]);
+		const project = (k: number) =>
+			transformBitmap3D(bitmap, [
+				[k, 0, 0],
+				[0, k, 0],
+				[0.25 * k, 0, k],
+			]);
+		expect(project(factor)).toEqual(project(1));
+	});
+}

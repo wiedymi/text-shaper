@@ -1,3 +1,7 @@
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include <ft2build.h>
 #include FT_FREETYPE_H
 
@@ -222,10 +226,13 @@ int main(int argc, char **argv) {
 			int origin = pitch < 0 ? (rows - 1) * abs_pitch : 0;
 			unsigned int idx = 0;
 			for (unsigned int y = 0; y < rows; y++) {
-				int row = origin + (int)y * pitch;
+				const unsigned char *row = bitmap->buffer + origin + (int)y * pitch;
 				for (unsigned int x = 0; x < width; x++) {
 					if (idx > 0) printf(",");
-					printf("%u", bitmap->buffer[row + (int)x]);
+					unsigned int coverage = bitmap->pixel_mode == FT_PIXEL_MODE_MONO
+						? (row[x / 8] & (0x80u >> (x % 8)) ? 255u : 0u)
+						: row[x];
+					printf("%u", coverage);
 					idx++;
 				}
 			}

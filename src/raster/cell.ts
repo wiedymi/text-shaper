@@ -6,17 +6,14 @@
  *
  * Uses pool-based allocation with overflow detection for bounded memory.
  *
- * Storage layout: cells live in a single interleaved Int32Array with a
- * stride of 4 (x, area, cover, next). This keeps the hot decompose/sweep
- * accesses monomorphic and packs each cell's four fields into one contiguous
- * 16-byte block (good cache locality for the linked-list walk), while matching
- * FreeType's 32-bit `int` cell semantics and avoiding per-cell object
- * allocation. The `Cell` object interface is kept only for the cold
+ * Each cell starts as four consecutive Int32Array fields (x, area, cover,
+ * next). Only extreme winding counts promote the pool to Float64Array to
+ * keep integer sums exact. The `Cell` object interface is kept only for the cold
  * compatibility accessors (getCellsForRow / iterateCells / iterateRowCells)
  * which materialize objects on demand.
  */
 
-import { PIXEL_BITS } from "./fixed-point.ts";
+import { PIXEL_BITS, truncPixel } from "./fixed-point.ts";
 
 /** Default pool size - larger than FreeType's 2048 to handle big glyphs */
 const DEFAULT_POOL_SIZE = 16384;
@@ -66,7 +63,7 @@ export interface Cell {
  */
 export class CellBuffer {
 	/** Interleaved cell fields: [x, area, cover, next] per cell */
-	private cells: Int32Array;
+	private cells: Int32Array | Float64Array;
 
 	/** Pool size (cell count) */
 	private poolSize: number;
@@ -74,6 +71,7 @@ export class CellBuffer {
 	private freeIndex: number;
 	/** Per-scanline linked list heads (index into pool, nullCellIndex = empty) */
 	private ycells: Int32Array;
+	private rowCursor = new Int32Array(0);
 	/** Number of active rows in ycells for the current band */
 	private bandHeight: number = 0;
 
@@ -131,6 +129,16 @@ export class CellBuffer {
 		this.clipMinY = minY;
 		this.clipMaxX = maxX;
 		this.clipMaxY = maxY;
+		// A cached hit can now be clipped, or a cached miss can now be visible.
+		if (
+			this.currentCellIndex === this.nullCellIndex ||
+			this.currentX < minX ||
+			this.currentX >= maxX ||
+			this.currentY < minY ||
+			this.currentY >= maxY
+		) {
+			this.currentCellIndex = -1;
+		}
 	}
 
 	/**
@@ -148,8 +156,10 @@ export class CellBuffer {
 		if (this.ycells.length < height) {
 			this.ycells = new Int32Array(height);
 		}
-		this.ycells.fill(this.nullCellIndex, 0, this.bandHeight);
-		this.freeIndex = 0;
+		if (this.rowCursor.length < height) {
+			this.rowCursor = new Int32Array(height);
+		}
+		this.reset();
 	}
 
 	/**
@@ -170,6 +180,7 @@ export class CellBuffer {
 		// otherwise fall back to dynamic expansion mode.
 		if (this.bandSet) {
 			this.ycells.fill(this.nullCellIndex, 0, this.bandHeight);
+			this.rowCursor.fill(this.nullCellIndex, 0, this.bandHeight);
 		} else {
 			// Clear ycells for dynamic mode - will be initialized on first use
 			this.ycells = new Int32Array(0);
@@ -188,12 +199,11 @@ export class CellBuffer {
 
 	/**
 	 * Set current position (in subpixel coordinates).
-	 * Cold entry (tests, moveTo); the rasterizer hot path calls
-	 * setCurrentCellPixel directly to skip the shift round-trip.
+	 * The rasterizer hot path calls setCurrentCellPixel directly.
 	 * @throws PoolOverflowError if pool is exhausted
 	 */
 	setCurrentCell(x: number, y: number): void {
-		this.setCurrentCellPixel(x >> PIXEL_BITS, y >> PIXEL_BITS);
+		this.setCurrentCellPixel(truncPixel(x), truncPixel(y));
 	}
 
 	/**
@@ -248,6 +258,12 @@ export class CellBuffer {
 
 		let prevIndex = -1;
 		let cellIndex = this.ycells[rowIndex]!;
+		// Stay four pixels behind for short backward strokes. Searching
+		// from the row head for every cell is quadratic on long lines of text.
+		const cursor = this.bandSet ? this.rowCursor[rowIndex]! : nullIndex;
+		if (cursor !== nullIndex && cells[cursor * CELL_STRIDE + OFF_X]! <= px) {
+			cellIndex = cursor;
+		}
 		while (cellIndex !== nullIndex) {
 			const cx = cells[cellIndex * CELL_STRIDE + OFF_X]!;
 			if (cx === px) {
@@ -258,6 +274,7 @@ export class CellBuffer {
 				return;
 			}
 			if (cx > px) break;
+			if (this.bandSet && cx < px - 4) this.rowCursor[rowIndex] = cellIndex;
 			prevIndex = cellIndex;
 			cellIndex = cells[cellIndex * CELL_STRIDE + OFF_NEXT]!;
 		}
@@ -334,11 +351,23 @@ export class CellBuffer {
 	 * Add area and cover to current cell
 	 */
 	addArea(area: number, cover: number): void {
-		if (this.currentCellIndex >= 0) {
-			const base = this.currentCellIndex * CELL_STRIDE;
-			this.cells[base + OFF_AREA] += area;
-			this.cells[base + OFF_COVER] += cover;
+		if (
+			this.currentCellIndex < 0 ||
+			this.currentCellIndex === this.nullCellIndex
+		)
+			return;
+		const base = this.currentCellIndex * CELL_STRIDE;
+		area += this.cells[base + OFF_AREA]!;
+		cover += this.cells[base + OFF_COVER]!;
+		// Clamping a sum would lose later cancellation by reversed contours.
+		if (
+			(area !== (area | 0) || cover !== (cover | 0)) &&
+			this.cells instanceof Int32Array
+		) {
+			this.cells = new Float64Array(this.cells);
 		}
+		this.cells[base + OFF_AREA] = area;
+		this.cells[base + OFF_COVER] = cover;
 	}
 
 	/**
@@ -379,7 +408,7 @@ export class CellBuffer {
 	 */
 	getCellsForRow(y: number): Cell[] {
 		const rowIndex = y - this.bandMinY;
-		if (rowIndex < 0 || rowIndex >= this.ycells.length) {
+		if (rowIndex < 0 || rowIndex >= this.bandHeight) {
 			return [];
 		}
 
@@ -396,7 +425,7 @@ export class CellBuffer {
 	 * Iterate over all cells in scanline order within band
 	 */
 	*iterateCells(): Generator<{ y: number; cells: Cell[] }> {
-		for (let i = 0; i < this.ycells.length; i++) {
+		for (let i = 0; i < this.bandHeight; i++) {
 			const y = this.bandMinY + i;
 			let cellIndex = this.ycells[i]!;
 			if (cellIndex === this.nullCellIndex) continue;
@@ -417,7 +446,7 @@ export class CellBuffer {
 	 * Returns first cell index for each row, caller walks linked list via cells
 	 */
 	*iterateScanlines(): Generator<{ y: number; firstCellIndex: number }> {
-		for (let i = 0; i < this.ycells.length; i++) {
+		for (let i = 0; i < this.bandHeight; i++) {
 			const cellIndex = this.ycells[i]!;
 			if (cellIndex !== this.nullCellIndex) {
 				yield { y: this.bandMinY + i, firstCellIndex: cellIndex };
@@ -429,7 +458,7 @@ export class CellBuffer {
 	 * Get the interleaved cell array for direct access during sweep.
 	 * Layout per cell index i: [i*4+0]=x, [i*4+1]=area, [i*4+2]=cover, [i*4+3]=next
 	 */
-	getCells(): Int32Array {
+	getCells(): Int32Array | Float64Array {
 		return this.cells;
 	}
 
@@ -479,7 +508,7 @@ export class CellBuffer {
 	 */
 	*iterateRowCells(y: number): Generator<Cell> {
 		const rowIndex = y - this.bandMinY;
-		if (rowIndex < 0 || rowIndex >= this.ycells.length) return;
+		if (rowIndex < 0 || rowIndex >= this.bandHeight) return;
 
 		let cellIndex = this.ycells[rowIndex]!;
 		while (cellIndex !== this.nullCellIndex) {
@@ -510,15 +539,7 @@ export class CellBuffer {
  * We need to shift down to get 0-255 coverage.
  */
 export function coverageToGray(area: number): number {
-	// Area is in ONE_PIXEL * ONE_PIXEL precision
-	// Shift down to 0-255 range
-	let coverage = area >> (PIXEL_BITS * 2 - 8);
-
-	// Clamp to 0-255
-	if (coverage < 0) coverage = -coverage;
-	if (coverage > 255) coverage = 255;
-
-	return coverage;
+	return applyNonZeroRule(Math.floor(area / 2 ** (PIXEL_BITS * 2 - 8)));
 }
 
 /**

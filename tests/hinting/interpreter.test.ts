@@ -673,6 +673,43 @@ describe("TrueType Interpreter - Graphics State", () => {
 		expect(ctx.GS.deltaShift).toBe(4);
 	});
 
+	for (const shift of [-1, 7]) {
+		test(`SDS rejects shift ${shift} before DELTAP changes a point`, () => {
+			const ctx = setupContextWithPoints(1);
+			ctx.ppem = 9;
+			runBytecode(
+				new Uint8Array([
+					0xb8,
+					shift >> 8,
+					shift,
+					0x5f, // PUSHW, SDS
+					0xb2,
+					8,
+					0,
+					1,
+					0x5d, // DELTAP1, move point 0 by one step
+				]),
+				ctx,
+			);
+			expect(ctx.pts.cur[0].x).toBe(0);
+			expect(ctx.GS.deltaShift).toBe(3);
+			expect(ctx.error).toContain("SDS");
+		});
+	}
+
+	test("SDS allows one pixel and one sixty-fourth of a pixel", () => {
+		for (const shift of [0, 6]) {
+			const ctx = setupContextWithPoints(1);
+			ctx.ppem = 9;
+			runBytecode(
+				new Uint8Array([0xb0, shift, 0x5f, 0xb2, 8, 0, 1, 0x5d]),
+				ctx,
+			);
+			expect(ctx.error).toBeNull();
+			expect(ctx.pts.cur[0].x).toBe(64 / 2 ** shift);
+		}
+	});
+
 	test("FLIPON/FLIPOFF toggle auto-flip", () => {
 		const ctx1 = runBytecode(new Uint8Array([0x4d])); // FLIPON
 		expect(ctx1.GS.autoFlip).toBe(true);
@@ -872,10 +909,10 @@ describe("TrueType Interpreter - Code Ranges", () => {
 });
 
 describe("TrueType Interpreter - Error Handling", () => {
-	test("stack underflow results in negative stackTop", () => {
+	test("stack underflow stops execution before decrementing stackTop", () => {
 		const ctx = runBytecode(new Uint8Array([0x21])); // POP with empty stack
-		// POP doesn't validate, but stackTop becomes negative
-		expect(ctx.stackTop).toBe(-1);
+		expect(ctx.error).toContain("stack underflow");
+		expect(ctx.stackTop).toBe(0);
 	});
 
 	test("invalid storage index triggers error", () => {

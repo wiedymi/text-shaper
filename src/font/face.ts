@@ -3,7 +3,90 @@ import { tag } from "../types.ts";
 import type { Font } from "./font.ts";
 import { mapAxisCoordinate } from "./tables/avar.ts";
 import { normalizeAxisValue, type VariationAxis } from "./tables/fvar.ts";
+import { CompositeFlag, type Contour, glyphPointCount } from "./tables/glyf.ts";
+import { getGlyphDelta, getRawGlyphDelta } from "./tables/gvar.ts";
+import { HeadFlags } from "./tables/head.ts";
 import { getAdvanceWidthDelta, getLsbDelta } from "./tables/hvar.ts";
+
+// A composite inherits the last flagged component's phantom points, even
+// when the composite has no tuple of its own. Match the glyf depth limit.
+export function glyphWithPhantoms(font: Font, id: GlyphId) {
+	for (let depth = 0; depth <= 32; depth++) {
+		const glyph = font.getGlyph(id);
+		if (!glyph) return;
+		const component =
+			glyph.type === "composite" &&
+			glyph.components.findLast(
+				(part) => part.flags & CompositeFlag.UseMyMetrics,
+			);
+		if (!component) return { id, glyph, point: glyphPointCount(glyph) };
+		id = component.glyphId;
+	}
+}
+
+// Shared by Face and the rasterizer, which already has normalized coordinates.
+export function variationAdvanceDelta(
+	font: Font,
+	glyphId: GlyphId,
+	coords: number[],
+): number | undefined {
+	const hvar = font.hvar;
+	if (hvar) return getAdvanceWidthDelta(hvar, glyphId, coords);
+	// Without HVAR, the first two phantom points define the advance.
+	if (!coords.some(Boolean)) return;
+	const gvar = font.gvar;
+	if (!gvar) return;
+	const phantom = glyphWithPhantoms(font, glyphId);
+	if (
+		!phantom ||
+		!gvar.glyphVariationData[phantom.id]?.tupleVariationHeaders.length
+	)
+		return;
+	const { id, point: left } = phantom;
+	return Math.round(
+		getRawGlyphDelta(gvar, id, left + 1, coords).x -
+			getRawGlyphDelta(gvar, id, left, coords).x,
+	);
+}
+
+// Advance widths and heights are unsigned. Keep the signed delta until the
+// base metric is known, before kerning or any other layout adjustments.
+export function applyAdvanceDelta(
+	advance: number,
+	delta: number | undefined,
+): number {
+	return delta === undefined ? advance : Math.max(0, advance + delta);
+}
+
+export function variationLeftBearing(
+	font: Font,
+	glyphId: GlyphId,
+	coords: number[],
+	varied?: Contour[],
+): number {
+	const lsb = font.leftSideBearing(glyphId);
+	if (!coords.length) return lsb;
+	const hvar = font.hvar;
+	if (hvar?.lsbMapping) return lsb + getLsbDelta(hvar, glyphId, coords);
+	const gvar = coords.some(Boolean) ? font.gvar : null;
+	if (!gvar) return lsb;
+	const contours =
+		varied ?? font.getGlyphContoursWithVariation(glyphId, coords);
+	if (!contours?.length) return lsb;
+	let min = Infinity;
+	for (const contour of contours)
+		for (const point of contour) min = Math.min(min, point.x);
+	if (min === Infinity) return lsb;
+	const phantom = glyphWithPhantoms(font, glyphId);
+	if (!phantom) return lsb;
+	const { id, glyph, point } = phantom;
+	// The head flag fixes the default origin. The first phantom can still vary.
+	const origin =
+		font.head.flags & HeadFlags.LeftSidebearingAtX0
+			? 0
+			: (glyph.type === "empty" ? 0 : glyph.xMin) - font.leftSideBearing(id);
+	return Math.round(min) - origin - getGlyphDelta(gvar, id, point, coords).x;
+}
 
 /**
  * A Face represents a specific instance of a variable font.
@@ -28,7 +111,7 @@ export class Face {
 
 		// Initialize to default axis values
 		const fvar = font.fvar;
-		if (fvar) {
+		if (fvar?.axes.length) {
 			this._coords = new Array(fvar.axes.length).fill(0);
 
 			// Apply user variations
@@ -45,23 +128,21 @@ export class Face {
 	 */
 	setVariations(variations: Record<string, number> | Variation[]): void {
 		const fvar = this.font.fvar;
-		if (!fvar) return;
+		if (!fvar?.axes.length) return;
 
-		// Clear delta cache when variations change
-		this._advanceDeltas = null;
-
-		// Convert to map
+		// Validate all tags before publishing a new set of axis values.
+		const values = new Map(this._variations);
 		if (Array.isArray(variations)) {
 			for (let i = 0; i < variations.length; i++) {
 				const v = variations[i]!;
-				this._variations.set(v.tag, v.value);
+				values.set(v.tag, v.value);
 			}
 		} else {
 			const entries = Object.entries(variations);
 			for (let i = 0; i < entries.length; i++) {
 				const [tagStr, value] = entries[i]!;
 				const t = tag(tagStr.padEnd(4, " "));
-				this._variations.set(t, value);
+				values.set(t, value);
 			}
 		}
 
@@ -70,7 +151,7 @@ export class Face {
 		const maps = this.font.avar?.axisSegmentMaps;
 		for (let i = 0; i < fvar.axes.length; i++) {
 			const axis = fvar.axes[i]!;
-			const userValue = this._variations.get(axis.tag) ?? axis.defaultValue;
+			const userValue = values.get(axis.tag) ?? axis.defaultValue;
 			const normalized = normalizeAxisValue(
 				axis,
 				Math.round(userValue * 65536) / 65536,
@@ -81,6 +162,8 @@ export class Face {
 				fixed = Math.round(mapAxisCoordinate(map, fixed / 65536, true) * 65536);
 			this._coords[i] = ((fixed + 2) >> 2) / 16384;
 		}
+		this._variations = values;
+		this._advanceDeltas = null;
 	}
 
 	/**
@@ -113,11 +196,9 @@ export class Face {
 		const fvar = this.font.fvar;
 		if (!fvar) return null;
 
-		const value = this._variations.get(t);
-		if (value !== undefined) return value;
-
 		const axis = fvar.axes.find((a) => a.tag === t);
-		return axis?.defaultValue ?? null;
+		if (!axis) return null;
+		return this._variations.get(t) ?? axis.defaultValue;
 	}
 
 	/**
@@ -126,40 +207,22 @@ export class Face {
 	advanceWidth(glyphId: GlyphId): number {
 		const advance = this.font.advanceWidth(glyphId);
 
-		// Apply HVAR delta if variable
-		if (this._coords.length > 0 && this.font.hvar) {
-			// Check cache first
-			if (this._advanceDeltas) {
-				const cached = this._advanceDeltas.get(glyphId);
-				if (cached !== undefined) {
-					return advance + cached;
-				}
-			} else {
-				this._advanceDeltas = new Map();
-			}
-
-			// Calculate and cache delta
-			const delta = getAdvanceWidthDelta(this.font.hvar, glyphId, this._coords);
+		if (!this._coords.length) return advance;
+		let delta = this._advanceDeltas?.get(glyphId);
+		if (delta === undefined) {
+			delta = variationAdvanceDelta(this.font, glyphId, this._coords);
+			if (delta === undefined) return advance;
+			this._advanceDeltas ??= new Map();
 			this._advanceDeltas.set(glyphId, delta);
-			return advance + delta;
 		}
-
-		return advance;
+		return applyAdvanceDelta(advance, delta);
 	}
 
 	/**
 	 * Get left side bearing for a glyph, including variation deltas
 	 */
 	leftSideBearing(glyphId: GlyphId): number {
-		let lsb = this.font.leftSideBearing(glyphId);
-
-		// Apply HVAR LSB delta if variable
-		if (this._coords.length > 0 && this.font.hvar) {
-			const delta = getLsbDelta(this.font.hvar, glyphId, this._coords);
-			lsb += delta;
-		}
-
-		return lsb;
+		return variationLeftBearing(this.font, glyphId, this._coords);
 	}
 
 	// Delegate common properties to font

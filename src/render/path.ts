@@ -1,13 +1,17 @@
 import type { GlyphBuffer } from "../buffer/glyph-buffer.ts";
 import type { Font } from "../font/font.ts";
 import type { Contour, GlyphPoint } from "../font/tables/glyf.ts";
+import { scaleFUnits } from "../hinting/scale.ts";
 import type { GlyphId } from "../types.ts";
 import {
+	type BoundingBox,
+	createPointProjection,
 	type Matrix2D,
 	type Matrix3x3,
 	transformPoint2D,
-	transformPoint3x3,
+	translateOutline,
 } from "./outline-transform.ts";
+import { buildGlyphPoints26, glyphOrigin } from "./truetype.ts";
 
 /**
  * Path command types for glyph rendering
@@ -37,9 +41,15 @@ export enum OutlineFlags {
 	EvenOddFill = 1 << 0,
 	/** Outline has been hinted */
 	HighPrecision = 1 << 1,
-	/** Outline is a single stroke (not filled) */
+	/** Single-pass metadata. The regular path fill rule still applies. */
 	SinglePass = 1 << 2,
 }
+
+/** A generated stroke can have overlapping borders along a retraced side. */
+export const STROKE_OVERLAP = 1 << 3;
+
+/** Correct pixels where generated stroke borders can overlap. */
+export const STROKE_LOCAL_OVERLAP = 1 << 4;
 
 /**
  * A glyph path is a series of drawing commands
@@ -77,14 +87,6 @@ function glyphPathScaleDenominator(
 	if (mode === "em") return font.unitsPerEm;
 	if (mode === "height") return font.height || font.unitsPerEm;
 	return freeTypeRealDimension(font);
-}
-
-// FreeType's FT_MulFix: multiply an integer font coordinate by a 16.16 scale
-// and round to the nearest integer 26.6 coordinate.
-function freeTypeMulFix(value: number, scale16: number): number {
-	const product = value * scale16;
-	if (product >= 0) return Math.floor((product + 0x8000) / 0x10000);
-	return -Math.floor((-product + 0x8000) / 0x10000);
 }
 
 function midpointFloor(a: number, b: number): number {
@@ -333,7 +335,6 @@ function contourToPathQuadratic(contour: Contour): PathCommand[] {
 	// Replace modulo with conditional increment for better performance
 	let i = allOffCurve ? 0 : startIndex + 1;
 	if (i >= n) i = 0;
-	let current = startPoint;
 	let iterations = 0;
 
 	while (iterations < n) {
@@ -343,7 +344,6 @@ function contourToPathQuadratic(contour: Contour): PathCommand[] {
 		if (point.onCurve) {
 			// Line to on-curve point
 			commands.push({ type: "L", x: point.x, y: point.y });
-			current = point;
 		} else {
 			// Off-curve point - need to find the end point
 			const nextIndex = i + 1 < n ? i + 1 : 0;
@@ -373,18 +373,12 @@ function contourToPathQuadratic(contour: Contour): PathCommand[] {
 				x: endPoint.x,
 				y: endPoint.y,
 			});
-			current = endPoint;
 		}
 
 		// Replace modulo with conditional increment
 		i++;
 		if (i >= n) i = 0;
 		iterations++;
-
-		// Check if we've returned to start
-		if (current.x === startPoint.x && current.y === startPoint.y) {
-			break;
-		}
 	}
 
 	// Close the path
@@ -393,51 +387,113 @@ function contourToPathQuadratic(contour: Contour): PathCommand[] {
 	return commands;
 }
 
-/**
- * Get path commands for a glyph
- */
-// Path cache: WeakMap allows garbage collection when Font is no longer referenced
-const pathCache = new WeakMap<Font, Map<GlyphId, GlyphPath | null>>();
-const sizedPathCache = new WeakMap<Font, Map<string, GlyphPath | null>>();
+/** @internal Keep the cached font contours in their original coordinates. */
+export function getVariationContours(
+	font: Font,
+	glyphId: GlyphId,
+	axisCoords: number[],
+): Contour[] | null {
+	const contours = font.getGlyphContoursWithVariation(glyphId, axisCoords);
+	if (!contours?.length) return contours;
+	const origin = glyphOrigin(font, glyphId, axisCoords)?.x;
+	if (!origin) return contours;
+	return contours.map((contour) =>
+		contour.map((point) => ({ ...point, x: point.x - origin })),
+	);
+}
 
-/**
- * Get cached glyph path, computing and caching if not already cached
- */
+// The bearing can be edited through hmtx. Remember which glyph supplied it
+// so a cache hit only needs a metric read, even if the glyph was evicted.
+type CachedPath = {
+	path: GlyphPath | null;
+	origin: ReturnType<typeof glyphOrigin>;
+};
+// Cached paths own command arrays, which can retain raster coverage data.
+// Bound both caches across glyphs and sizes while the font stays live.
+const MAX_PATHS = 1024;
+const pathCache = new WeakMap<Font, Map<GlyphId, CachedPath>>();
+const sizedPathCache = new WeakMap<Font, Map<string, CachedPath>>();
+
+function storePath<K>(
+	cache: Map<K, CachedPath>,
+	key: K,
+	entry: CachedPath,
+): void {
+	if (cache.size >= MAX_PATHS && !cache.has(key)) {
+		const oldest = cache.keys().next();
+		if (!oldest.done) cache.delete(oldest.value);
+	}
+	cache.set(key, entry);
+}
+
+function isCurrent(font: Font, { origin }: CachedPath): boolean {
+	return !origin || font.leftSideBearing(origin.id) === origin.bearing;
+}
+
+/** Get the glyph's outline in design units relative to its origin. */
 export function getGlyphPath(font: Font, glyphId: GlyphId): GlyphPath | null {
-	// Check cache first
 	let fontCache = pathCache.get(font);
-	if (fontCache) {
-		const cached = fontCache.get(glyphId);
-		if (cached !== undefined) return cached;
-	}
-
-	// Compute path
-	const result = font.getGlyphContoursAndBounds(glyphId);
-	if (!result) {
-		// Cache null result too to avoid recomputing
-		if (!fontCache) {
-			fontCache = new Map();
-			pathCache.set(font, fontCache);
-		}
-		fontCache.set(glyphId, null);
-		return null;
-	}
-
-	const commands: PathCommand[] = [];
-	for (let i = 0; i < result.contours.length; i++) {
-		const contour = result.contours[i]!;
-		commands.push(...contourToPath(contour));
-	}
-
-	const path: GlyphPath = { commands, bounds: result.bounds };
-
-	// Cache and return
 	if (!fontCache) {
 		fontCache = new Map();
 		pathCache.set(font, fontCache);
 	}
-	fontCache.set(glyphId, path);
+	const cached = fontCache.get(glyphId);
+	if (cached && isCurrent(font, cached)) return cached.path;
+
+	const result = font.getGlyphContoursAndBounds(glyphId);
+	if (!result) {
+		storePath(fontCache, glyphId, { path: null, origin: null });
+		return null;
+	}
+
+	const commands: PathCommand[] = [];
+	for (const contour of result.contours) {
+		for (const command of contourToPath(contour)) commands.push(command);
+	}
+
+	const outline: GlyphPath = { commands, bounds: result.bounds };
+	const origin = glyphOrigin(font, glyphId);
+	const path = origin?.x ? translateOutline(outline, -origin.x, 0) : outline;
+	storePath(fontCache, glyphId, { path, origin });
 	return path;
+}
+
+// A composite needs the same component transforms and 26.6 rounding as
+// the unhinted bitmap. Rounding after flattening can change the pixel box.
+function scaledContours(
+	font: Font,
+	glyphId: GlyphId,
+	scaleFix: number,
+	origin: CachedPath["origin"],
+): Contour[] | null {
+	if (origin && font.getGlyph(glyphId)?.type === "composite") {
+		const points = buildGlyphPoints26(font, glyphId, scaleFix);
+		if (!points) return [];
+		let start = 0;
+		return points.contourEnds.map((end) => {
+			const contour: Contour = [];
+			for (let i = start; i <= end; i++) {
+				contour.push({
+					x: points.xCoords[i]! - points.left,
+					y: points.yCoords[i]!,
+					onCurve: (points.flags[i]! & 1) !== 0,
+				});
+			}
+			start = end + 1;
+			return contour;
+		});
+	}
+
+	const result = font.getGlyphContoursAndBounds(glyphId);
+	if (!result) return null;
+	const left = scaleFUnits(origin?.x ?? 0, scaleFix);
+	return result.contours.map((contour) =>
+		contour.map((point) => ({
+			...point,
+			x: scaleFUnits(point.x, scaleFix) - left,
+			y: scaleFUnits(point.y, scaleFix),
+		})),
+	);
 }
 
 /**
@@ -455,41 +511,37 @@ export function getGlyphPathAtSize(
 	mode: GlyphPathSizeMode = "em",
 ): GlyphPath | null {
 	if (!Number.isFinite(sizePx) || sizePx <= 0) return null;
-	const key = `${glyphId}|${sizePx}|${mode}`;
+	const denominator = glyphPathScaleDenominator(font, mode);
+	const scale16 = Math.round((sizePx * 64 * 0x10000) / denominator);
+	const key = `${glyphId}|${scale16}`;
 	let fontCache = sizedPathCache.get(font);
-	if (fontCache?.has(key)) return fontCache.get(key) ?? null;
-
-	const result = font.getGlyphContoursAndBounds(glyphId);
-	if (!result) {
-		if (!fontCache) {
-			fontCache = new Map();
-			sizedPathCache.set(font, fontCache);
-		}
-		fontCache.set(key, null);
+	if (!fontCache) {
+		fontCache = new Map();
+		sizedPathCache.set(font, fontCache);
+	}
+	const cached = fontCache.get(key);
+	if (cached && isCurrent(font, cached)) return cached.path;
+	const origin = glyphOrigin(font, glyphId);
+	const contours = scaledContours(font, glyphId, scale16, origin);
+	if (!contours) {
+		storePath(fontCache, key, { path: null, origin });
 		return null;
 	}
 
-	const denominator = glyphPathScaleDenominator(font, mode);
-	const scale16 = Math.round((sizePx * 64 * 0x10000) / denominator);
 	const commands: PathCommand[] = [];
 	let minX = Number.POSITIVE_INFINITY;
 	let minY = Number.POSITIVE_INFINITY;
 	let maxX = Number.NEGATIVE_INFINITY;
 	let maxY = Number.NEGATIVE_INFINITY;
-	for (let i = 0; i < result.contours.length; i++) {
-		const source = result.contours[i]!;
-		const scaled: Contour = new Array(source.length);
-		for (let j = 0; j < source.length; j++) {
-			const point = source[j]!;
-			const x26 = freeTypeMulFix(point.x, scale16);
-			const y26 = freeTypeMulFix(point.y, scale16);
-			scaled[j] = { ...point, x: x26, y: y26 };
-			if (x26 < minX) minX = x26;
-			if (x26 > maxX) maxX = x26;
-			if (y26 < minY) minY = y26;
-			if (y26 > maxY) maxY = y26;
+	for (const contour of contours) {
+		for (const { x, y } of contour) {
+			if (x < minX) minX = x;
+			if (x > maxX) maxX = x;
+			if (y < minY) minY = y;
+			if (y > maxY) maxY = y;
 		}
-		commands.push(...scaledFreeTypeContourToPath(scaled));
+		for (const command of scaledFreeTypeContourToPath(contour))
+			commands.push(command);
 	}
 	const bounds =
 		minX === Number.POSITIVE_INFINITY
@@ -501,11 +553,7 @@ export function getGlyphPathAtSize(
 					yMax: maxY / 64,
 				};
 	const path: GlyphPath = { commands, bounds };
-	if (!fontCache) {
-		fontCache = new Map();
-		sizedPathCache.set(font, fontCache);
-	}
-	fontCache.set(key, path);
+	storePath(fontCache, key, { path, origin });
 	return path;
 }
 
@@ -516,13 +564,9 @@ export function getGlyphPathAtSize(
  */
 export const SVG_SCALE = 10;
 
-// Cache for default SVG strings (flipY=true, scale=1)
-const svgCache = new WeakMap<GlyphPath, string>();
-
 /**
  * Convert path commands to SVG path data string
  * Outputs at SVG_SCALE (10x) with integer coordinates for performance
- * Caches results for default options (flipY=true, scale=1)
  */
 export function pathToSVG(
 	path: GlyphPath,
@@ -531,13 +575,15 @@ export function pathToSVG(
 	const scale = options?.scale ?? 1;
 	const flipY = options?.flipY ?? true;
 
-	// Use cache for default options
-	if (scale === 1 && flipY) {
-		const cached = svgCache.get(path);
-		if (cached) return cached;
-	}
-
 	const s = scale * SVG_SCALE;
+	if (!Number.isFinite(s) && Number.isFinite(scale)) {
+		// Apply the scale to each point before converting a finite position to SVG units.
+		const yScale = flipY ? -scale : scale;
+		return projectedPathToSVG(path, (x, y) => ({
+			x: Math.round(x * scale * SVG_SCALE),
+			y: Math.round(y * yScale * SVG_SCALE),
+		}));
+	}
 	const ys = flipY ? -s : s;
 
 	let result = "";
@@ -582,11 +628,6 @@ export function pathToSVG(
 				result += "Z";
 				break;
 		}
-	}
-
-	// Cache for default options
-	if (scale === 1 && flipY) {
-		svgCache.set(path, result);
 	}
 
 	return result;
@@ -679,46 +720,12 @@ export function glyphToSVG(
 		strokeWidth?: number;
 	},
 ): string | null {
-	const path = getGlyphPath(font, glyphId);
-	if (!path) return null;
-
-	const fontSize = options?.fontSize ?? 100;
-	const fill = options?.fill ?? "currentColor";
-	const stroke = options?.stroke;
-	const strokeWidth = options?.strokeWidth ?? 1;
-	const scale = fontSize / font.unitsPerEm;
-
-	const bounds = path.bounds;
-	if (!bounds) return null;
-
-	// Add stroke width to bounds for proper sizing
-	const strokePadding = stroke ? strokeWidth / 2 : 0;
-	const width = Math.ceil(
-		(bounds.xMax - bounds.xMin) * scale + strokePadding * 2,
+	if (!getGlyphPath(font, glyphId)?.bounds) return null;
+	return shapedTextToSVG(
+		font,
+		[{ glyphId, xOffset: 0, yOffset: 0, xAdvance: 0, yAdvance: 0 }],
+		options,
 	);
-	const height = Math.ceil(
-		(bounds.yMax - bounds.yMin) * scale + strokePadding * 2,
-	);
-	// ViewBox is scaled by SVG_SCALE to match path coordinates
-	const vbX = Math.round((bounds.xMin - strokePadding) * SVG_SCALE);
-	const vbY = Math.round((-bounds.yMax - strokePadding) * SVG_SCALE);
-	const vbW = Math.round(
-		(bounds.xMax - bounds.xMin + strokePadding * 2) * SVG_SCALE,
-	);
-	const vbH = Math.round(
-		(bounds.yMax - bounds.yMin + strokePadding * 2) * SVG_SCALE,
-	);
-	const viewBox = `${vbX} ${vbY} ${vbW} ${vbH}`;
-
-	const pathData = pathToSVG(path, { flipY: true, scale: 1 });
-
-	const strokeAttr = stroke
-		? ` stroke="${stroke}" stroke-width="${strokeWidth * SVG_SCALE}"`
-		: "";
-
-	return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${viewBox}">
-  <path d="${pathData}" fill="${fill}"${strokeAttr}/>
-</svg>`;
 }
 
 /**
@@ -730,6 +737,65 @@ export interface ShapedGlyph {
 	yOffset: number;
 	xAdvance: number;
 	yAdvance: number;
+}
+
+// Convert the design-unit sum without rounding the scale first. Fall back to
+// scaling first if the intermediate product overflows.
+function scaleDesignUnits(
+	units: number,
+	fontSize: number,
+	unitsPerEm: number,
+): number {
+	const product = units * fontSize;
+	return Number.isFinite(product)
+		? product / unitsPerEm
+		: units * (fontSize / unitsPerEm);
+}
+
+// Keep the pen in design units. For custom advances whose sum exceeds the
+// number range, keep its scaled value instead.
+type ShapedPen = number | { pixels: number };
+
+function advanceShapedPen(
+	pen: ShapedPen,
+	advance: number,
+	fontSize: number,
+	unitsPerEm: number,
+): ShapedPen {
+	if (typeof pen !== "number") {
+		pen.pixels += scaleDesignUnits(advance, fontSize, unitsPerEm);
+		return pen;
+	}
+	const units = pen + advance;
+	return Number.isFinite(units)
+		? units
+		: { pixels: shapedPenPixels(pen, advance, fontSize, unitsPerEm) };
+}
+
+function shapedPenPixels(
+	pen: ShapedPen,
+	offset: number,
+	fontSize: number,
+	unitsPerEm: number,
+): number {
+	if (typeof pen !== "number")
+		return pen.pixels + scaleDesignUnits(offset, fontSize, unitsPerEm);
+	const units = pen + offset;
+	return Number.isFinite(units)
+		? scaleDesignUnits(units, fontSize, unitsPerEm)
+		: scaleDesignUnits(pen, fontSize, unitsPerEm) +
+				scaleDesignUnits(offset, fontSize, unitsPerEm);
+}
+
+// Apply the glyph position before projection. Folding it into the matrix
+// would change the scale used to clamp the perspective divisor.
+function glyphProjection(
+	project: (x: number, y: number) => SVGPoint,
+	scale: number,
+	x: number,
+	y: number,
+) {
+	return (u: number, v: number) => project(u * scale + x, -v * scale + y);
 }
 
 export function renderShapedText(
@@ -755,57 +821,46 @@ export function renderShapedText(
 	const startX = options?.x ?? 0;
 	const startY = options?.y ?? 0;
 	const fill = options?.fill ?? "black";
-	const stroke = options?.stroke;
+	const drawFill = !isNonePaint(fill);
 	const strokeWidth = options?.strokeWidth ?? 1;
+	// Canvas ignores zero lineWidth assignments and keeps the previous pen.
+	const stroke =
+		strokeWidth > 0 && options?.stroke && !isNonePaint(options.stroke)
+			? options.stroke
+			: undefined;
 	const matrix = options?.matrix;
 	const matrix3D = options?.matrix3D;
+	const projectGlyphPoint = matrix3D && createPointProjection(matrix3D);
 
-	const scale = fontSize / font.unitsPerEm;
+	const unitsPerEm = font.unitsPerEm;
+	const scale = fontSize / unitsPerEm;
 
-	ctx.fillStyle = fill;
+	if (drawFill) ctx.fillStyle = fill;
 	if (stroke) {
 		ctx.strokeStyle = stroke;
-		ctx.lineWidth = strokeWidth * scale;
+		ctx.lineWidth = strokeWidth;
 		if (options?.lineCap) ctx.lineCap = options.lineCap;
 		if (options?.lineJoin) ctx.lineJoin = options.lineJoin;
 	}
 
-	let x = startX;
-	let y = startY;
+	let penX: ShapedPen = 0;
+	let penY: ShapedPen = 0;
 
 	for (let i = 0; i < glyphs.length; i++) {
 		const glyph = glyphs[i]!;
 		const path = getGlyphPath(font, glyph.glyphId);
 		if (path) {
+			const posX =
+				startX + shapedPenPixels(penX, glyph.xOffset, fontSize, unitsPerEm);
+			const posY =
+				startY - shapedPenPixels(penY, glyph.yOffset, fontSize, unitsPerEm);
 			ctx.beginPath();
 
-			if (matrix3D) {
-				// Build combined matrix: translate to position, scale, then apply 3D
-				const posX = x + glyph.xOffset * scale;
-				const posY = y - glyph.yOffset * scale;
-				// Create combined 3x3 matrix with scale and position baked in
-				const combined: Matrix3x3 = [
-					[
-						matrix3D[0][0] * scale,
-						matrix3D[0][1] * scale,
-						matrix3D[0][0] * posX + matrix3D[0][1] * posY + matrix3D[0][2],
-					],
-					[
-						matrix3D[1][0] * scale,
-						matrix3D[1][1] * scale,
-						matrix3D[1][0] * posX + matrix3D[1][1] * posY + matrix3D[1][2],
-					],
-					[
-						matrix3D[2][0] * scale,
-						matrix3D[2][1] * scale,
-						matrix3D[2][0] * posX + matrix3D[2][1] * posY + matrix3D[2][2],
-					],
-				];
-				pathToCanvasWithMatrix3D(ctx, path, combined);
+			if (projectGlyphPoint) {
+				const project = glyphProjection(projectGlyphPoint, scale, posX, posY);
+				projectedPathToCanvas(ctx, path, project);
 			} else if (matrix) {
 				// Build combined 2D matrix: translate to position, scale, then apply matrix
-				const posX = x + glyph.xOffset * scale;
-				const posY = y - glyph.yOffset * scale;
 				// Combined: matrix * [scale, 0, 0, scale, posX, posY]
 				const combined: Matrix2D = [
 					matrix[0] * scale,
@@ -820,18 +875,137 @@ export function renderShapedText(
 				pathToCanvas(ctx, path, {
 					scale,
 					flipY: true,
-					offsetX: x + glyph.xOffset * scale,
-					offsetY: y - glyph.yOffset * scale,
+					offsetX: posX,
+					offsetY: posY,
 				});
 			}
 
-			if (fill !== "none") ctx.fill();
+			if (drawFill) ctx.fill();
 			if (stroke) ctx.stroke();
 		}
 
-		x += glyph.xAdvance * scale;
-		y += glyph.yAdvance * scale;
+		penX = advanceShapedPen(penX, glyph.xAdvance, fontSize, unitsPerEm);
+		penY = advanceShapedPen(penY, glyph.yAdvance, fontSize, unitsPerEm);
 	}
+}
+
+type SVGPoint = { x: number; y: number };
+
+// A miter can project farther than half the stroke width. Use the endpoint
+// tangents in the same coordinate system as the serialized, transformed path.
+export function includeSVGMiters(
+	box: BoundingBox,
+	path: GlyphPath,
+	radius: number,
+	project: (x: number, y: number) => SVGPoint,
+): void {
+	let start = { x: 0, y: 0 };
+	let point = start;
+	let first: SVGPoint | undefined;
+	let prevX = 0;
+	let prevY = 0;
+	let atVertex = true;
+
+	function include(dx: number, dy: number) {
+		const d = 1 + prevX * dx + prevY * dy;
+		// SVG's default miter limit is four. Longer joins become bevels.
+		if (d < 2 / (4 * 4)) return;
+		const k = (prevX * dy > prevY * dx ? radius : -radius) / d;
+		const x = point.x + (prevY + dy) * k;
+		const y = point.y - (prevX + dx) * k;
+		box.xMin = Math.min(box.xMin, x);
+		box.yMin = Math.min(box.yMin, y);
+		box.xMax = Math.max(box.xMax, x);
+		box.yMax = Math.max(box.yMax, y);
+	}
+
+	function visit(next: SVGPoint, vertex: boolean) {
+		const x = next.x - point.x;
+		const y = next.y - point.y;
+		const length = Math.hypot(x, y);
+		if (length === 0) {
+			// Coincident controls contribute no direction.
+			atVertex ||= vertex;
+			return;
+		}
+		const dx = x / length;
+		const dy = y / length;
+		if (!first) first = { x: dx, y: dy };
+		else if (atVertex) include(dx, dy);
+		prevX = dx;
+		prevY = dy;
+		point = next;
+		atVertex = vertex;
+	}
+
+	for (const cmd of path.commands) {
+		if (cmd.type === "M") {
+			start = point = project(cmd.x, cmd.y);
+			first = undefined;
+			atVertex = true;
+		} else if (cmd.type === "Z") {
+			visit(start, true);
+			if (first) include(first.x, first.y);
+			first = undefined;
+		} else {
+			if (cmd.type === "Q" || cmd.type === "C")
+				visit(project(cmd.x1, cmd.y1), false);
+			if (cmd.type === "C") visit(project(cmd.x2, cmd.y2), false);
+			visit(project(cmd.x, cmd.y), true);
+		}
+	}
+}
+
+/** @internal Encode a value for a double-quoted SVG attribute. */
+export function escapeSVGAttribute(value: string): string {
+	// XML normalizes literal tabs and line breaks to spaces. Character
+	// references preserve them, including CSS escapes across line breaks.
+	return value
+		.replaceAll("&", "&amp;")
+		.replaceAll("<", "&lt;")
+		.replaceAll('"', "&quot;")
+		.replaceAll("\t", "&#9;")
+		.replaceAll("\n", "&#10;")
+		.replaceAll("\r", "&#13;");
+}
+
+// Match only a single paint keyword, with optional CSS whitespace or comments.
+// A comment between two identifiers does not join them into one.
+const svgPaintTrivia = /^(?:[ \t\r\n]|\/\*[\s\S]*?\*\/)*/;
+const svgPaintEscape = /\\(?:([0-9a-f]{1,6})(?:\r\n|[ \t\r\n])?|([^\r\n]))/gi;
+const svgPaintIdentifier = new RegExp(
+	`^(?:[a-z]|${svgPaintEscape.source})+`,
+	"i",
+);
+
+function paintKeyword(value: string): string | null {
+	const paint = value.replace(svgPaintTrivia, "");
+	const identifier = svgPaintIdentifier.exec(paint)?.[0];
+	if (!identifier || paint.slice(identifier.length).replace(svgPaintTrivia, ""))
+		return null;
+	return identifier
+		.replace(svgPaintEscape, (_, hex, character) => {
+			if (!hex) return character;
+			const code = Number.parseInt(hex, 16);
+			return code < 128 ? String.fromCharCode(code) : "\uFFFD";
+		})
+		.toLowerCase();
+}
+
+/** @internal Canvas uses the SVG none keyword to disable fill or stroke. */
+export function isNonePaint(value: string): boolean {
+	return paintKeyword(value) === "none";
+}
+
+/** @internal Stroke radius in output pixels. */
+export function svgStrokeRadius(
+	stroke: string | undefined,
+	width: number,
+): number {
+	if (!stroke || !width) return 0;
+	const keyword = paintKeyword(stroke);
+	// initial resets stroke to none, even when a parent specifies paint.
+	return keyword === "none" || keyword === "initial" ? 0 : width / 2;
 }
 
 /**
@@ -855,18 +1029,60 @@ export function shapedTextToSVG(
 		useNativeTransform?: boolean;
 	},
 ): string {
+	return textToSVG(font, glyphs, options);
+}
+
+function textToSVG(
+	font: Font,
+	glyphs: ShapedGlyph[],
+	options: Parameters<typeof shapedTextToSVG>[2],
+	axisCoords?: number[],
+): string {
 	const fontSize = options?.fontSize ?? 100;
-	const fill = options?.fill ?? "currentColor";
+	const fill = escapeSVGAttribute(options?.fill ?? "currentColor");
 	const stroke = options?.stroke;
 	const strokeWidth = options?.strokeWidth ?? 1;
 	const matrix = options?.matrix;
 	const matrix3D = options?.matrix3D;
-	const useNativeTransform = options?.useNativeTransform ?? false;
-	const scale = fontSize / font.unitsPerEm;
+	const projectGlyphPoint = matrix3D && createPointProjection(matrix3D);
+	const nativeMatrix: Matrix2D | undefined =
+		!matrix3D && matrix && options?.useNativeTransform
+			? [matrix[0], matrix[1], matrix[2], matrix[3], 0, 0]
+			: undefined;
+	const unitsPerEm = font.unitsPerEm;
+	const scale = fontSize / unitsPerEm;
 
+	// The matrix serializers write pixel coordinates. Direct paths use 10x units.
+	const units = matrix3D || (matrix && !nativeMatrix) ? 1 : SVG_SCALE;
+	// Native transforms would scale the pen too. A non-scaling stroke is
+	// specified in viewport pixels, independent of the matrix and viewBox.
+	const strokeUnits = nativeMatrix ? 1 : units;
+	const strokeAttr = stroke
+		? ` stroke="${escapeSVGAttribute(stroke)}" stroke-width="${strokeWidth * strokeUnits}"${nativeMatrix ? ' vector-effect="non-scaling-stroke"' : ""}${options?.lineCap ? ` stroke-linecap="${options.lineCap}"` : ""}${options?.lineJoin ? ` stroke-linejoin="${options.lineJoin}"` : ""}`
+		: "";
+
+	// A native translation shifts the viewport origin without changing its size.
+	const nativeX = nativeMatrix ? matrix![4] * units : 0;
+	const nativeY = nativeMatrix ? matrix![5] * units : 0;
+	const transformAttr =
+		nativeMatrix && matrix
+			? ` transform="${matrixToSVGTransform([matrix[0], matrix[1], matrix[2], matrix[3], nativeX, nativeY])}"`
+			: "";
+
+	const radius = svgStrokeRadius(stroke, strokeWidth) * units;
+	const miters =
+		radius && (options?.lineJoin ?? "miter") === "miter"
+			? { xMin: Infinity, yMin: Infinity, xMax: -Infinity, yMax: -Infinity }
+			: null;
+	// Match pathToSVGDirect and keep its integer coordinates when measuring.
+	// Converting each edge to pixels first can put an exact width over the next pixel.
+	const coord = (v: number, offset: number) =>
+		units === SVG_SCALE
+			? Math.round(v * (scale * SVG_SCALE) + offset * SVG_SCALE)
+			: v * scale + offset;
 	let pathsStr = "";
-	let x = 0;
-	let y = 0;
+	let penX: ShapedPen = 0;
+	let penY: ShapedPen = 0;
 	let minX = Infinity;
 	let maxX = -Infinity;
 	let minY = Infinity;
@@ -874,72 +1090,44 @@ export function shapedTextToSVG(
 
 	for (let i = 0; i < glyphs.length; i++) {
 		const glyph = glyphs[i]!;
-		const path = getGlyphPath(font, glyph.glyphId);
+		const path = axisCoords
+			? getGlyphPathWithVariation(font, glyph.glyphId, axisCoords)
+			: getGlyphPath(font, glyph.glyphId);
 		if (path?.bounds) {
-			const offsetX = x + glyph.xOffset * scale;
-			const offsetY = y - glyph.yOffset * scale;
+			const offsetX = shapedPenPixels(
+				penX,
+				glyph.xOffset,
+				fontSize,
+				unitsPerEm,
+			);
+			const offsetY = -shapedPenPixels(
+				penY,
+				glyph.yOffset,
+				fontSize,
+				unitsPerEm,
+			);
 
 			let pathStr: string;
 
-			if (matrix3D && !useNativeTransform) {
-				// Apply 3D matrix to path coordinates
-				const combined: Matrix3x3 = [
-					[
-						matrix3D[0][0] * scale,
-						matrix3D[0][1] * scale,
-						matrix3D[0][0] * offsetX +
-							matrix3D[0][1] * offsetY +
-							matrix3D[0][2],
-					],
-					[
-						matrix3D[1][0] * scale,
-						matrix3D[1][1] * scale,
-						matrix3D[1][0] * offsetX +
-							matrix3D[1][1] * offsetY +
-							matrix3D[1][2],
-					],
-					[
-						matrix3D[2][0] * scale,
-						matrix3D[2][1] * scale,
-						matrix3D[2][0] * offsetX +
-							matrix3D[2][1] * offsetY +
-							matrix3D[2][2],
-					],
-				];
-				pathStr = pathToSVGWithMatrix3D(path, combined);
-
-				// Update bounds with transformed corners
-				const b = path.bounds;
-				const corners = [
-					transformPoint3x3(
-						b.xMin * scale + offsetX,
-						-b.yMax * scale + offsetY,
-						matrix3D,
-					),
-					transformPoint3x3(
-						b.xMax * scale + offsetX,
-						-b.yMax * scale + offsetY,
-						matrix3D,
-					),
-					transformPoint3x3(
-						b.xMin * scale + offsetX,
-						-b.yMin * scale + offsetY,
-						matrix3D,
-					),
-					transformPoint3x3(
-						b.xMax * scale + offsetX,
-						-b.yMin * scale + offsetY,
-						matrix3D,
-					),
-				];
-				for (let j = 0; j < corners.length; j++) {
-					const c = corners[j]!;
-					minX = Math.min(minX, c.x);
-					maxX = Math.max(maxX, c.x);
-					minY = Math.min(minY, c.y);
-					maxY = Math.max(maxY, c.y);
-				}
-			} else if (matrix && !useNativeTransform) {
+			if (projectGlyphPoint) {
+				const project = glyphProjection(
+					projectGlyphPoint,
+					scale,
+					offsetX,
+					offsetY,
+				);
+				// Count the emitted endpoints and controls. Clamping the perspective
+				// divisor can place a vertex outside all four projected corners.
+				pathStr = projectedPathToSVG(path, (u, v) => {
+					const p = project(u, v);
+					minX = Math.min(minX, p.x);
+					maxX = Math.max(maxX, p.x);
+					minY = Math.min(minY, p.y);
+					maxY = Math.max(maxY, p.y);
+					return p;
+				});
+				if (miters) includeSVGMiters(miters, path, radius, project);
+			} else if (matrix) {
 				// Apply 2D matrix to path coordinates
 				const combined: Matrix2D = [
 					matrix[0] * scale,
@@ -949,31 +1137,26 @@ export function shapedTextToSVG(
 					matrix[0] * offsetX + matrix[2] * offsetY + matrix[4],
 					matrix[1] * offsetX + matrix[3] * offsetY + matrix[5],
 				];
-				pathStr = pathToSVGWithMatrix(path, combined);
+				pathStr = nativeMatrix
+					? pathToSVGDirect(path, scale, offsetX, offsetY)
+					: pathToSVGWithMatrix(path, combined);
+				if (miters && !nativeMatrix)
+					includeSVGMiters(miters, path, radius, (u, v) =>
+						transformPoint2D(u, -v, combined),
+					);
 
 				// Update bounds with transformed corners
 				const b = path.bounds;
+				const left = coord(b.xMin, offsetX);
+				const top = coord(-b.yMax, offsetY);
+				const right = coord(b.xMax, offsetX);
+				const bottom = coord(-b.yMin, offsetY);
+				const boundsMatrix = nativeMatrix ?? matrix;
 				const corners = [
-					transformPoint2D(
-						b.xMin * scale + offsetX,
-						-b.yMax * scale + offsetY,
-						matrix,
-					),
-					transformPoint2D(
-						b.xMax * scale + offsetX,
-						-b.yMax * scale + offsetY,
-						matrix,
-					),
-					transformPoint2D(
-						b.xMin * scale + offsetX,
-						-b.yMin * scale + offsetY,
-						matrix,
-					),
-					transformPoint2D(
-						b.xMax * scale + offsetX,
-						-b.yMin * scale + offsetY,
-						matrix,
-					),
+					transformPoint2D(left, top, boundsMatrix),
+					transformPoint2D(right, top, boundsMatrix),
+					transformPoint2D(left, bottom, boundsMatrix),
+					transformPoint2D(right, bottom, boundsMatrix),
 				];
 				for (let j = 0; j < corners.length; j++) {
 					const c = corners[j]!;
@@ -988,48 +1171,51 @@ export function shapedTextToSVG(
 
 				// Update bounds
 				const b = path.bounds;
-				minX = Math.min(minX, offsetX + b.xMin * scale);
-				maxX = Math.max(maxX, offsetX + b.xMax * scale);
-				minY = Math.min(minY, offsetY - b.yMax * scale);
-				maxY = Math.max(maxY, offsetY - b.yMin * scale);
+				minX = Math.min(minX, coord(b.xMin, offsetX));
+				maxX = Math.max(maxX, coord(b.xMax, offsetX));
+				minY = Math.min(minY, coord(-b.yMax, offsetY));
+				maxY = Math.max(maxY, coord(-b.yMin, offsetY));
 			}
 
-			if (pathsStr) pathsStr += " ";
-			pathsStr += pathStr;
+			if (miters && units === SVG_SCALE) {
+				includeSVGMiters(miters, path, radius, (u, v) => {
+					// Native transforms act on rounded direct-path coordinates.
+					const px = coord(u, offsetX);
+					const py = coord(-v, offsetY);
+					return nativeMatrix
+						? transformPoint2D(px, py, nativeMatrix)
+						: { x: px, y: py };
+				});
+			}
+
+			// Keep contours together within a glyph, but fill and stroke each
+			// glyph independently, just as Canvas does for overlapping marks.
+			if (pathStr)
+				pathsStr += `  <path d="${pathStr}" fill="${fill}"${strokeAttr}${transformAttr}/>\n`;
 		}
 
-		x += glyph.xAdvance * scale;
-		y += glyph.yAdvance * scale;
+		penX = advanceShapedPen(penX, glyph.xAdvance, fontSize, unitsPerEm);
+		penY = advanceShapedPen(penY, glyph.yAdvance, fontSize, unitsPerEm);
 	}
 
 	if (!pathsStr) {
 		return '<svg xmlns="http://www.w3.org/2000/svg"></svg>';
 	}
 
-	// Add stroke padding to bounds
-	const strokePadding = stroke ? strokeWidth / 2 : 0;
-	const width = Math.ceil(maxX - minX + strokePadding * 2);
-	const height = Math.ceil(maxY - minY + strokePadding * 2);
-	// ViewBox is scaled by SVG_SCALE to match path coordinates
-	const vbX = Math.floor((minX - strokePadding) * SVG_SCALE);
-	const vbY = Math.floor((minY - strokePadding) * SVG_SCALE);
-	const vbW = Math.ceil(width * SVG_SCALE);
-	const vbH = Math.ceil(height * SVG_SCALE);
-	const viewBox = `${vbX} ${vbY} ${vbW} ${vbH}`;
-
-	const strokeAttr = stroke
-		? ` stroke="${stroke}" stroke-width="${strokeWidth * SVG_SCALE}"${options?.lineCap ? ` stroke-linecap="${options.lineCap}"` : ""}${options?.lineJoin ? ` stroke-linejoin="${options.lineJoin}"` : ""}`
-		: "";
-
-	// Use native transform attribute if requested (only for 2D matrix)
-	const transformAttr =
-		useNativeTransform && matrix
-			? ` transform="${matrixToSVGTransform(matrix)}"`
-			: "";
+	const left = minX - radius;
+	const top = minY - radius;
+	const right = maxX + radius;
+	const bottom = maxY + radius;
+	const x0 = miters ? Math.min(left, miters.xMin) : left;
+	const y0 = miters ? Math.min(top, miters.yMin) : top;
+	const x1 = miters ? Math.max(right, miters.xMax) : right;
+	const y1 = miters ? Math.max(bottom, miters.yMax) : bottom;
+	const width = Math.ceil((x1 - x0) / units);
+	const height = Math.ceil((y1 - y0) / units);
+	const viewBox = `${x0 + nativeX} ${y0 + nativeY} ${width * units} ${height * units}`;
 
 	return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${viewBox}">
-  <path d="${pathsStr}" fill="${fill}"${strokeAttr}${transformAttr}/>
-</svg>`;
+${pathsStr}</svg>`;
 }
 
 /**
@@ -1060,13 +1246,13 @@ export function getGlyphPathWithVariation(
 	glyphId: GlyphId,
 	axisCoords: number[],
 ): GlyphPath | null {
-	const contours = font.getGlyphContoursWithVariation(glyphId, axisCoords);
+	const contours = getVariationContours(font, glyphId, axisCoords);
 	if (!contours) return null;
 
 	const commands: PathCommand[] = [];
 	for (let i = 0; i < contours.length; i++) {
 		const contour = contours[i]!;
-		commands.push(...contourToPath(contour));
+		for (const command of contourToPath(contour)) commands.push(command);
 	}
 
 	let xMin = Infinity;
@@ -1089,7 +1275,7 @@ export function getGlyphPathWithVariation(
 }
 
 /**
- * Render shaped text with variable font support
+ * Render shaped text using normalized variation coordinates in fvar axis order.
  */
 export function renderShapedTextWithVariation(
 	ctx: CanvasRenderingContext2D,
@@ -1111,39 +1297,49 @@ export function renderShapedTextWithVariation(
 	const startX = options?.x ?? 0;
 	const startY = options?.y ?? 0;
 	const fill = options?.fill ?? "black";
-	const stroke = options?.stroke;
+	const drawFill = !isNonePaint(fill);
 	const strokeWidth = options?.strokeWidth ?? 1;
+	// Canvas ignores zero lineWidth assignments and keeps the previous pen.
+	const stroke =
+		strokeWidth > 0 && options?.stroke && !isNonePaint(options.stroke)
+			? options.stroke
+			: undefined;
 
-	const scale = fontSize / font.unitsPerEm;
+	const unitsPerEm = font.unitsPerEm;
+	const scale = fontSize / unitsPerEm;
 
-	ctx.fillStyle = fill;
+	if (drawFill) ctx.fillStyle = fill;
 	if (stroke) {
 		ctx.strokeStyle = stroke;
-		ctx.lineWidth = strokeWidth * scale;
+		ctx.lineWidth = strokeWidth;
 		if (options?.lineCap) ctx.lineCap = options.lineCap;
 		if (options?.lineJoin) ctx.lineJoin = options.lineJoin;
 	}
 
-	let x = startX;
-	let y = startY;
+	let penX: ShapedPen = 0;
+	let penY: ShapedPen = 0;
 
 	for (let i = 0; i < glyphs.length; i++) {
 		const glyph = glyphs[i]!;
 		const path = getGlyphPathWithVariation(font, glyph.glyphId, axisCoords);
 		if (path) {
+			const posX =
+				startX + shapedPenPixels(penX, glyph.xOffset, fontSize, unitsPerEm);
+			const posY =
+				startY - shapedPenPixels(penY, glyph.yOffset, fontSize, unitsPerEm);
 			ctx.beginPath();
 			pathToCanvas(ctx, path, {
 				scale,
 				flipY: true,
-				offsetX: x + glyph.xOffset * scale,
-				offsetY: y - glyph.yOffset * scale,
+				offsetX: posX,
+				offsetY: posY,
 			});
-			if (fill !== "none") ctx.fill();
+			if (drawFill) ctx.fill();
 			if (stroke) ctx.stroke();
 		}
 
-		x += glyph.xAdvance * scale;
-		y += glyph.yAdvance * scale;
+		penX = advanceShapedPen(penX, glyph.xAdvance, fontSize, unitsPerEm);
+		penY = advanceShapedPen(penY, glyph.yAdvance, fontSize, unitsPerEm);
 	}
 }
 
@@ -1163,65 +1359,7 @@ export function shapedTextToSVGWithVariation(
 		lineJoin?: "miter" | "round" | "bevel";
 	},
 ): string {
-	const fontSize = options?.fontSize ?? 100;
-	const fill = options?.fill ?? "currentColor";
-	const stroke = options?.stroke;
-	const strokeWidth = options?.strokeWidth ?? 1;
-	const scale = fontSize / font.unitsPerEm;
-
-	let pathsStr = "";
-	let x = 0;
-	let y = 0;
-	let minX = Infinity;
-	let maxX = -Infinity;
-	let minY = Infinity;
-	let maxY = -Infinity;
-
-	for (let i = 0; i < glyphs.length; i++) {
-		const glyph = glyphs[i]!;
-		const path = getGlyphPathWithVariation(font, glyph.glyphId, axisCoords);
-		if (path?.bounds) {
-			const offsetX = x + glyph.xOffset * scale;
-			const offsetY = y - glyph.yOffset * scale;
-
-			// Direct SVG serialization - no intermediate array allocation
-			const pathStr = pathToSVGDirect(path, scale, offsetX, offsetY);
-			if (pathsStr) pathsStr += " ";
-			pathsStr += pathStr;
-
-			const b = path.bounds;
-			minX = Math.min(minX, offsetX + b.xMin * scale);
-			maxX = Math.max(maxX, offsetX + b.xMax * scale);
-			minY = Math.min(minY, offsetY - b.yMax * scale);
-			maxY = Math.max(maxY, offsetY - b.yMin * scale);
-		}
-
-		x += glyph.xAdvance * scale;
-		y += glyph.yAdvance * scale;
-	}
-
-	if (!pathsStr) {
-		return '<svg xmlns="http://www.w3.org/2000/svg"></svg>';
-	}
-
-	// Add stroke padding to bounds
-	const strokePadding = stroke ? strokeWidth / 2 : 0;
-	const width = Math.ceil(maxX - minX + strokePadding * 2);
-	const height = Math.ceil(maxY - minY + strokePadding * 2);
-	// ViewBox is scaled by SVG_SCALE to match path coordinates
-	const vbX = Math.floor((minX - strokePadding) * SVG_SCALE);
-	const vbY = Math.floor((minY - strokePadding) * SVG_SCALE);
-	const vbW = Math.ceil(width * SVG_SCALE);
-	const vbH = Math.ceil(height * SVG_SCALE);
-	const viewBox = `${vbX} ${vbY} ${vbW} ${vbH}`;
-
-	const strokeAttr = stroke
-		? ` stroke="${stroke}" stroke-width="${strokeWidth * SVG_SCALE}"${options?.lineCap ? ` stroke-linecap="${options.lineCap}"` : ""}${options?.lineJoin ? ` stroke-linejoin="${options.lineJoin}"` : ""}`
-		: "";
-
-	return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="${viewBox}">
-  <path d="${pathsStr}" fill="${fill}"${strokeAttr}/>
-</svg>`;
+	return textToSVG(font, glyphs, options, axisCoords);
 }
 
 /**
@@ -1232,13 +1370,21 @@ export function getTextWidth(
 	font: Font,
 	fontSize: number,
 ): number {
-	const scale = fontSize / font.unitsPerEm;
+	const unitsPerEm = font.unitsPerEm;
 	let width = 0;
 	for (let i = 0; i < glyphs.length; i++) {
 		const glyph = glyphs[i]!;
 		width += glyph.xAdvance;
 	}
-	return width * scale;
+	if (Number.isFinite(width))
+		return scaleDesignUnits(width, fontSize, unitsPerEm);
+
+	// Replay an overflowing sum with the renderer's pixel pen fallback.
+	let pen: ShapedPen = 0;
+	for (const glyph of glyphs) {
+		pen = advanceShapedPen(pen, glyph.xAdvance, fontSize, unitsPerEm);
+	}
+	return shapedPenPixels(pen, 0, fontSize, unitsPerEm);
 }
 
 /**
@@ -1376,30 +1522,39 @@ export function pathToCanvasWithMatrix3D(
 ): void {
 	const flipY = options?.flipY ?? true;
 	const ySign = flipY ? -1 : 1;
+	const project = createPointProjection(matrix);
+	projectedPathToCanvas(ctx, path, (x, y) => project(x, y * ySign));
+}
 
+/** @internal Draw endpoints and control points in their projected positions. */
+export function projectedPathToCanvas(
+	ctx: CanvasRenderingContext2D | Path2D,
+	path: GlyphPath,
+	project: (x: number, y: number) => SVGPoint,
+): void {
 	for (let i = 0; i < path.commands.length; i++) {
 		const cmd = path.commands[i]!;
 		switch (cmd.type) {
 			case "M": {
-				const p = transformPoint3x3(cmd.x, cmd.y * ySign, matrix);
+				const p = project(cmd.x, cmd.y);
 				ctx.moveTo(p.x, p.y);
 				break;
 			}
 			case "L": {
-				const p = transformPoint3x3(cmd.x, cmd.y * ySign, matrix);
+				const p = project(cmd.x, cmd.y);
 				ctx.lineTo(p.x, p.y);
 				break;
 			}
 			case "Q": {
-				const p1 = transformPoint3x3(cmd.x1, cmd.y1 * ySign, matrix);
-				const p = transformPoint3x3(cmd.x, cmd.y * ySign, matrix);
+				const p1 = project(cmd.x1, cmd.y1);
+				const p = project(cmd.x, cmd.y);
 				ctx.quadraticCurveTo(p1.x, p1.y, p.x, p.y);
 				break;
 			}
 			case "C": {
-				const p1 = transformPoint3x3(cmd.x1, cmd.y1 * ySign, matrix);
-				const p2 = transformPoint3x3(cmd.x2, cmd.y2 * ySign, matrix);
-				const p = transformPoint3x3(cmd.x, cmd.y * ySign, matrix);
+				const p1 = project(cmd.x1, cmd.y1);
+				const p2 = project(cmd.x2, cmd.y2);
+				const p = project(cmd.x, cmd.y);
 				ctx.bezierCurveTo(p1.x, p1.y, p2.x, p2.y, p.x, p.y);
 				break;
 			}
@@ -1421,6 +1576,14 @@ export function pathToSVGWithMatrix3D(
 ): string {
 	const flipY = options?.flipY ?? true;
 	const ySign = flipY ? -1 : 1;
+	const project = createPointProjection(matrix);
+	return projectedPathToSVG(path, (x, y) => project(x, y * ySign));
+}
+
+function projectedPathToSVG(
+	path: GlyphPath,
+	project: (x: number, y: number) => SVGPoint,
+): string {
 	let result = "";
 
 	for (let i = 0; i < path.commands.length; i++) {
@@ -1428,25 +1591,25 @@ export function pathToSVGWithMatrix3D(
 		if (i > 0) result += " ";
 		switch (cmd.type) {
 			case "M": {
-				const p = transformPoint3x3(cmd.x, cmd.y * ySign, matrix);
+				const p = project(cmd.x, cmd.y);
 				result += "M " + p.x + " " + p.y;
 				break;
 			}
 			case "L": {
-				const p = transformPoint3x3(cmd.x, cmd.y * ySign, matrix);
+				const p = project(cmd.x, cmd.y);
 				result += "L " + p.x + " " + p.y;
 				break;
 			}
 			case "Q": {
-				const p1 = transformPoint3x3(cmd.x1, cmd.y1 * ySign, matrix);
-				const p = transformPoint3x3(cmd.x, cmd.y * ySign, matrix);
+				const p1 = project(cmd.x1, cmd.y1);
+				const p = project(cmd.x, cmd.y);
 				result += "Q " + p1.x + " " + p1.y + " " + p.x + " " + p.y;
 				break;
 			}
 			case "C": {
-				const p1 = transformPoint3x3(cmd.x1, cmd.y1 * ySign, matrix);
-				const p2 = transformPoint3x3(cmd.x2, cmd.y2 * ySign, matrix);
-				const p = transformPoint3x3(cmd.x, cmd.y * ySign, matrix);
+				const p1 = project(cmd.x1, cmd.y1);
+				const p2 = project(cmd.x2, cmd.y2);
+				const p = project(cmd.x, cmd.y);
 				result +=
 					"C " +
 					p1.x +

@@ -55,4 +55,15 @@ for (const parse of [parseMarkBasePos, parseMarkMarkPos, parseMarkLigaturePos]) 
 		records.pop();
 		expect(array.markRecords).toHaveLength(1);
 	});
+
+	test(parse.name + " reads marks first through an inherited frozen array", () => {
+		const array = Object.freeze(marks(table()));
+		const receiver: typeof array = Object.create(array);
+		const records = receiver.markRecords;
+		expect(records).toBe(array.markRecords);
+		expect(Object.hasOwn(receiver, "markRecords")).toBe(false);
+		expect(records[0]?.markAnchor.xCoordinate).toBe(-25);
+		records[0]!.markAnchor.xCoordinate = 31;
+		expect(getMarkRecord(array, 0)?.markAnchor.xCoordinate).toBe(31);
+	});
 }

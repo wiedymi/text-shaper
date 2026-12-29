@@ -38,6 +38,7 @@ export interface KernCoverage {
 	minimum: boolean;
 	crossStream: boolean;
 	override: boolean;
+	variation?: boolean;
 }
 
 /**
@@ -47,74 +48,48 @@ export function parseKern(reader: Reader): KernTable {
 	const version = reader.uint16();
 	const subtables: KernSubtable[] = [];
 
-	if (version === 0) {
-		// Microsoft format
-		const nTables = reader.uint16();
-		for (let i = 0; i < nTables; i++) {
-			const subtable = parseKernSubtable(reader);
-			if (subtable) subtables.push(subtable);
-		}
-	} else if (version === 1) {
-		// Apple format (version is actually 0x00010000)
-		reader.skip(2); // Skip rest of version
-		const nTables = reader.uint32();
-		for (let i = 0; i < nTables; i++) {
-			const subtable = parseAppleKernSubtable(reader);
-			if (subtable) subtables.push(subtable);
-		}
-	}
+	if (version > 1) return { version, subtables };
 
+	const apple = version === 1;
+	if (apple) reader.skip(2);
+	const nTables = apple ? reader.uint32() : reader.uint16();
+	const headerSize = apple ? 8 : 6;
+	for (let i = 0; i < nTables; i++) {
+		const start = reader.offset;
+		if (!apple) reader.skip(2);
+		let length = apple ? reader.uint32() : reader.uint16();
+		const bits = reader.uint16();
+		const format = apple ? bits & 0xff : bits >>> 8;
+		// Some large, single Microsoft pair tables wrap their 16-bit length.
+		if (
+			!apple &&
+			nTables === 1 &&
+			format === 0 &&
+			reader.length - start > 0xffff
+		)
+			length = reader.length - start;
+		if (length < headerSize) throw new Error("Invalid kern subtable length");
+		const data = reader.slice(start, length);
+		data.seek(headerSize);
+		reader.seek(start + length);
+		const coverage: KernCoverage = apple
+			? {
+					horizontal: (bits & 0x8000) === 0,
+					minimum: false,
+					crossStream: (bits & 0x4000) !== 0,
+					override: false,
+					variation: (bits & 0x2000) !== 0,
+				}
+			: {
+					horizontal: (bits & 1) !== 0,
+					minimum: (bits & 2) !== 0,
+					crossStream: (bits & 4) !== 0,
+					override: (bits & 8) !== 0,
+				};
+		if (format === 0) subtables.push(parseKernFormat0(data, coverage));
+		if (format === 2) subtables.push(parseKernFormat2(data, coverage, apple));
+	}
 	return { version, subtables };
-}
-
-function parseKernSubtable(reader: Reader): KernSubtable | null {
-	const _version = reader.uint16();
-	const length = reader.uint16();
-	const coverageBits = reader.uint16();
-
-	const coverage: KernCoverage = {
-		horizontal: (coverageBits & 0x0001) !== 0,
-		minimum: (coverageBits & 0x0002) !== 0,
-		crossStream: (coverageBits & 0x0004) !== 0,
-		override: (coverageBits & 0x0008) !== 0,
-	};
-
-	const format = (coverageBits >> 8) & 0xff;
-
-	if (format === 0) {
-		return parseKernFormat0(reader, coverage);
-	} else if (format === 2) {
-		return parseKernFormat2(reader, coverage, length - 6);
-	}
-
-	// Skip unknown format
-	reader.skip(length - 6);
-	return null;
-}
-
-function parseAppleKernSubtable(reader: Reader): KernSubtable | null {
-	const length = reader.uint32();
-	const coverageBits = reader.uint16();
-	const _tupleIndex = reader.uint16();
-
-	const coverage: KernCoverage = {
-		horizontal: (coverageBits & 0x8000) === 0, // bit 15: 0=horizontal
-		minimum: false,
-		crossStream: (coverageBits & 0x4000) !== 0,
-		override: (coverageBits & 0x2000) !== 0,
-	};
-
-	const format = coverageBits & 0x00ff;
-
-	if (format === 0) {
-		return parseKernFormat0(reader, coverage);
-	} else if (format === 2) {
-		return parseKernFormat2(reader, coverage, length - 8);
-	}
-
-	// Skip unknown format
-	reader.skip(length - 8);
-	return null;
 }
 
 function parseKernFormat0(reader: Reader, coverage: KernCoverage): KernFormat0 {
@@ -137,51 +112,53 @@ function parseKernFormat0(reader: Reader, coverage: KernCoverage): KernFormat0 {
 function parseKernFormat2(
 	reader: Reader,
 	coverage: KernCoverage,
-	dataLength: number,
+	apple: boolean,
 ): KernFormat2 {
-	const startOffset = reader.offset;
 	const rowWidth = reader.uint16();
 	const leftClassOffset = reader.uint16();
 	const rightClassOffset = reader.uint16();
 	const arrayOffset = reader.uint16();
 
-	// Parse left class table
+	if (!rowWidth || rowWidth % 2) throw new Error("Invalid kern row width");
+	const end = Math.min(
+		leftClassOffset > arrayOffset ? leftClassOffset : reader.length,
+		rightClassOffset > arrayOffset ? rightClassOffset : reader.length,
+	);
+	const rowCount = Math.floor((end - arrayOffset) / rowWidth);
 	const leftClassTable = new Map<GlyphId, uint16>();
-	reader.seek(startOffset + leftClassOffset);
-	const leftFirstGlyph = reader.uint16();
-	const leftNGlyphs = reader.uint16();
-	for (let i = 0; i < leftNGlyphs; i++) {
-		const classValue = reader.uint16();
-		if (classValue !== 0) {
-			leftClassTable.set(leftFirstGlyph + i, classValue);
+	reader.seek(leftClassOffset);
+	const firstLeft = reader.uint16();
+	const offsets = reader.uint16Array(reader.uint16());
+	// OpenType describes row offsets from the array. Apple and some legacy
+	// writers include the subtable-relative array offset in the left classes.
+	const base =
+		apple || offsets.some((v) => v % rowWidth || v >= rowCount * rowWidth)
+			? arrayOffset
+			: 0;
+	let numRows = 0;
+	for (let i = 0; i < offsets.length; i++) {
+		const row = (offsets[i]! - base) / rowWidth;
+		if (row > 0 && row < rowCount && Number.isInteger(row)) {
+			// Keep the class map in the same two-byte units as the right map.
+			leftClassTable.set(firstLeft + i, row * 2);
+			numRows = Math.max(numRows, row + 1);
 		}
 	}
 
-	// Parse right class table
 	const rightClassTable = new Map<GlyphId, uint16>();
-	reader.seek(startOffset + rightClassOffset);
-	const rightFirstGlyph = reader.uint16();
-	const rightNGlyphs = reader.uint16();
-	for (let i = 0; i < rightNGlyphs; i++) {
-		const classValue = reader.uint16();
-		if (classValue !== 0) {
-			rightClassTable.set(rightFirstGlyph + i, classValue);
-		}
+	reader.seek(rightClassOffset);
+	const firstRight = reader.uint16();
+	const rightCount = reader.uint16();
+	for (let i = 0; i < rightCount; i++) {
+		const offset = reader.uint16();
+		if (offset > 0 && offset < rowWidth && !(offset & 1))
+			rightClassTable.set(firstRight + i, offset);
 	}
 
-	// Parse kerning array
-	reader.seek(startOffset + arrayOffset);
-	const numRows = rowWidth > 0 ? Math.floor(dataLength / rowWidth) : 0;
-	const numCols = rowWidth / 2;
+	reader.seek(arrayOffset);
 	const kerningValues: int16[][] = [];
-
-	for (let row = 0; row < numRows; row++) {
-		const rowValues: int16[] = [];
-		for (let col = 0; col < numCols; col++) {
-			rowValues.push(reader.int16());
-		}
-		kerningValues.push(rowValues);
-	}
+	for (let row = 0; row < numRows; row++)
+		kerningValues.push(Array.from(reader.int16Array(rowWidth / 2)));
 
 	return {
 		format: 2,
@@ -201,43 +178,26 @@ export function getKernValue(
 	left: GlyphId,
 	right: GlyphId,
 ): number {
+	if ((left & 0xffff) !== left || (right & 0xffff) !== right) return 0;
 	let total = 0;
-
-	for (let i = 0; i < kern.subtables.length; i++) {
-		const subtable = kern.subtables[i]!;
-		if (!subtable.coverage.horizontal) continue; // Only horizontal for now
-
+	for (const subtable of kern.subtables) {
+		const { coverage } = subtable;
+		if (
+			!coverage.horizontal ||
+			coverage.crossStream ||
+			coverage.minimum ||
+			coverage.variation
+		)
+			continue;
+		let value: number | undefined;
 		if (subtable.format === 0) {
-			const key = (left << 16) | right;
-			const value = subtable.pairs.get(key);
-			if (value !== undefined) {
-				if (subtable.coverage.override) {
-					total = value;
-				} else {
-					total += value;
-				}
-			}
-		} else if (subtable.format === 2) {
-			const leftClass = subtable.leftClassTable.get(left) ?? 0;
-			const rightClass = subtable.rightClassTable.get(right) ?? 0;
-
-			if (leftClass > 0 && rightClass > 0) {
-				const rowIndex = Math.floor(leftClass / 2);
-				const colIndex = Math.floor(rightClass / 2);
-				const row = subtable.kerningValues[rowIndex];
-				if (row) {
-					const value = row[colIndex];
-					if (value !== undefined) {
-						if (subtable.coverage.override) {
-							total = value;
-						} else {
-							total += value;
-						}
-					}
-				}
-			}
+			value = subtable.pairs.get((left << 16) | right);
+		} else {
+			const row = subtable.leftClassTable.get(left);
+			const col = subtable.rightClassTable.get(right);
+			if (row && col) value = subtable.kerningValues[row / 2]?.[col / 2];
 		}
+		if (value !== undefined) total = coverage.override ? value : total + value;
 	}
-
 	return total;
 }

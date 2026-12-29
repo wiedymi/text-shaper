@@ -10,17 +10,13 @@ The core shaping process flows through these stages:
 UnicodeBuffer (input text)
     ↓
 shape() function
-    ├→ Convert codepoints to glyph IDs (font.glyphId())
-    ├→ preShape() [Script-specific preprocessing]
-    │   ├→ setupArabicMasks() / setupIndicMasks() / setupUseMasks()
-    │   └→ reorderIndic() / reorderThaiLao() etc.
-    ├→ createShapePlan() [Collect GSUB/GPOS lookups]
-    ├→ applyGsub() [Substitutions: ligatures, contextual]
-    ├→ initializePositions() [Set advance widths]
-    ├→ applyGpos() [Positioning: kerning, marks]
-    │   └→ Fallback: applyFallbackKerning(), applyFallbackMarkPositioning()
-    ├→ applyMorx() [AAT if no GSUB]
-    └→ Reverse for RTL
+    ├→ Resolve script, language and direction, then get the shape plan
+    ├→ Prepare the Unicode input and map it to glyph IDs
+    ├→ Apply script-specific preprocessing and feature masks
+    ├→ Apply GSUB substitutions, or morx when GSUB is absent
+    ├→ Initialize glyph positions and advances
+    ├→ Apply selected GPOS lookups or fallback positioning
+    └→ Finalize glyph visibility and output order
     ↓
 GlyphBuffer (output glyphs + positions)
 ```
@@ -63,7 +59,8 @@ console.log(reader.uint16()); // 258
 
 ### 4. Shape Plan Caching
 
-Shape plans are computed once per font/script/language/features combination and cached for reuse.
+Cached plans account for font identity, script, language, direction, features,
+vertical mode and normalized variation coordinates.
 
 ```typescript
 import { createShapePlan } from "text-shaper";
@@ -76,9 +73,9 @@ See [Shape Plans](./shape-plan.md) for details.
 
 ### 5. Fallback Graceful Degradation
 
-When GPOS tables are unavailable, the shaper falls back to:
-- `kern` table for kerning
-- Unicode combining classes for mark positioning
+When the shape plan has no selected GPOS lookups, the shaper can use
+legacy kerning and Unicode mark placement. See the
+[fallback positioning rules](../api/shaping.md#fallback-positioning).
 
 ## Module Structure
 
@@ -227,17 +224,17 @@ Core types defined in `src/types.ts`:
 
 ```typescript
 // 4-byte OpenType tag
-type Tag = number & { __tag: true };
+type Tag = number;
 
 // Glyph identifier
-type GlyphId = number & { __glyphId: true };
+type GlyphId = number;
 
 // Glyph information
 interface GlyphInfo {
   glyphId: GlyphId;
-  cluster: number;    // Index into original text
+  cluster: number;    // Source cluster index
   mask: number;       // Feature mask
-  codepoint: number;  // Original Unicode codepoint
+  codepoint: number;  // Code point associated with this glyph after any shaping changes
 }
 
 // Glyph positioning

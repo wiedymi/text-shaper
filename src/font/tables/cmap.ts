@@ -1,5 +1,6 @@
 import type { GlyphId, uint16, uint32 } from "../../types.ts";
 import { Reader } from "../binary/reader.ts";
+import { macRomanHighBytes } from "./mac-roman.ts";
 
 /** Platform IDs */
 export enum PlatformId {
@@ -17,9 +18,12 @@ export interface EncodingRecord {
 	offset: uint32;
 }
 
+const subtableLanguage = Symbol("cmap language");
+
 /** Base interface for cmap subtables */
 interface CmapSubtableBase {
 	format: number;
+	[subtableLanguage]?: number;
 	lookup(codepoint: number): GlyphId | undefined;
 }
 
@@ -53,6 +57,12 @@ interface CmapFormat12 extends CmapSubtableBase {
 	}>;
 }
 
+/** Format 13 uses one glyph for every code point in a group. */
+interface CmapFormat13 extends CmapSubtableBase {
+	format: 13;
+	groups: CmapFormat12["groups"];
+}
+
 /** Variation selector record */
 interface VariationSelectorRecord {
 	varSelector: number;
@@ -77,6 +87,7 @@ export type CmapSubtable =
 	| CmapFormat0
 	| CmapFormat4
 	| CmapFormat12
+	| CmapFormat13
 	| CmapFormat14;
 
 /** Character to glyph index mapping table */
@@ -100,8 +111,40 @@ const preferredEncodings = new Map([
 	[0x00030001, "3-1"],
 	[0x00000003, "0-3"],
 	[0x00000006, "0-6"],
+	[0x00000002, "0-2"],
+	[0x00000001, "0-1"],
+	[0x00000000, "0-0"],
+	[0x00030000, "3-0"],
 	[0x00010000, "1-0"],
 ]);
+
+function checkWritableSubtable(owner: object, receiver: object, field: string) {
+	// Freezing an object does not disable accessor setters.
+	if (Object.isFrozen(owner) || Object.isFrozen(receiver))
+		throw new TypeError(`Frozen cmap ${field}`);
+}
+
+// Keep the original subtable available for byte lookups. Only the selected
+// Unicode view translates input, and both views share the writable arrays.
+function legacyUnicodeView(table: CmapSubtable, key: string): CmapSubtable {
+	const view: CmapSubtable = Object.create(table);
+	if (key === "3-0") {
+		// Windows Symbol fonts mirror private-use characters into the low byte.
+		view.lookup = (cp) => {
+			const glyph = table.lookup(cp);
+			if (glyph || cp < 0 || cp > 0xff || !Number.isInteger(cp)) return glyph;
+			return table.lookup(0xf000 + cp) ?? glyph;
+		};
+	} else {
+		// A Macintosh cmap records the language ID plus one. Zero is generic.
+		const chars = macRomanHighBytes((table[subtableLanguage] ?? 0) - 1);
+		const codes = new Map<number, number>();
+		for (let i = 0; i < chars.length; i++)
+			codes.set(chars.charCodeAt(i), 128 + i);
+		view.lookup = (cp) => table.lookup(cp < 128 ? cp : (codes.get(cp) ?? -1));
+	}
+	return view;
+}
 
 // Font supplies a fresh reader already bounded to the cmap directory entry.
 export function readCmap(reader: Reader): CmapTable {
@@ -147,7 +190,10 @@ export function readCmap(reader: Reader): CmapTable {
 	for (const key of preferredEncodings.values()) {
 		const subtable = subtables.get(key);
 		if (subtable && subtable.format !== 14) {
-			bestSubtable = subtable;
+			bestSubtable =
+				key === "3-0" || key === "1-0"
+					? legacyUnicodeView(subtable, key)
+					: subtable;
 			break;
 		}
 	}
@@ -181,7 +227,8 @@ function parseCmapSubtable(reader: Reader): CmapSubtable | null {
 		case 4:
 			return parseCmapFormat4(reader);
 		case 12:
-			return parseCmapFormat12(reader);
+		case 13:
+			return parseGroupedCmap(reader, format);
 		case 14:
 			return parseCmapFormat14(reader);
 		default:
@@ -194,12 +241,20 @@ function parseCmapFormat0(reader: Reader): CmapFormat0 {
 	reader.ensureRemaining(4);
 	const length = reader.uint16();
 	if (length < 262) throw new RangeError("Truncated cmap format 0");
-	const _language = reader.uint16();
-	const glyphIdArray = reader.uint8Array(256);
+	const language = reader.uint16();
+	let glyphIdArray = reader.uint8Array(256);
 
-	return {
+	const subtable: CmapFormat0 = {
 		format: 0,
-		glyphIdArray,
+		[subtableLanguage]: language,
+		// Raw byte lookups and the selected Unicode view share replacements.
+		get glyphIdArray() {
+			return glyphIdArray;
+		},
+		set glyphIdArray(value) {
+			checkWritableSubtable(subtable, this, "byte map");
+			glyphIdArray = value;
+		},
 		lookup(codepoint: number): GlyphId | undefined {
 			if (codepoint >= 0 && codepoint < 256) {
 				return glyphIdArray[codepoint];
@@ -207,6 +262,7 @@ function parseCmapFormat0(reader: Reader): CmapFormat0 {
 			return undefined;
 		},
 	};
+	return subtable;
 }
 
 // All code points share one on-demand index. The low 11 bits select a
@@ -285,11 +341,12 @@ function lookupMiss(cache: LookupCache, cp: number) {
 function parseCmapFormat4(reader: Reader): CmapFormat4 & Indexed {
 	reader.ensureRemaining(6);
 	const length = reader.uint16();
-	const _language = reader.uint16();
+	const language = reader.uint16();
 	const segCountX2 = reader.uint16();
 	if (segCountX2 & 1 || 16 + 4 * segCountX2 > length)
 		throw new RangeError("Invalid cmap format 4 segment count");
 	const segCount = segCountX2 / 2;
+	let exposedCount = segCount;
 
 	reader.skip(6); // searchRange, entrySelector, rangeShift
 
@@ -326,8 +383,19 @@ function parseCmapFormat4(reader: Reader): CmapFormat4 & Indexed {
 		if (cp > 0xffff) return undefined;
 		const table = data;
 		const packed = table instanceof DataView;
+		const count = packed ? segCount : exposedCount;
 		let low = 0;
-		let high = segCount - 1;
+		// Callers can replace the segment columns one at a time.
+		let high =
+			(packed
+				? count
+				: Math.min(
+						count,
+						table.endCodes.length,
+						table.startCodes.length,
+						table.idDeltas.length,
+						table.idRangeOffsets.length,
+					)) - 1;
 		while (low <= high) {
 			const mid = (low + high) >>> 1;
 			const pos = mid * 2;
@@ -351,7 +419,7 @@ function parseCmapFormat4(reader: Reader): CmapFormat4 & Indexed {
 				: table.idRangeOffsets[mid]!;
 			if (!offset) return (cp + delta) & 0xffff;
 			// Each offset is measured from its own word in idRangeOffsets.
-			const index = offset / 2 - (segCount - mid) + (cp - start);
+			const index = offset / 2 - (count - mid) + (cp - start);
 			if (offset & 1 || index < 0) return 0;
 			const address = glyphBase + index * 2;
 			if (packed && address + 2 > size) return 0;
@@ -364,52 +432,69 @@ function parseCmapFormat4(reader: Reader): CmapFormat4 & Indexed {
 	}
 
 	const cache = cacheLookup(search);
-	return {
+	const subtable: CmapFormat4 & Indexed = {
 		format: 4,
-		segCount,
+		[subtableLanguage]: language,
+		get segCount() {
+			return exposedCount;
+		},
+		set segCount(value) {
+			checkWritableSubtable(subtable, this, "segment count");
+			expose();
+			exposedCount = value;
+		},
 		[mapping]: cache,
 		get endCodes() {
 			return expose().endCodes;
 		},
 		set endCodes(value) {
+			checkWritableSubtable(subtable, this, "endCodes");
 			expose().endCodes = value;
 		},
 		get startCodes() {
 			return expose().startCodes;
 		},
 		set startCodes(value) {
+			checkWritableSubtable(subtable, this, "startCodes");
 			expose().startCodes = value;
 		},
 		get idDeltas() {
 			return expose().idDeltas;
 		},
 		set idDeltas(value) {
+			checkWritableSubtable(subtable, this, "idDeltas");
 			expose().idDeltas = value;
 		},
 		get idRangeOffsets() {
 			return expose().idRangeOffsets;
 		},
 		set idRangeOffsets(value) {
+			checkWritableSubtable(subtable, this, "idRangeOffsets");
 			expose().idRangeOffsets = value;
 		},
 		get glyphIdArray() {
 			return expose().glyphIdArray;
 		},
 		set glyphIdArray(value) {
+			checkWritableSubtable(subtable, this, "glyphIdArray");
 			expose().glyphIdArray = value;
 		},
 		lookup: cache.lookup,
 	};
+	return subtable;
 }
 
-function parseCmapFormat12(reader: Reader): CmapFormat12 & Indexed {
+function parseGroupedCmap(
+	reader: Reader,
+	format: 12 | 13,
+): (CmapFormat12 | CmapFormat13) & Indexed {
 	reader.ensureRemaining(14);
 	reader.skip(2); // reserved
 	const length = reader.uint32();
-	reader.skip(4); // language
+	const language = reader.uint32();
 	const count = reader.uint32();
 	if (16 + 12 * count > length)
-		throw new RangeError("Truncated cmap format 12 groups");
+		throw new RangeError(`Truncated cmap format ${format} groups`);
 
 	// Preserve the original bytes in case the caller reuses the font buffer.
 	// Search the packed groups until the public mutable array is requested.
@@ -426,20 +511,25 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 & Indexed {
 				if (!row) break;
 				if (cp < row.startCharCode) high = mid - 1;
 				else if (cp > row.endCharCode) low = mid + 1;
-				else return row.startGlyphId + cp - row.startCharCode;
+				else
+					return (
+						row.startGlyphId + (format === 13 ? 0 : cp - row.startCharCode)
+					);
 			} else {
 				const offset = mid * 12;
 				const start = data.getUint32(offset);
 				if (cp < start) high = mid - 1;
 				else if (cp > data.getUint32(offset + 4)) low = mid + 1;
-				else return data.getUint32(offset + 8) + cp - start;
+				else
+					return data.getUint32(offset + 8) + (format === 13 ? 0 : cp - start);
 			}
 		}
 		return undefined;
 	}
 	const cache = cacheLookup(search);
-	return {
-		format: 12,
+	const subtable: (CmapFormat12 | CmapFormat13) & Indexed = {
+		format,
+		[subtableLanguage]: language,
 		[mapping]: cache,
 		get groups() {
 			if (!Array.isArray(data)) {
@@ -458,11 +548,13 @@ function parseCmapFormat12(reader: Reader): CmapFormat12 & Indexed {
 			return data;
 		},
 		set groups(value) {
+			checkWritableSubtable(subtable, this, "groups");
 			cache.disable();
 			data = value;
 		},
 		lookup: cache.lookup,
 	};
+	return subtable;
 }
 
 function parseCmapFormat14(reader: Reader): CmapFormat14 {
@@ -535,7 +627,7 @@ function parseCmapFormat14(reader: Reader): CmapFormat14 {
 		});
 	}
 
-	return {
+	const subtable: CmapFormat14 = {
 		format: 14,
 		varSelectorRecords,
 		lookup(_codepoint: number): GlyphId | undefined {
@@ -546,14 +638,18 @@ function parseCmapFormat14(reader: Reader): CmapFormat14 {
 			codepoint: number,
 			variationSelector: number,
 		): GlyphId | undefined | "default" {
+			if (!Number.isInteger(codepoint) || !Number.isInteger(variationSelector))
+				return undefined;
+			// A detached lookup still reads the original subtable.
+			const records = (this ?? subtable).varSelectorRecords;
 			// Binary search for the variation selector
 			let low = 0;
-			let high = varSelectorRecords.length - 1;
+			let high = records.length - 1;
 			let record: VariationSelectorRecord | null = null;
 
 			while (low <= high) {
 				const mid = (low + high) >>> 1;
-				const rec = varSelectorRecords[mid];
+				const rec = records[mid];
 				if (!rec) break;
 
 				if (variationSelector > rec.varSelector) {
@@ -604,6 +700,7 @@ function parseCmapFormat14(reader: Reader): CmapFormat14 {
 			return undefined;
 		},
 	};
+	return subtable;
 }
 
 /** Get glyph ID for a codepoint using the best subtable */

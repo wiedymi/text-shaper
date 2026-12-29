@@ -28,9 +28,9 @@ axes?.forEach(axis => {
   console.log(`${tagToString(axis.tag)}: ${axis.minValue} - ${axis.maxValue} (default: ${axis.defaultValue})`);
 });
 
-// Example output:
+// Example output for Inter Variable:
+// opsz: 14 - 32 (default: 14)
 // wght: 100 - 900 (default: 400)
-// wdth: 75 - 125 (default: 100)
 ```
 
 Common registered axes:
@@ -197,9 +197,11 @@ function getOptimalWeight(fontSize: number): number {
   return 400;
 }
 
+const fontSizePx = 32;
+const opticalSizePt = fontSizePx * 72 / 96; // Convert CSS pixels to points
 const dynamicFace = new Face(font, {
-  wght: getOptimalWeight(72),
-  opsz: 72  // optical size matches font size
+  wght: getOptimalWeight(fontSizePx),
+  opsz: opticalSizePt
 });
 ```
 
@@ -223,7 +225,7 @@ async function animateWeight(text: string, duration: number) {
     const result = shape(face, buffer);
 
     // Render result...
-    await Bun.sleep(duration / steps);
+    if (i < steps) await Bun.sleep(duration / steps);
   }
 }
 ```

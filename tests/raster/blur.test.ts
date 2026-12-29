@@ -60,6 +60,14 @@ describe("createGaussianKernel", () => {
 });
 
 describe("gaussianBlur", () => {
+	test("keeps the pixels when sigma is too small to square", () => {
+		const bitmap = createBitmap(2, 2);
+		const original = Uint8Array.of(12, 255, 121, 0);
+		bitmap.buffer.set(original);
+
+		expect(gaussianBlur(bitmap, 1e-170).buffer).toEqual(original);
+	});
+
 	test("zero radius returns bitmap unchanged", () => {
 		const bitmap = createBitmap(10, 10, PixelMode.Gray);
 		bitmap.buffer[5 * bitmap.pitch + 5] = 255;
@@ -156,6 +164,14 @@ describe("gaussianBlur", () => {
 });
 
 describe("boxBlur", () => {
+	test("keeps spare bytes when the bitmap has no rows", () => {
+		const bitmap = createBitmap(2, 0);
+		const spare = Uint8Array.of(15, 142, 108);
+		bitmap.buffer = new Uint8Array(spare);
+
+		expect(boxBlur(bitmap, 2).buffer).toEqual(spare);
+	});
+
 	test("zero radius returns bitmap unchanged", () => {
 		const bitmap = createBitmap(10, 10, PixelMode.Gray);
 		bitmap.buffer[5 * bitmap.pitch + 5] = 255;
@@ -295,36 +311,20 @@ describe("blur quality comparison", () => {
 });
 
 describe("blur with RGBA pixel mode", () => {
-	test("gaussian blur works with RGBA", () => {
-		const bitmap = createBitmap(10, 10, PixelMode.RGBA);
-		const idx = (5 * 10 + 5) * 4;
-		bitmap.buffer[idx] = 255; // R
-		bitmap.buffer[idx + 1] = 200; // G
-		bitmap.buffer[idx + 2] = 100; // B
-		bitmap.buffer[idx + 3] = 255; // A
+	for (const blur of [gaussianBlur, boxBlur]) {
+		test(`${blur.name} spreads the alpha of one color without darkening it`, () => {
+			const bitmap = createBitmap(10, 10, PixelMode.RGBA);
+			const center = (5 * bitmap.width + 5) * 4;
+			bitmap.buffer.set([255, 200, 100, 255], center);
 
-		gaussianBlur(bitmap, 2.0);
-
-		// Values should be blurred
-		expect(bitmap.buffer[idx]).toBeLessThan(255);
-		expect(bitmap.buffer[idx + 1]).toBeLessThan(200);
-		expect(bitmap.buffer[idx + 2]).toBeLessThan(100);
-	});
-
-	test("box blur works with RGBA", () => {
-		const bitmap = createBitmap(10, 10, PixelMode.RGBA);
-		const idx = (5 * 10 + 5) * 4;
-		bitmap.buffer[idx] = 255; // R
-		bitmap.buffer[idx + 1] = 200; // G
-		bitmap.buffer[idx + 2] = 100; // B
-		bitmap.buffer[idx + 3] = 255; // A
-
-		boxBlur(bitmap, 2.0);
-
-		// Values should be blurred
-		expect(bitmap.buffer[idx]).toBeLessThan(255);
-		expect(bitmap.buffer[idx + 1]).toBeLessThan(200);
-	});
+			expect(blur(bitmap, 2)).toBe(bitmap);
+			expect(bitmap.buffer.slice(center, center + 3)).toEqual(
+				Uint8Array.of(255, 200, 100),
+			);
+			expect(bitmap.buffer[center + 3]).toBeGreaterThan(0);
+			expect(bitmap.buffer[center + 3]).toBeLessThan(255);
+		});
+	}
 });
 
 describe("performance edge cases", () => {

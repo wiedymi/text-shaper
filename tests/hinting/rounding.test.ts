@@ -18,6 +18,25 @@ import {
 	type GraphicsState,
 } from "../../src/hinting/types.ts";
 
+for (const [name, fit, distance, compensation, expected] of [
+	["grid", roundToGrid, -0x7fffffe0, 0, -0x80000000],
+	["double grid", roundToDoubleGrid, -0x7ffffff0, 0, -0x80000000],
+	["down to grid", roundDownToGrid, -0x80000000, 0, -0x80000000],
+	["up to grid", roundUpToGrid, -0x7fffffe0, 0, -0x80000000],
+	[
+		"super",
+		(x: number, c: number) => roundSuper(x, c, createDefaultGraphicsState()),
+		-0x80000000,
+		0,
+		-0x80000000,
+	],
+	["half grid", roundToHalfGrid, -0x80000000, 0, -0x80000020],
+] as const) {
+	test(`${name} mode rounds a distance at the signed integer boundary`, () => {
+		expect(fit(distance, compensation)).toBe(expected);
+	});
+}
+
 describe("TrueType Rounding - roundToGrid", () => {
 	test("rounds positive values to nearest pixel", () => {
 		expect(roundToGrid(32, 0)).toBe(64); // 0.5 -> 1.0
@@ -237,70 +256,64 @@ describe("TrueType Rounding - roundSuper", () => {
 describe("TrueType Rounding - roundSuper45", () => {
 	test("rounds positive values with 45-degree adjustment", () => {
 		const GS = createDefaultGraphicsState();
-		GS.period = 64; // 1 pixel
+		GS.period = 45; // One diagonal period
 		GS.phase = 0;
-		GS.threshold = 32;
+		GS.threshold = 22;
 
-		// period45 = Math.round((64 * 46) / 64) = 46
-		// Test that it produces some result (covering the code path)
-		expect(roundSuper45(32, 0, GS)).toBe(64);
-		expect(roundSuper45(64, 0, GS)).toBe(64);
-		expect(roundSuper45(96, 0, GS)).toBe(128);
+		expect(roundSuper45(32, 0, GS)).toBe(45);
+		expect(roundSuper45(64, 0, GS)).toBe(45);
+		expect(roundSuper45(96, 0, GS)).toBe(90);
 	});
 
 	test("rounds negative values with 45-degree adjustment", () => {
 		const GS = createDefaultGraphicsState();
-		GS.period = 64;
+		GS.period = 45;
 		GS.phase = 0;
-		GS.threshold = 32;
+		GS.threshold = 22;
 
-		expect(roundSuper45(-32, 0, GS)).toBe(-64);
-		expect(roundSuper45(-64, 0, GS)).toBe(-64);
-		expect(roundSuper45(-96, 0, GS)).toBe(-128);
+		expect(roundSuper45(-32, 0, GS)).toBe(-45);
+		expect(roundSuper45(-64, 0, GS)).toBe(-45);
+		expect(roundSuper45(-96, 0, GS)).toBe(-90);
 	});
 
 	test("applies phase offset with 45-degree adjustment", () => {
 		const GS = createDefaultGraphicsState();
-		GS.period = 64;
-		GS.phase = 16; // 0.25 pixel
-		GS.threshold = 32;
+		GS.period = 45;
+		GS.phase = 11; // Quarter period
+		GS.threshold = 22;
 
-		// With phase, the result is val + phase
-		// 64: (64 + 32 - 16 + 0) & -46 = 80 & -46; then add phase 16
-		expect(roundSuper45(64, 0, GS)).toBe(96);
-		expect(roundSuper45(-64, 0, GS)).toBe(-96);
+		expect(roundSuper45(64, 0, GS)).toBe(56);
+		expect(roundSuper45(-64, 0, GS)).toBe(-56);
 	});
 
 	test("applies threshold with 45-degree adjustment", () => {
 		const GS = createDefaultGraphicsState();
-		GS.period = 64;
+		GS.period = 45;
 		GS.phase = 0;
 		GS.threshold = 16;
 
 		expect(roundSuper45(16, 0, GS)).toBe(0);
-		expect(roundSuper45(48, 0, GS)).toBe(64);
+		expect(roundSuper45(48, 0, GS)).toBe(45);
 	});
 
 	test("applies compensation with 45-degree adjustment", () => {
 		const GS = createDefaultGraphicsState();
-		GS.period = 64;
+		GS.period = 45;
 		GS.phase = 0;
-		GS.threshold = 32;
+		GS.threshold = 22;
 
-		// 32: (32 + 32 - 0 + 16) & -46 = 80 & -46
-		expect(roundSuper45(32, 16, GS)).toBe(80);
-		expect(roundSuper45(-32, 16, GS)).toBe(-80);
+		expect(roundSuper45(32, 16, GS)).toBe(45);
+		expect(roundSuper45(-32, 16, GS)).toBe(-45);
 	});
 
 	test("works with different period values", () => {
 		const GS = createDefaultGraphicsState();
-		GS.period = 128; // 2 pixels
+		GS.period = 90; // Two diagonal periods
 		GS.phase = 0;
-		GS.threshold = 64;
+		GS.threshold = 45;
 
-		// period45 = Math.round((128 * 46) / 64) = 92
-		expect(roundSuper45(64, 0, GS)).toBe(128);
-		expect(roundSuper45(128, 0, GS)).toBe(128);
+		expect(roundSuper45(64, 0, GS)).toBe(90);
+		expect(roundSuper45(128, 0, GS)).toBe(90);
 	});
 });
 

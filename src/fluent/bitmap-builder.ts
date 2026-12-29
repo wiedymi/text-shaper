@@ -29,8 +29,7 @@ import {
 import { boxBlur, gaussianBlur } from "../raster/blur.ts";
 import {
 	adaptiveBlur,
-	cascadeBlur,
-	fastGaussianBlur,
+	cascadeBlurWithPadding,
 } from "../raster/cascade-blur.ts";
 import { createGradientBitmap, type Gradient } from "../raster/gradient.ts";
 import { bitmapToGray, bitmapToRGBA } from "../raster/rasterize.ts";
@@ -150,18 +149,25 @@ export class BitmapBuilder {
 	 * Cascade blur (fast for large radii, O(1) per pixel)
 	 */
 	cascadeBlur(radiusX: number, radiusY?: number): BitmapBuilder {
-		const blurred = cascadeBlur(
-			copyBitmap(this._bitmap),
+		const { bitmap, left, top } = cascadeBlurWithPadding(
+			this._bitmap,
 			radiusX,
 			radiusY ?? radiusX,
 		);
-		return new BitmapBuilder(blurred, this._bearingX, this._bearingY);
+		if (bitmap === this._bitmap) return this.clone();
+		return new BitmapBuilder(
+			bitmap,
+			this._bearingX - left,
+			this._bearingY + top,
+		);
 	}
 
 	/**
 	 * Adaptive blur (auto-selects best algorithm based on radius)
 	 */
 	adaptiveBlur(radiusX: number, radiusY?: number): BitmapBuilder {
+		if (Math.max(radiusX, radiusY ?? radiusX) > 3)
+			return this.cascadeBlur(radiusX, radiusY);
 		const blurred = adaptiveBlur(
 			copyBitmap(this._bitmap),
 			radiusX,
@@ -175,8 +181,7 @@ export class BitmapBuilder {
 	 * Recommended for large radii (> 3 pixels)
 	 */
 	fastBlur(radius: number): BitmapBuilder {
-		const blurred = fastGaussianBlur(copyBitmap(this._bitmap), radius);
-		return new BitmapBuilder(blurred, this._bearingX, this._bearingY);
+		return this.cascadeBlur(radius);
 	}
 
 	// === Transform Effects ===
@@ -276,7 +281,7 @@ export class BitmapBuilder {
 	 */
 	shift(dx: number, dy: number): BitmapBuilder {
 		const shifted = shiftBitmap(this._bitmap, dx, dy);
-		return new BitmapBuilder(shifted, this._bearingX + dx, this._bearingY - dy);
+		return new BitmapBuilder(shifted, this._bearingX, this._bearingY);
 	}
 
 	/**
@@ -306,8 +311,8 @@ export class BitmapBuilder {
 		right?: number,
 		bottom?: number,
 	): BitmapBuilder {
-		const l = leftOrAll;
-		const t = top ?? leftOrAll;
+		const l = Math.ceil(leftOrAll);
+		const t = Math.ceil(top ?? leftOrAll);
 		const r = right ?? leftOrAll;
 		const b = bottom ?? leftOrAll;
 		const padded = padBitmap(this._bitmap, l, t, r, b);
@@ -372,7 +377,7 @@ export class BitmapBuilder {
 	// === Compositing ===
 
 	/**
-	 * Alpha blend another bitmap onto this one at position
+	 * Add another Gray bitmap's coverage multiplied by opacity to this Gray bitmap.
 	 */
 	blend(
 		other: BitmapBuilder | Bitmap,
@@ -463,6 +468,7 @@ export class BitmapBuilder {
 	 */
 	convert(targetMode: PixelMode): BitmapBuilder {
 		const converted = convertBitmap(this._bitmap, targetMode);
+		if (converted === this._bitmap) return this.clone();
 		return new BitmapBuilder(converted, this._bearingX, this._bearingY);
 	}
 
@@ -479,7 +485,11 @@ export class BitmapBuilder {
 	 * Get grayscale array
 	 */
 	toGray(): Uint8Array {
-		return bitmapToGray(this._bitmap);
+		const pixels = bitmapToGray(this._bitmap);
+		// Buffer.slice() can alias storage owned by an adopted bitmap.
+		return pixels.buffer === this._bitmap.buffer.buffer
+			? new Uint8Array(pixels)
+			: pixels;
 	}
 
 	/**

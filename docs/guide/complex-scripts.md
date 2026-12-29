@@ -54,6 +54,10 @@ const buffer = new UnicodeBuffer()
 const result = shape(font, buffer);
 ```
 
+When the shaping plan has no active OpenType `mark` lookup, shaping can use
+Hebrew presentation glyphs available in the font. This lets older fonts render
+a letter and its marks as one glyph.
+
 ## Indic Scripts
 
 Indic scripts (Devanagari, Bengali, Tamil, Telugu, etc.) require complex reordering:
@@ -140,16 +144,24 @@ const hangul = new UnicodeBuffer()
 const result = shape(font, hangul);
 ```
 
-TextShaper normalizes Hangul syllables and applies OpenType features for proper spacing.
+TextShaper normalizes Hangul syllables and applies OpenType features for
+conjoining Jamo. If the font lacks the syllable glyph, a spelling such as
+`각` uses the same conjoining forms as `각` and `각` when the font
+has all three Jamo.
+
+## Mongolian
+
+Mongolian uses contextual joining forms. Set the script to `"mong"` for these forms.
 
 ## Universal Shaping Engine (USE)
 
 TextShaper has a Universal Shaping Engine (USE) for additional scripts. Coverage varies across scripts and fonts.
 
 - Javanese, Balinese, Sundanese
-- Tibetan, Mongolian
+- Tibetan
 - New Tai Lue, Tai Tham
 - Chakma, Sharada
+- Ahom, Dives Akuru, Dogra, Kawi, Makasar, Marchen, Nandinagari, and Tulu-Tigalari left vowels
 - And many more
 
 ```typescript
@@ -187,21 +199,32 @@ runs.forEach(run => {
 });
 
 // Output:
-// Latn: "Hello "
+// Zyyy: "Hello "
 // Arab: "مرحبا "
 // Hebr: "שלום"
 ```
 
 ## Mixed Direction Text
 
-Use `getEmbeddings` to find the level of each character. Odd levels indicate right-to-left text. Shape each directional run in logical order. Use the visual order to place the runs.
+For each paragraph, pass its base direction to `getEmbeddings`. Use the
+document direction if it is set, or use `detectDirection` to infer it from
+the paragraph. Odd levels indicate right-to-left text. To combine levels with
+the code point offsets from `getScriptRuns`, take one level per code point.
+Split by both embedding level and script, then shape each run in logical
+order. Use the UTF-16 indices from `getVisualOrder` to place the runs.
 
 ```typescript
-import { getEmbeddings, getVisualOrder } from "text-shaper";
+import { detectDirection, getEmbeddings, getVisualOrder } from "text-shaper";
 
-const text = "Hello עברית مرحبا world";
-const bidi = getEmbeddings(text);
-console.log(bidi.levels, getVisualOrder(text, bidi));
+const text = "עברית 😀 Hello مرحبا";
+const bidi = getEmbeddings(text, detectDirection(text));
+let offset = 0;
+const levels = Array.from(text, char => {
+  const level = bidi.levels[offset]!;
+  offset += char.length;
+  return level;
+});
+console.log(levels, getVisualOrder(text, bidi));
 ```
 
 ## Complex Features
@@ -231,8 +254,12 @@ Hangul: `ljmo`, `vjmo`, `tjmo`
 
 ## Practical Example: Multi-Script Document
 
+This example returns script runs in logical order for inspection. Pass a font
+that covers all the input scripts. Use the bidirectional levels above to
+determine run boundaries and display order for mixed-direction layout.
+
 ```typescript
-import { Font, UnicodeBuffer, shape, getScriptRuns, getScriptTag, getScriptDirection, Direction } from "text-shaper";
+import { Font, UnicodeBuffer, shape, getScriptRuns, getScriptDirection, Direction } from "text-shaper";
 
 async function shapeMultiScriptText(text: string, fontPath: string) {
   const font = await Font.fromFile(fontPath);
@@ -240,16 +267,14 @@ async function shapeMultiScriptText(text: string, fontPath: string) {
   const results = [];
 
   for (const run of runs) {
-    const runText = Array.from(text).slice(run.start, run.end).join("");
-
     // Determine direction based on script
     const direction = getScriptDirection(run.script) === "rtl"
       ? Direction.RTL
       : Direction.LTR;
 
     const buffer = new UnicodeBuffer()
-      .addStr(runText)
-      .setScript(getScriptTag(run.script))
+      .addStr(run.text, run.start)
+      .setScript(run.script)
       .setDirection(direction);
 
     const shaped = shape(font, buffer);
@@ -261,7 +286,7 @@ async function shapeMultiScriptText(text: string, fontPath: string) {
 
 // Usage
 const text = "Hello مرحبا नमस्ते";
-const results = await shapeMultiScriptText(text, "noto-sans.ttf");
+const results = await shapeMultiScriptText(text, "multiscript.ttf");
 ```
 
 ## Debugging Complex Shaping

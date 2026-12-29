@@ -77,7 +77,8 @@ test("single adjustments can ignore bases in text without marks", () => {
 
 test("pair positioning crosses skipped ligatures and join controls in order", () => {
 	for (const control of [0, 0x200c, 0x200d]) {
-		const { font, buffer, digest, coverage } = run([1, 2, 3, 2, 1]);
+		// A pair that positions both glyphs consumes its second glyph.
+		const { font, buffer, digest, coverage } = run([1, 2, 3, 2, 3, 2, 1]);
 		if (control) buffer.infos[1]!.codepoint = control;
 		__testing.applyPairPosLookup(
 			font,
@@ -107,9 +108,11 @@ test("pair positioning crosses skipped ligatures and join controls in order", ()
 			false,
 		);
 		expect(buffer.positions.map((p) => p.xAdvance)).toEqual([
-			-10, 0, -10, 0, 0,
+			-10, 0, 0, 0, -10, 0, 0,
 		]);
-		expect(buffer.positions.map((p) => p.xOffset)).toEqual([0, 0, 4, 0, 4]);
+		expect(buffer.positions.map((p) => p.xOffset)).toEqual([
+			0, 0, 4, 0, 0, 0, 4,
+		]);
 	}
 });
 

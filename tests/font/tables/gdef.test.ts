@@ -1086,6 +1086,9 @@ describe("gdef table - parseAttachList with mock reader", () => {
 
 		let readOffset2 = 0;
 		const reader2 = {
+			get offset() {
+				return readOffset2;
+			},
 			offset16: () => {
 				const val = view2.getUint16(readOffset2, false);
 				readOffset2 += 2;
@@ -1191,6 +1194,9 @@ describe("gdef table - parseAttachList with mock reader", () => {
 
 		let readOffset = 0;
 		const reader = {
+			get offset() {
+				return readOffset;
+			},
 			offset16: () => {
 				const val = view.getUint16(readOffset, false);
 				readOffset += 2;
@@ -1282,6 +1288,9 @@ describe("gdef table - parseAttachList with mock reader", () => {
 
 		let readOffset = 0;
 		const reader = {
+			get offset() {
+				return readOffset;
+			},
 			offset16: () => {
 				const val = view.getUint16(readOffset, false);
 				readOffset += 2;
@@ -1369,6 +1378,9 @@ describe("gdef table - parseLigCaretList with mock reader", () => {
 
 		let readOffset = 0;
 		const reader = {
+			get offset() {
+				return readOffset;
+			},
 			offset16: () => {
 				const val = view.getUint16(readOffset, false);
 				readOffset += 2;
@@ -1472,6 +1484,9 @@ describe("gdef table - parseLigCaretList with mock reader", () => {
 
 		let readOffset = 0;
 		const reader = {
+			get offset() {
+				return readOffset;
+			},
 			offset16: () => {
 				const val = view.getUint16(readOffset, false);
 				readOffset += 2;
@@ -1569,6 +1584,9 @@ describe("gdef table - parseLigCaretList with mock reader", () => {
 
 		let readOffset = 0;
 		const reader = {
+			get offset() {
+				return readOffset;
+			},
 			offset16: () => {
 				const val = view.getUint16(readOffset, false);
 				readOffset += 2;
@@ -1717,6 +1735,9 @@ describe("gdef table - parseLigCaretList with mock reader", () => {
 
 		let readOffset = 0;
 		const reader = {
+			get offset() {
+				return readOffset;
+			},
 			offset16: () => {
 				const val = view.getUint16(readOffset, false);
 				readOffset += 2;
@@ -1819,6 +1840,9 @@ describe("gdef table - parseLigCaretList with mock reader", () => {
 
 		let readOffset = 0;
 		const reader = {
+			get offset() {
+				return readOffset;
+			},
 			offset16: () => {
 				const val = view.getUint16(readOffset, false);
 				readOffset += 2;
@@ -2050,3 +2074,57 @@ describe("gdef table - null GDEF tests", () => {
 		expect(isComponent(null, 0)).toBe(false);
 	});
 });
+
+for (const state of ["frozen", "sealed"] as const) {
+	test(`${state} GDEF preserves lazy carets and attachment edits`, async () => {
+		const font = await Font.fromFile("docs/public/fonts/Recursive-Variable.ttf");
+		const table = font.gdef!;
+		if (state === "frozen") Object.freeze(table);
+		else Object.seal(table);
+
+		const attachments = new Map([[1, { pointIndices: [0] }]]);
+		const replacement = new Map();
+		const carets = table.ligCaretList!;
+		expect(carets.size).toBeGreaterThan(0);
+		if (state === "frozen") {
+			expect(() => {
+				table.attachList = attachments;
+			}).toThrow(TypeError);
+			expect(() => {
+				table.ligCaretList = replacement;
+			}).toThrow(TypeError);
+			const inherited = Object.create(table);
+			expect(() => Reflect.set(inherited, "ligCaretList", replacement)).toThrow(
+				TypeError,
+			);
+			expect(table.attachList).toBeNull();
+			expect(table.ligCaretList).toBe(carets);
+			carets.clear();
+			expect(table.ligCaretList!.size).toBe(0);
+		} else {
+			table.attachList = attachments;
+			table.ligCaretList = replacement;
+			expect(table.attachList).toBe(attachments);
+			expect(table.ligCaretList).toBe(replacement);
+		}
+	});
+}
+
+for (const key of ["attachList", "ligCaretList"] as const) {
+	test(`a derived GDEF object can replace its own ${key} only`, async () => {
+		const font = await Font.fromFile("docs/public/fonts/Recursive-Variable.ttf");
+		const table = Object.seal(font.gdef!);
+		const original = table[key];
+		const sealed = Object.seal(Object.assign(Object.create(table), { local: 0 }));
+		const editable = Object.create(table);
+		const replacement = new Map();
+
+		expect(Reflect.get(editable, key)).toBe(original);
+		expect(Reflect.set(editable, key, replacement)).toBe(true);
+		expect(Object.hasOwn(editable, key)).toBe(true);
+		expect(Reflect.get(editable, key)).toBe(replacement);
+		expect(table[key]).toBe(original);
+		expect(() => Reflect.set(sealed, key, replacement)).toThrow(TypeError);
+		expect(table[key]).toBe(original);
+	});
+}

@@ -1,38 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { expect, test } from "bun:test";
 import { Font } from "../../src/font/font.ts";
 import { transformBitmap2D } from "../../src/raster/bitmap-utils.ts";
 import { PixelMode, type Bitmap } from "../../src/raster/types.ts";
-
-function resolveFtDumpBin(): string | null {
-	const envBin = process.env.FTDUMP_BIN;
-	if (envBin && existsSync(envBin)) return envBin;
-
-	const source = "tools/freetype/ftdump.c";
-	if (!existsSync(source)) return null;
-
-	const pkg = spawnSync("pkg-config", ["--cflags", "--libs", "freetype2"], {
-		encoding: "utf8",
-	});
-	if (pkg.status !== 0) return null;
-
-	const outPath = join(tmpdir(), `text-shaper-ftdump-${process.pid}`);
-	const args = [
-		"-O2",
-		"-std=c99",
-		source,
-		...pkg.stdout.trim().split(/\s+/),
-		"-o",
-		outPath,
-	];
-	const build = spawnSync("cc", args, { encoding: "utf8" });
-	if (build.status !== 0) return null;
-
-	return outPath;
-}
+import { prepareFtDump } from "../helpers/freetype.ts";
 
 function runFtDump(
 	bin: string,
@@ -66,8 +38,8 @@ function runFtDump(
 	return parsed[0]!;
 }
 
-const ftdumpBin = resolveFtDumpBin();
-const testFn = ftdumpBin ? test : test.skip;
+const ftdump = prepareFtDump();
+const testFn = ftdump ? test : test.skip;
 
 testFn("transformBitmap2D matches FreeType bitmap transform metrics", async () => {
 	const fontPath = "tests/fonts/STIXTwoMath-Regular.otf";
@@ -88,10 +60,10 @@ testFn("transformBitmap2D matches FreeType bitmap transform metrics", async () =
 	];
 	const delta26 = { x: 12, y: -8 };
 
-	const src = runFtDump(ftdumpBin!, fontPath, size, gid, {
+	const src = runFtDump(ftdump!.path, fontPath, size, gid, {
 		flags: "nohint,pixels",
 	});
-	const transformed = runFtDump(ftdumpBin!, fontPath, size, gid, {
+	const transformed = runFtDump(ftdump!.path, fontPath, size, gid, {
 		flags: "nohint,pixels",
 		matrix,
 		delta26,

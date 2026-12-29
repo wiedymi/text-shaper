@@ -99,12 +99,15 @@ export function char(font: Font, character: string): PathBuilder | null {
 }
 
 /**
- * Create PathBuilder from a font glyph with variable font coordinates
+ * Create a PathBuilder from a glyph with normalized coordinates in fvar axis order.
  *
  * @example
  * ```typescript
- * const rgba = glyphVar(font, glyphId, [400, 100])  // weight=400, width=100
- *   ?.scale(2)
+ * import { Face, glyphVar } from "text-shaper";
+ *
+ * const face = new Face(font, { wght: 700 });
+ * const rgba = glyphVar(font, glyphId, face.normalizedCoords)
+ *   ?.scale(48 / font.unitsPerEm)
  *   .rasterizeAuto()
  *   .toRGBA();
  * ```
@@ -153,10 +156,10 @@ export function bitmap(b: Bitmap): BitmapBuilder {
  *
  * @example
  * ```typescript
- * const h = glyph(font, hGlyphId)?.translate(0, 0);
- * const i = glyph(font, iGlyphId)?.translate(100, 0);
+ * const h = glyph(font, hGlyphId);
+ * const i = glyph(font, iGlyphId)?.translate(font.advanceWidth(hGlyphId), 0);
  * if (h && i) {
- *   const combined = combine(h, i).scale(2).rasterizeAuto().toRGBA();
+ *   const combined = combine(h, i).rasterizeAuto({ scale: 48 / font.unitsPerEm }).toRGBA();
  * }
  * ```
  */

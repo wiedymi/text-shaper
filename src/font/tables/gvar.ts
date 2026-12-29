@@ -1,5 +1,6 @@
 import type { GlyphId, int16, uint16 } from "../../types.ts";
 import { Reader } from "../binary/reader.ts";
+import { calculateAxisScalar } from "./hvar.ts";
 
 /**
  * Glyph Variations table (gvar)
@@ -60,14 +61,15 @@ export function parseGvar(
 	_numGlyphs: number,
 	getGlyphPointCount?: (glyphId: GlyphId) => number,
 ): GvarTable {
+	const tableStart = reader.offset;
 	const majorVersion = reader.uint16();
 	const minorVersion = reader.uint16();
 	const axisCount = reader.uint16();
 	const sharedTupleCount = reader.uint16();
-	const sharedTuplesOffset = reader.offset32();
+	const sharedTuplesOffset = tableStart + reader.offset32();
 	const glyphCount = reader.uint16();
 	const flags = reader.uint16();
-	const glyphVariationDataArrayOffset = reader.offset32();
+	const glyphVariationDataArrayOffset = tableStart + reader.offset32();
 
 	const offsetSize = flags & 1 ? 4 : 2;
 
@@ -110,16 +112,18 @@ export function parseGvar(
 			continue;
 		}
 
-		const dataReader = reader.sliceFrom(dataStart);
-		const variationData = parseGlyphVariationData(
-			dataReader,
-			dataEnd - dataStart,
-			axisCount,
-			sharedTuples,
-			g,
-			getGlyphPointCount,
-		);
-		glyphVariationData.push(variationData);
+		const dataReader = reader.slice(dataStart, dataEnd - dataStart);
+		const headers = parseTupleStore(dataReader, 0, axisCount, sharedTuples);
+		for (const header of headers) {
+			const count =
+				header.pointNumbers?.length ??
+				(getGlyphPointCount ? getGlyphPointCount(g) + 4 : undefined);
+			if (count !== undefined) {
+				header.deltas = decodeTupleDeltas(header.serializedData, count);
+				header.serializedData = new Uint8Array(0);
+			}
+		}
+		glyphVariationData.push({ tupleVariationHeaders: headers });
 	}
 
 	return {
@@ -132,19 +136,13 @@ export function parseGvar(
 	};
 }
 
-function parseGlyphVariationData(
+// gvar offsets start at the glyph record. cvar offsets include its version.
+function parseTupleStore(
 	reader: Reader,
-	dataLength: number,
+	startOffset: number,
 	axisCount: number,
 	sharedTuples: number[][],
-	glyphId: GlyphId,
-	getGlyphPointCount?: (glyphId: GlyphId) => number,
-): GlyphVariationData {
-	if (dataLength === 0) {
-		return { tupleVariationHeaders: [] };
-	}
-
-	const startOffset = reader.offset;
+): TupleVariationHeader[] {
 	const tupleVariationCount = reader.uint16();
 	const dataOffset = reader.offset16();
 
@@ -212,7 +210,10 @@ function parseGlyphVariationData(
 	for (let i = 0; i < headerData.length; i++) {
 		const hd = headerData[i]!;
 		const hasPrivatePoints = (hd.tupleIndex & PRIVATE_POINT_NUMBERS) !== 0;
-		const tupleReader = dataReader.slice(dataReader.offset, hd.variationDataSize);
+		const tupleReader = dataReader.slice(
+			dataReader.offset,
+			hd.variationDataSize,
+		);
 		dataReader.skip(hd.variationDataSize);
 
 		let pointNumbers: number[] | null;
@@ -222,36 +223,58 @@ function parseGlyphVariationData(
 			pointNumbers = sharedPoints;
 		}
 
-		let serializedData = tupleReader.uint8Array(tupleReader.remaining);
-		let numPoints: number | null = null;
-		if (pointNumbers === null) {
-			const glyphPointCount = getGlyphPointCount?.(glyphId) ?? 0;
-			if (glyphPointCount > 0) {
-				numPoints = glyphPointCount + 4;
-			}
-		} else {
-			numPoints = pointNumbers.length;
-		}
-
-		let deltas: PointDelta[] = [];
-		if (numPoints !== null) {
-			deltas = decodeTupleDeltas(serializedData, numPoints);
-			serializedData = new Uint8Array(0);
-		}
-
 		headers.push({
 			variationDataSize: hd.variationDataSize,
 			tupleIndex: hd.tupleIndex,
 			peakTuple: hd.peakTuple,
 			intermediateStartTuple: hd.intermediateStartTuple,
 			intermediateEndTuple: hd.intermediateEndTuple,
-			serializedData,
+			serializedData: tupleReader.uint8Array(tupleReader.remaining),
 			pointNumbers,
-			deltas,
+			deltas: [],
 		});
 	}
 
-	return { tupleVariationHeaders: headers };
+	return headers;
+}
+
+/** Control value tuples have one delta stream and always embed their peak. */
+export function parseCvar(reader: Reader, axisCount: number, count: number) {
+	const start = reader.offset;
+	if (reader.uint32() !== 0x00010000) return [];
+	return parseTupleStore(reader, start, axisCount, []).map((header) => ({
+		peak: header.peakTuple,
+		start: header.intermediateStartTuple,
+		end: header.intermediateEndTuple,
+		indices: header.pointNumbers,
+		deltas: parsePackedDeltas(
+			deltaReader(header.serializedData),
+			header.pointNumbers?.length ?? count,
+		),
+	}));
+}
+
+export function applyCvar(
+	tuples: ReturnType<typeof parseCvar>,
+	coords: number[],
+	values: Int32Array,
+): void {
+	const adjustments = new Float64Array(values.length);
+	for (const { peak, start, end, indices, deltas } of tuples) {
+		if (!peak) continue;
+		const scalar = tupleScalar(peak, coords, start, end, true);
+		if (!scalar) continue;
+		for (let i = 0; i < deltas.length; i++) {
+			const index = indices?.[i] ?? i;
+			if (index < adjustments.length)
+				adjustments[index]! += deltas[i]! * scalar;
+		}
+	}
+	for (let i = 0; i < values.length; i++) {
+		// FreeType accumulates deltas in 26.6 design units, then truncates
+		// the combined value to whole font units before scaling the CVT.
+		values[i] = Math.trunc(values[i]! + Math.round(adjustments[i]! * 64) / 64);
+	}
 }
 
 /**
@@ -329,45 +352,37 @@ export function calculateTupleScalar(
 	intermediateStart: number[] | null,
 	intermediateEnd: number[] | null,
 ): number {
-	let scalar = 1.0;
+	return tupleScalar(
+		peakTuple,
+		axisCoords,
+		intermediateStart,
+		intermediateEnd,
+		false,
+	);
+}
 
+// Hinting uses a 16.16 accumulator. The public outline API keeps full precision.
+export function tupleScalar(
+	peakTuple: number[],
+	axisCoords: number[],
+	intermediateStart: number[] | null,
+	intermediateEnd: number[] | null,
+	fixed: boolean,
+): number {
+	const intermediate = !!intermediateStart && !!intermediateEnd;
+	let scalar = 1;
 	for (let i = 0; i < peakTuple.length; i++) {
 		const peak = peakTuple[i]!;
-		const coord = axisCoords[i] ?? 0;
-
-		if (peak === 0 || coord === 0) {
-			if (peak !== 0) scalar = 0;
-			continue;
-		}
-
-		if (intermediateStart && intermediateEnd) {
-			const start = intermediateStart[i];
-			const end = intermediateEnd[i];
-			if (start === undefined || end === undefined) continue;
-
-			if (coord < start || coord > end) {
-				scalar = 0;
-				break;
-			}
-
-			if (coord < peak) {
-				scalar *= (coord - start) / (peak - start);
-			} else if (coord > peak) {
-				scalar *= (end - coord) / (end - peak);
-			}
-		} else {
-			// Simple case
-			if ((peak > 0 && coord < 0) || (peak < 0 && coord > 0)) {
-				scalar = 0;
-				break;
-			}
-
-			if (Math.abs(coord) < Math.abs(peak)) {
-				scalar *= coord / peak;
-			}
-		}
+		if (peak === 0) continue;
+		// Without intermediate bounds the region runs from zero to the peak.
+		const start = intermediate ? intermediateStart[i] : Math.min(peak, 0);
+		const end = intermediate ? intermediateEnd[i] : Math.max(peak, 0);
+		if (start === undefined || end === undefined) continue;
+		const factor = calculateAxisScalar(start, peak, end, axisCoords[i] ?? 0);
+		if (factor === 0) return 0;
+		scalar *= factor;
+		if (fixed) scalar = Math.round(scalar * 65536) / 65536;
 	}
-
 	return scalar;
 }
 
@@ -375,6 +390,19 @@ export function calculateTupleScalar(
  * Get delta for a glyph point at given variation coordinates
  */
 export function getGlyphDelta(
+	gvar: GvarTable,
+	glyphId: GlyphId,
+	pointIndex: number,
+	axisCoords: number[],
+): PointDelta {
+	const delta = getRawGlyphDelta(gvar, glyphId, pointIndex, axisCoords);
+	delta.x = Math.round(delta.x);
+	delta.y = Math.round(delta.y);
+	return delta;
+}
+
+// Metrics need the distance between two points before either is rounded.
+export function getRawGlyphDelta(
 	gvar: GvarTable,
 	glyphId: GlyphId,
 	pointIndex: number,
@@ -389,10 +417,7 @@ export function getGlyphDelta(
 	for (let i = 0; i < glyphData.tupleVariationHeaders.length; i++) {
 		const header = glyphData.tupleVariationHeaders[i]!;
 		if (!header.peakTuple) continue;
-		const deltas = getTupleDeltas(
-			header,
-			header.pointNumbers === null ? pointIndex + 1 : header.pointNumbers.length,
-		);
+		const deltas = getTupleDeltas(header, header.pointNumbers?.length);
 
 		const scalar = calculateTupleScalar(
 			header.peakTuple,
@@ -405,13 +430,15 @@ export function getGlyphDelta(
 
 		// Check if point is in the variation
 		if (header.pointNumbers !== null) {
-			const pointIdx = header.pointNumbers.indexOf(pointIndex);
+			// Packed point numbers may repeat. Each matching delta contributes.
+			let pointIdx = header.pointNumbers.indexOf(pointIndex);
 			if (pointIdx < 0) continue;
-
-			const delta = deltas[pointIdx];
-			if (delta) {
-				totalX += delta.x * scalar;
-				totalY += delta.y * scalar;
+			while (header.pointNumbers[pointIdx] === pointIndex) {
+				const delta = deltas[pointIdx++];
+				if (delta) {
+					totalX += delta.x * scalar;
+					totalY += delta.y * scalar;
+				}
 			}
 		} else {
 			// All points
@@ -423,35 +450,54 @@ export function getGlyphDelta(
 		}
 	}
 
-	return { x: Math.round(totalX), y: Math.round(totalY) };
+	return { x: totalX, y: totalY };
 }
 
 export function getTupleDeltas(
 	header: TupleVariationHeader,
-	numPoints: number,
+	numPoints?: number,
 ): PointDelta[] {
 	if (header.deltas.length > 0 || header.serializedData.length === 0) {
 		return header.deltas;
 	}
 
+	if (numPoints === undefined) {
+		// Without a glyf point count, count both packed streams before splitting
+		// X and Y. The requested point need not be the last point in the tuple.
+		const data = header.serializedData;
+		let count = 0;
+		for (let pos = 0; pos < data.length; ) {
+			const run = data[pos++]!;
+			const length = (run & 0x3f) + 1;
+			count += length;
+			if (!(run & 0x80)) pos += run & 0x40 ? 2 * length : length;
+		}
+		if (count & 1 || count > 2 * (65536 + 4))
+			throw new RangeError("Invalid glyph delta count");
+		numPoints = count / 2;
+	}
 	header.deltas = decodeTupleDeltas(header.serializedData, numPoints);
 	header.serializedData = new Uint8Array(0);
 	return header.deltas;
 }
 
-function decodeTupleDeltas(
-	serializedData: Uint8Array,
-	numPoints: number,
-): PointDelta[] {
-	const deltaReader = new Reader(
+function deltaReader(serializedData: Uint8Array): Reader {
+	return new Reader(
 		new DataView(
 			serializedData.buffer,
 			serializedData.byteOffset,
 			serializedData.byteLength,
 		),
 	);
-	const xDeltas = numPoints > 0 ? parsePackedDeltas(deltaReader, numPoints) : [];
-	const yDeltas = numPoints > 0 ? parsePackedDeltas(deltaReader, numPoints) : [];
+}
+
+function decodeTupleDeltas(
+	serializedData: Uint8Array,
+	numPoints: number,
+): PointDelta[] {
+	const reader = deltaReader(serializedData);
+	const xDeltas = numPoints > 0 ? parsePackedDeltas(reader, numPoints) : [];
+	const yDeltas = numPoints > 0 ? parsePackedDeltas(reader, numPoints) : [];
 	const deltas = new Array<PointDelta>(numPoints);
 
 	for (let i = 0; i < numPoints; i++) {

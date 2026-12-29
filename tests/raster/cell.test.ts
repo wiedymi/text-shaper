@@ -45,6 +45,31 @@ describe("raster/cell", () => {
 		});
 
 		describe("setClip", () => {
+			test("checks a repeated cell again after the clip changes", () => {
+				const buffer = new CellBuffer();
+				buffer.setBandBounds(0, 1);
+				buffer.setClip(0, 0, 1, 1);
+				buffer.setCurrentCellPixel(1, 0);
+				buffer.setClip(0, 0, 2, 1);
+				buffer.setCurrentCellPixel(1, 0);
+				buffer.addArea(10, 1);
+				expect(buffer.getArea()).toBe(10);
+
+				buffer.setClip(0, 0, 1, 1);
+				buffer.setCurrentCellPixel(1, 0);
+				buffer.addArea(10, 1);
+				expect(buffer.getCellsForRow(0)[0]?.area).toBe(10);
+			});
+
+			test("clips distant subpixels before allocating any cell", () => {
+				const buffer = new CellBuffer();
+				buffer.setBandBounds(0, 1);
+				buffer.setClip(0, 0, 1, 1);
+				buffer.setCurrentCell(2 ** 32, 0);
+				buffer.setCurrentCell(0, -(2 ** 32));
+				expect(buffer.getCellCount()).toBe(0);
+			});
+
 			test("sets clipping bounds", () => {
 				const buffer = new CellBuffer();
 				buffer.setClip(0, 0, 100, 100);
@@ -67,6 +92,39 @@ describe("raster/cell", () => {
 		});
 
 		describe("setBandBounds", () => {
+			test("preserves row order and sums across backward strokes and band reuse", () => {
+				const buffer = new CellBuffer(32);
+				for (const y of [10, -5]) {
+					buffer.setBandBounds(y, y + 2);
+					for (const x of [0, 20, 40, 60, 58, 10, 40, 1]) {
+						buffer.setCurrentCellPixel(x, y);
+						buffer.addArea(1, 1);
+						buffer.setCurrentCellPixel(60 - x, y + 1);
+						buffer.addArea(2, 2);
+					}
+					expect(buffer.getCellsForRow(y).map((c) => [c.x, c.area])).toEqual([
+						[0, 1],
+						[1, 1],
+						[10, 1],
+						[20, 1],
+						[40, 2],
+						[58, 1],
+						[60, 1],
+					]);
+					expect(
+						buffer.getCellsForRow(y + 1).map((c) => [c.x, c.cover]),
+					).toEqual([
+						[0, 2],
+						[2, 2],
+						[20, 4],
+						[40, 2],
+						[50, 2],
+						[59, 2],
+						[60, 2],
+					]);
+				}
+			});
+
 			test("sets band bounds and initializes ycells", () => {
 				const buffer = new CellBuffer();
 				buffer.setBandBounds(0, 100);
@@ -503,6 +561,12 @@ describe("raster/cell", () => {
 	});
 
 	describe("coverageToGray", () => {
+		test("clamps a widened cell sum without wrapping", () => {
+			for (const area of [2 ** 32, -(2 ** 32)]) {
+				expect(coverageToGray(area)).toBe(255);
+			}
+		});
+
 		test("converts zero area to zero", () => {
 			expect(coverageToGray(0)).toBe(0);
 		});

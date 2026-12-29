@@ -31,7 +31,11 @@ async function renderSdfPreview() {
   try {
     const { renderSdf, getGlyphPath } = await import('text-shaper')
 
-    const codepoint = character.value.codePointAt(0) || 0
+    const codepoint = character.value.codePointAt(0)
+    if (codepoint === undefined) {
+      sdfInfo.value = null
+      return
+    }
     const glyphId = props.font.glyphId(codepoint)
 
     if (glyphId === 0 && codepoint !== 0) {
@@ -251,7 +255,7 @@ onMounted(() => {
     <template v-else>
       <div v-if="error" class="error">{{ error }}</div>
 
-      <div class="preview-section">
+      <div v-show="character && !error" class="preview-section">
         <label>Signed Distance Field</label>
         <div class="canvas-container">
           <canvas ref="canvas"></canvas>

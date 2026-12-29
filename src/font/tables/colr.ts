@@ -1,5 +1,6 @@
 import type { GlyphId } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
+import { parseDeltaSetIndexMap, rawVariationDelta } from "./hvar.ts";
 
 /**
  * COLR (Color) table parser
@@ -110,6 +111,7 @@ export interface PaintLinearGradient {
 	y1: number;
 	x2: number;
 	y2: number;
+	varIndexBase?: number;
 }
 
 export interface PaintRadialGradient {
@@ -121,6 +123,7 @@ export interface PaintRadialGradient {
 	x1: number;
 	y1: number;
 	radius1: number;
+	varIndexBase?: number;
 }
 
 export interface PaintSweepGradient {
@@ -130,6 +133,7 @@ export interface PaintSweepGradient {
 	centerY: number;
 	startAngle: number;
 	endAngle: number;
+	varIndexBase?: number;
 }
 
 export interface PaintGlyph {
@@ -154,6 +158,7 @@ export interface PaintTranslate {
 	paint: Paint;
 	dx: number;
 	dy: number;
+	varIndexBase?: number;
 }
 
 export interface PaintScale {
@@ -171,6 +176,7 @@ export interface PaintScale {
 	scaleY: number;
 	centerX?: number;
 	centerY?: number;
+	varIndexBase?: number;
 }
 
 export interface PaintRotate {
@@ -183,6 +189,7 @@ export interface PaintRotate {
 	angle: number;
 	centerX?: number;
 	centerY?: number;
+	varIndexBase?: number;
 }
 
 export interface PaintSkew {
@@ -196,6 +203,7 @@ export interface PaintSkew {
 	ySkewAngle: number;
 	centerX?: number;
 	centerY?: number;
+	varIndexBase?: number;
 }
 
 export interface PaintComposite {
@@ -214,6 +222,7 @@ export interface ColorStop {
 	stopOffset: number;
 	paletteIndex: number;
 	alpha: number;
+	varIndexBase?: number;
 }
 
 export enum Extend {
@@ -260,6 +269,7 @@ export interface Affine2x3 {
 	yy: number;
 	dx: number;
 	dy: number;
+	varIndexBase?: number;
 }
 
 export interface ClipRecord {
@@ -416,7 +426,9 @@ export function parseColr(reader: Reader): ColrTable {
 		// Parse DeltaSetIndexMap (for variable fonts)
 		if (varIdxMapOffset !== 0) {
 			reader.seek(startOffset + varIdxMapOffset);
-			result.varIdxMap = parseDeltaSetIndexMap(reader);
+			result.varIdxMap = parseDeltaSetIndexMap(reader).mapData.map(
+				({ outer, inner }) => outer * 65536 + inner,
+			);
 		}
 
 		// Parse ItemVariationStore (for variable fonts)
@@ -470,12 +482,13 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const x2 = reader.fword();
 			const y2 = reader.fword();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			const savedPos = reader.offset;
 			reader.seek(paintStart + colorLineOffset);
-			const colorLine = parseColorLine(reader);
+			const colorLine = parseColorLine(reader, varIndexBase !== undefined);
 			reader.seek(savedPos);
 
-			return { format, colorLine, x0, y0, x1, y1, x2, y2 };
+			return { format, varIndexBase, colorLine, x0, y0, x1, y1, x2, y2 };
 		}
 
 		case PaintFormat.RadialGradient:
@@ -488,12 +501,23 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const y1 = reader.fword();
 			const radius1 = reader.ufword();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			const savedPos = reader.offset;
 			reader.seek(paintStart + colorLineOffset);
-			const colorLine = parseColorLine(reader);
+			const colorLine = parseColorLine(reader, varIndexBase !== undefined);
 			reader.seek(savedPos);
 
-			return { format, colorLine, x0, y0, radius0, x1, y1, radius1 };
+			return {
+				format,
+				varIndexBase,
+				colorLine,
+				x0,
+				y0,
+				radius0,
+				x1,
+				y1,
+				radius1,
+			};
 		}
 
 		case PaintFormat.SweepGradient:
@@ -504,12 +528,21 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const startAngle = reader.f2dot14();
 			const endAngle = reader.f2dot14();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			const savedPos = reader.offset;
 			reader.seek(paintStart + colorLineOffset);
-			const colorLine = parseColorLine(reader);
+			const colorLine = parseColorLine(reader, varIndexBase !== undefined);
 			reader.seek(savedPos);
 
-			return { format, colorLine, centerX, centerY, startAngle, endAngle };
+			return {
+				format,
+				varIndexBase,
+				colorLine,
+				centerX,
+				centerY,
+				startAngle,
+				endAngle,
+			};
 		}
 
 		case PaintFormat.Glyph: {
@@ -544,6 +577,8 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 				dx: reader.fixed(),
 				dy: reader.fixed(),
 			};
+			if (format === PaintFormat.VarTransform)
+				transform.varIndexBase = reader.uint32();
 
 			reader.seek(paintStart + paintOffset);
 			const paint = parsePaint(reader, tableOffset);
@@ -557,10 +592,11 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const dx = reader.fword();
 			const dy = reader.fword();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			reader.seek(paintStart + paintOffset);
 			const paint = parsePaint(reader, tableOffset);
 
-			return { format, paint, dx, dy };
+			return { format, varIndexBase, paint, dx, dy };
 		}
 
 		case PaintFormat.Scale:
@@ -569,10 +605,11 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const scaleX = reader.f2dot14();
 			const scaleY = reader.f2dot14();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			reader.seek(paintStart + paintOffset);
 			const paint = parsePaint(reader, tableOffset);
 
-			return { format, paint, scaleX, scaleY };
+			return { format, varIndexBase, paint, scaleX, scaleY };
 		}
 
 		case PaintFormat.ScaleAroundCenter:
@@ -583,10 +620,11 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const centerX = reader.fword();
 			const centerY = reader.fword();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			reader.seek(paintStart + paintOffset);
 			const paint = parsePaint(reader, tableOffset);
 
-			return { format, paint, scaleX, scaleY, centerX, centerY };
+			return { format, varIndexBase, paint, scaleX, scaleY, centerX, centerY };
 		}
 
 		case PaintFormat.ScaleUniform:
@@ -594,10 +632,11 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const paintOffset = reader.uint24();
 			const scale = reader.f2dot14();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			reader.seek(paintStart + paintOffset);
 			const paint = parsePaint(reader, tableOffset);
 
-			return { format, paint, scaleX: scale, scaleY: scale };
+			return { format, varIndexBase, paint, scaleX: scale, scaleY: scale };
 		}
 
 		case PaintFormat.ScaleUniformAroundCenter:
@@ -607,10 +646,19 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const centerX = reader.fword();
 			const centerY = reader.fword();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			reader.seek(paintStart + paintOffset);
 			const paint = parsePaint(reader, tableOffset);
 
-			return { format, paint, scaleX: scale, scaleY: scale, centerX, centerY };
+			return {
+				format,
+				varIndexBase,
+				paint,
+				scaleX: scale,
+				scaleY: scale,
+				centerX,
+				centerY,
+			};
 		}
 
 		case PaintFormat.Rotate:
@@ -618,10 +666,11 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const paintOffset = reader.uint24();
 			const angle = reader.f2dot14();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			reader.seek(paintStart + paintOffset);
 			const paint = parsePaint(reader, tableOffset);
 
-			return { format, paint, angle };
+			return { format, varIndexBase, paint, angle };
 		}
 
 		case PaintFormat.RotateAroundCenter:
@@ -631,10 +680,11 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const centerX = reader.fword();
 			const centerY = reader.fword();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			reader.seek(paintStart + paintOffset);
 			const paint = parsePaint(reader, tableOffset);
 
-			return { format, paint, angle, centerX, centerY };
+			return { format, varIndexBase, paint, angle, centerX, centerY };
 		}
 
 		case PaintFormat.Skew:
@@ -643,10 +693,11 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const xSkewAngle = reader.f2dot14();
 			const ySkewAngle = reader.f2dot14();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			reader.seek(paintStart + paintOffset);
 			const paint = parsePaint(reader, tableOffset);
 
-			return { format, paint, xSkewAngle, ySkewAngle };
+			return { format, varIndexBase, paint, xSkewAngle, ySkewAngle };
 		}
 
 		case PaintFormat.SkewAroundCenter:
@@ -657,10 +708,19 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 			const centerX = reader.fword();
 			const centerY = reader.fword();
 
+			const varIndexBase = format & 1 ? reader.uint32() : undefined;
 			reader.seek(paintStart + paintOffset);
 			const paint = parsePaint(reader, tableOffset);
 
-			return { format, paint, xSkewAngle, ySkewAngle, centerX, centerY };
+			return {
+				format,
+				varIndexBase,
+				paint,
+				xSkewAngle,
+				ySkewAngle,
+				centerX,
+				centerY,
+			};
 		}
 
 		case PaintFormat.Composite: {
@@ -685,7 +745,7 @@ function parsePaint(reader: Reader, tableOffset: number): Paint {
 /**
  * Parse ColorLine structure
  */
-function parseColorLine(reader: Reader): ColorLine {
+function parseColorLine(reader: Reader, variable: boolean): ColorLine {
 	const extend = reader.uint8() as Extend;
 	const numStops = reader.uint16();
 	const colorStops: ColorStop[] = [];
@@ -695,6 +755,7 @@ function parseColorLine(reader: Reader): ColorLine {
 			stopOffset: reader.f2dot14(),
 			paletteIndex: reader.uint16(),
 			alpha: reader.f2dot14(),
+			varIndexBase: variable ? reader.uint32() : undefined,
 		});
 	}
 
@@ -703,7 +764,7 @@ function parseColorLine(reader: Reader): ColorLine {
 
 /**
  * Parse ClipList structure
- * Offset to ClipBox is relative to start of ClipRecord (startGlyphId field)
+ * ClipBox offsets are relative to the start of the ClipList.
  */
 function parseClipList(reader: Reader, _tableOffset: number): ClipRecord[] {
 	const clipListStart = reader.offset;
@@ -814,35 +875,6 @@ export function hasColorGlyph(colr: ColrTable, glyphId: GlyphId): boolean {
 }
 
 /**
- * Parse DeltaSetIndexMap (used by variable fonts)
- */
-function parseDeltaSetIndexMap(reader: Reader): number[] {
-	const format = reader.uint8();
-	const entryFormat = reader.uint8();
-	const mapCount = format === 0 ? reader.uint16() : reader.uint32();
-
-	const innerBits = (entryFormat & 0x0f) + 1;
-	const outerBits = ((entryFormat >> 4) & 0x0f) + 1;
-	const entrySize = Math.ceil((innerBits + outerBits) / 8);
-
-	const result: number[] = [];
-	for (let i = 0; i < mapCount; i++) {
-		let entry = 0;
-		for (let b = 0; b < entrySize; b++) {
-			entry = (entry << 8) | reader.uint8();
-		}
-		// Pack outer and inner indices into a single number
-		// Format: (outer << 16) | inner
-		const innerMask = (1 << innerBits) - 1;
-		const inner = entry & innerMask;
-		const outer = entry >> innerBits;
-		result.push((outer << 16) | inner);
-	}
-
-	return result;
-}
-
-/**
  * Parse ItemVariationStore (used by variable fonts)
  */
 function parseItemVariationStore(reader: Reader): ItemVariationStore {
@@ -878,10 +910,24 @@ function parseItemVariationStore(reader: Reader): ItemVariationStore {
 	const itemVariationData: ItemVariationData[] = [];
 	for (let i = 0; i < itemVariationDataOffsets.length; i++) {
 		const offset = itemVariationDataOffsets[i]!;
+		if (!offset) {
+			// A null subtable occupies its outer index but has no deltas.
+			itemVariationData.push({
+				itemCount: 0,
+				wordDeltaCount: 0,
+				regionIndexCount: 0,
+				regionIndexes: [],
+				deltaSets: [],
+			});
+			continue;
+		}
 		reader.seek(storeOffset + offset);
 		const itemCount = reader.uint16();
 		const wordDeltaCount = reader.uint16();
 		const regionIndexCount = reader.uint16();
+		const wordCount = wordDeltaCount & 0x7fff;
+		if (wordCount > regionIndexCount)
+			throw new RangeError("Invalid variation word count");
 
 		const regionIndexes: number[] = [];
 		for (let i = 0; i < regionIndexCount; i++) {
@@ -890,7 +936,6 @@ function parseItemVariationStore(reader: Reader): ItemVariationStore {
 
 		// Parse delta sets
 		const longWords = (wordDeltaCount & 0x8000) !== 0;
-		const wordCount = wordDeltaCount & 0x7fff;
 
 		const deltaSets: number[][] = [];
 		for (let i = 0; i < itemCount; i++) {
@@ -928,7 +973,7 @@ function parseItemVariationStore(reader: Reader): ItemVariationStore {
  * Get clip box for a glyph
  */
 export function getClipBox(colr: ColrTable, glyphId: GlyphId): ClipBox | null {
-	if (!colr.clipList) return null;
+	if ((glyphId & 0xffff) !== glyphId || !colr.clipList) return null;
 
 	for (let i = 0; i < colr.clipList.length; i++) {
 		const record = colr.clipList[i]!;
@@ -948,80 +993,19 @@ export function getColorVariationDelta(
 	varIndex: number,
 	coords: number[],
 ): number {
-	if (!colr.itemVariationStore || !colr.varIdxMap) return 0;
-
-	// Get outer/inner indices from varIdxMap
-	const mappedIndex = colr.varIdxMap[varIndex];
-	if (mappedIndex === undefined) return 0;
-
-	const outer = mappedIndex >> 16;
+	if (
+		!colr.itemVariationStore ||
+		!Number.isInteger(varIndex) ||
+		varIndex < 0 ||
+		varIndex >= 0xffffffff
+	)
+		return 0;
+	const map = colr.varIdxMap;
+	const mappedIndex = map ? map[Math.min(varIndex, map.length - 1)] : varIndex;
+	if (mappedIndex === undefined || mappedIndex === 0xffffffff) return 0;
+	const outer = mappedIndex >>> 16;
 	const inner = mappedIndex & 0xffff;
-
-	const store = colr.itemVariationStore;
-	const data = store.itemVariationData[outer];
-	if (!data) return 0;
-
-	const deltas = data.deltaSets[inner];
-	if (!deltas) return 0;
-
-	// Calculate scalar for each region and sum deltas
-	let result = 0;
-	for (let i = 0; i < data.regionIndexCount; i++) {
-		const regionIndex = data.regionIndexes[i];
-		if (regionIndex === undefined) continue;
-		const region = store.variationRegions[regionIndex];
-		if (!region) continue;
-
-		// Calculate scalar for this region
-		let scalar = 1.0;
-		for (let j = 0; j < region.regionAxes.length && j < coords.length; j++) {
-			const axis = region.regionAxes[j];
-			const coord = coords[j];
-			if (axis === undefined || coord === undefined) continue;
-			scalar *= calculateAxisScalar(
-				coord,
-				axis.startCoord,
-				axis.peakCoord,
-				axis.endCoord,
-			);
-			if (scalar === 0) break;
-		}
-
-		const delta = deltas[i];
-		if (delta !== undefined) {
-			result += delta * scalar;
-		}
-	}
-
-	return result;
-}
-
-/**
- * Calculate scalar contribution for a single axis
- */
-function calculateAxisScalar(
-	coord: number,
-	start: number,
-	peak: number,
-	end: number,
-): number {
-	// If region is degenerate (all zeros), no variation - return neutral
-	if (start === 0 && peak === 0 && end === 0) return 1.0;
-
-	// If coord exactly at peak, full contribution
-	if (coord === peak) return 1.0;
-
-	// If coord outside range, no contribution
-	if (coord < start || coord > end) return 0.0;
-
-	// Interpolate
-	if (coord < peak) {
-		if (start === peak) return 1.0;
-		return (coord - start) / (peak - start);
-	} else {
-		if (peak === end) return 1.0;
-		return (end - coord) / (end - peak);
-	}
+	return rawVariationDelta(colr.itemVariationStore, outer, inner, coords);
 }
 
 /**

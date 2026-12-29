@@ -1,3 +1,4 @@
+import { Gunzip } from "fflate";
 import type { GlyphId, uint16, uint32 } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
 
@@ -24,6 +25,7 @@ export interface SvgDocumentRecord {
  * Parse SVG table
  */
 export function parseSvg(reader: Reader): SvgTable {
+	const tableStart = reader.offset;
 	const version = reader.uint16();
 
 	// SVG Document List offset (from start of SVG table)
@@ -33,7 +35,7 @@ export function parseSvg(reader: Reader): SvgTable {
 	reader.skip(4);
 
 	// Parse document list
-	const listReader = reader.sliceFrom(svgDocumentListOffset);
+	const listReader = reader.sliceFrom(tableStart + svgDocumentListOffset);
 	const numEntries = listReader.uint16();
 
 	// No entries: return empty table
@@ -68,20 +70,10 @@ export function parseSvg(reader: Reader): SvgTable {
 		const docReader = listReader.sliceFrom(entry.svgDocOffset);
 		const svgBytes = docReader.bytes(entry.svgDocLength);
 
-		// Decompress if gzipped (starts with 0x1F 0x8B)
-		let svgDoc: string;
-		if (svgBytes[0] === 0x1f && svgBytes[1] === 0x8b) {
-			// Gzipped SVG - need to decompress
-			try {
-				const decompressed = decompressGzip(svgBytes);
-				svgDoc = decoder.decode(decompressed);
-			} catch {
-				// If decompression fails, try as plain text
-				svgDoc = decoder.decode(svgBytes);
-			}
-		} else {
-			svgDoc = decoder.decode(svgBytes);
-		}
+		const svgDoc =
+			svgBytes[0] === 0x1f && svgBytes[1] === 0x8b
+				? decodeGzip(svgBytes)
+				: decoder.decode(svgBytes);
 
 		documentRecords.push({
 			startGlyphID: entry.startGlyphID,
@@ -98,6 +90,7 @@ export function parseSvg(reader: Reader): SvgTable {
  * Returns null if no SVG exists for this glyph
  */
 export function getSvgDocument(svg: SvgTable, glyphId: GlyphId): string | null {
+	if ((glyphId & 0xffff) !== glyphId) return null;
 	for (let i = 0; i < svg.documentRecords.length; i++) {
 		const record = svg.documentRecords[i]!;
 		if (glyphId >= record.startGlyphID && glyphId <= record.endGlyphID) {
@@ -130,65 +123,40 @@ export function getSvgGlyphIds(svg: SvgTable): GlyphId[] {
 	return glyphIds;
 }
 
-/**
- * Simple gzip decompression using DecompressionStream (if available)
- * Falls back to returning original data if not supported
- */
-function decompressGzip(data: Uint8Array): Uint8Array {
-	// Use DecompressionStream if available (modern browsers/Bun)
-	if (typeof DecompressionStream !== "undefined") {
-		// This is async in nature, but we need sync.
-		// For now, return original - proper implementation needs async
-		// In practice, most SVG fonts use uncompressed SVG
-		return data;
+// The lazy Font.svg getter is synchronous, including in browsers.
+// Keep one decoder across gzip members, which may split a UTF-8 character.
+function decodeGzip(data: Uint8Array): string {
+	const decoder = new TextDecoder();
+	let text = "";
+	try {
+		const inflater = new Gunzip((bytes, final) => {
+			text += decoder.decode(bytes, { stream: !final });
+		});
+		inflater.push(data, true);
+		return text;
+	} catch {
+		// Preserve the plain-text fallback for unreadable records.
+		return new TextDecoder().decode(data);
 	}
-
-	// No decompression available, return as-is
-	return data;
 }
 
 /**
  * Async version of gzip decompression
  */
 export async function decompressSvgDocument(data: Uint8Array): Promise<string> {
-	const decoder = new TextDecoder("utf-8");
-
 	// Not enough bytes or no magic -> plain decode
 	if (data.length < 2 || data[0] !== 0x1f || data[1] !== 0x8b) {
-		return decoder.decode(data);
+		return new TextDecoder().decode(data);
 	}
 
-	// Try gzip decompress; on any failure, fall back to plain decode
-	if (typeof DecompressionStream !== "undefined") {
-		try {
-			const stream = new DecompressionStream("gzip");
-			const writer = stream.writable.getWriter();
-			const reader = stream.readable.getReader();
-
-			await writer.write(data as unknown as BufferSource);
-			await writer.close();
-
-			const chunks: Uint8Array[] = [];
-			let result = await reader.read();
-			while (!result.done) {
-				chunks.push(result.value);
-				result = await reader.read();
-			}
-
-			const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
-			const decompressed = new Uint8Array(totalLength);
-			let offset = 0;
-			for (let i = 0; i < chunks.length; i++) {
-				const chunk = chunks[i]!;
-				decompressed.set(chunk, offset);
-				offset += chunk.length;
-			}
-
-			return decoder.decode(decompressed);
-		} catch {
-			// fall through to plain decode
-		}
+	if (typeof DecompressionStream === "undefined") return decodeGzip(data);
+	try {
+		// Consume output as it is produced so backpressure cannot stall writes.
+		const source = new Blob([data as Uint8Array<ArrayBuffer>]);
+		const stream = source.stream().pipeThrough(new DecompressionStream("gzip"));
+		return await new Response(stream).text();
+	} catch {
+		// Browser streams accept one gzip member. An SVG can span several.
+		return decodeGzip(data);
 	}
-
-	return decoder.decode(data);
 }

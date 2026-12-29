@@ -1471,7 +1471,7 @@ describe("targeted uncovered code paths", () => {
 		let mongolianFont: Font;
 
 		beforeAll(async () => {
-			mongolianFont = await Font.fromFile("/System/Library/Fonts/Supplemental/NotoSansMongolian-Regular.ttf");
+			mongolianFont = await Font.fromFile("tests/fixtures/NotoSansMongolian-Regular.ttf");
 		});
 
 		test("applies chaining context format 1 with backtrack and lookahead", () => {
@@ -1490,7 +1490,7 @@ describe("targeted uncovered code paths", () => {
 		test("applies chaining context format 3 coverage-based", () => {
 			const buffer = new UnicodeBuffer().addStr("\u182A\u182B\u182C\u182D");
 			const result = shape(mongolianFont, buffer, { script: "mong" });
-			expect(result.length).toBe(4);
+			expect(result.glyphIds()).toEqual([83, 1483, 89, 101, 1483, 118]);
 		});
 
 		test("handles backtrack sequence matching", () => {
@@ -1511,7 +1511,7 @@ describe("targeted uncovered code paths", () => {
 
 		beforeAll(async () => {
 			// Mongolian has reverse chaining for final forms
-			mongolianFont = await Font.fromFile("/System/Library/Fonts/Supplemental/NotoSansMongolian-Regular.ttf");
+			mongolianFont = await Font.fromFile("tests/fixtures/NotoSansMongolian-Regular.ttf");
 		});
 
 		test("processes glyphs in reverse order", () => {
@@ -1536,7 +1536,7 @@ describe("targeted uncovered code paths", () => {
 		test("applies substitution with both backtrack and lookahead", () => {
 			const buffer = new UnicodeBuffer().addStr("\u182A\u182B\u182C\u182D\u182E");
 			const result = shape(mongolianFont, buffer, { script: "mong" });
-			expect(result.length).toBe(5);
+			expect(result.glyphIds()).toEqual([83, 1483, 89, 101, 115, 1483, 123]);
 		});
 	});
 
@@ -2134,7 +2134,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 		let mongolianFont: Font;
 
 		beforeAll(async () => {
-			mongolianFont = await Font.fromFile("/System/Library/Fonts/Supplemental/NotoSansMongolian-Regular.ttf");
+			mongolianFont = await Font.fromFile("tests/fixtures/NotoSansMongolian-Regular.ttf");
 		});
 
 		test("shapes Mongolian text with contextual substitution", () => {
@@ -2159,7 +2159,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 		test("Mongolian multiple substitution", () => {
 			const buffer = new UnicodeBuffer().addStr("\u182B\u182C\u182D\u182E\u182F");
 			const result = shape(mongolianFont, buffer, { script: "mong" });
-			expect(result.length).toBeGreaterThanOrEqual(5);
+			expect(result.glyphIds()).toEqual([88, 101, 1311, 129]);
 		});
 
 		test("Mongolian positioning", () => {
@@ -2191,7 +2191,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 		let javanesFont: Font;
 
 		beforeAll(async () => {
-			mongolianFont = await Font.fromFile("/System/Library/Fonts/Supplemental/NotoSansMongolian-Regular.ttf");
+			mongolianFont = await Font.fromFile("tests/fixtures/NotoSansMongolian-Regular.ttf");
 			javanesFont = await Font.fromFile("/System/Library/Fonts/Supplemental/NotoSansJavanese-Regular.otf");
 		});
 
@@ -2228,7 +2228,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 		test("chaining context format 3 - coverage based", () => {
 			const buffer = new UnicodeBuffer().addStr("\u182A\u182B\u182C\u182D");
 			const result = shape(mongolianFont, buffer, { script: "mong" });
-			expect(result.length).toBe(4);
+			expect(result.glyphIds()).toEqual([83, 1483, 89, 101, 1483, 118]);
 		});
 
 		test("reverse chaining with backtrack coverage", () => {
@@ -2476,7 +2476,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 		let mongolianFont: Font;
 
 		beforeAll(async () => {
-			mongolianFont = await Font.fromFile("/System/Library/Fonts/Supplemental/NotoSansMongolian-Regular.ttf");
+			mongolianFont = await Font.fromFile("tests/fixtures/NotoSansMongolian-Regular.ttf");
 		});
 
 		test("context format 1 with no coverage", () => {
@@ -2504,7 +2504,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 			// Lines 604-605 - format 3 matching
 			const buffer = new UnicodeBuffer().addStr("\u1829\u182A\u182B");
 			const result = shape(mongolianFont, buffer, { script: "mong" });
-			expect(result.length).toBe(3);
+			expect(result.glyphIds()).toEqual([79, 84, 1483, 90]);
 		});
 	});
 
@@ -2512,7 +2512,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 		let mongolianFont: Font;
 
 		beforeAll(async () => {
-			mongolianFont = await Font.fromFile("/System/Library/Fonts/Supplemental/NotoSansMongolian-Regular.ttf");
+			mongolianFont = await Font.fromFile("tests/fixtures/NotoSansMongolian-Regular.ttf");
 		});
 
 		test("chaining format 1 matched assignment", () => {
@@ -2540,7 +2540,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 			// Lines 664-665 - applyNestedLookups
 			const buffer = new UnicodeBuffer().addStr("\u182B\u182C\u182D");
 			const result = shape(mongolianFont, buffer, { script: "mong" });
-			expect(result.length).toBe(3);
+			expect(result.glyphIds()).toEqual([88, 101, 1483, 118]);
 		});
 	});
 
@@ -2606,7 +2606,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 		let mongolianFont: Font;
 
 		beforeAll(async () => {
-			mongolianFont = await Font.fromFile("/System/Library/Fonts/Supplemental/NotoSansMongolian-Regular.ttf");
+			mongolianFont = await Font.fromFile("tests/fixtures/NotoSansMongolian-Regular.ttf");
 		});
 
 		test("matchChainingFormat1 with all sequences", () => {
@@ -2627,7 +2627,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 			// Lines 1004, 1013-1014, 1027-1034, 1036 - format 3 coverage checks
 			const buffer = new UnicodeBuffer().addStr("\u182A\u182B\u182C\u182D");
 			const result = shape(mongolianFont, buffer, { script: "mong" });
-			expect(result.length).toBe(4);
+			expect(result.glyphIds()).toEqual([83, 1483, 89, 101, 1483, 118]);
 		});
 	});
 
@@ -2919,7 +2919,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 		let mongolianFont: Font;
 
 		beforeAll(async () => {
-			mongolianFont = await Font.fromFile("/System/Library/Fonts/Supplemental/NotoSansMongolian-Regular.ttf");
+			mongolianFont = await Font.fromFile("tests/fixtures/NotoSansMongolian-Regular.ttf");
 		});
 
 		test("matchGlyphSequence with skipping", () => {
@@ -2947,7 +2947,7 @@ describe("Real fonts with specific GSUB/GPOS lookup types", () => {
 			// Lines 1962-1970 - backward class matching
 			const buffer = new UnicodeBuffer().addStr("\u1829\u182A\u182B");
 			const result = shape(mongolianFont, buffer, { script: "mong" });
-			expect(result.length).toBe(3);
+			expect(result.glyphIds()).toEqual([79, 84, 1483, 90]);
 		});
 	});
 });

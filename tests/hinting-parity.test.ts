@@ -1,11 +1,21 @@
-import { Dirent, existsSync, readdirSync } from "node:fs";
+import {
+	Dirent,
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	rmSync,
+	symlinkSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { test, expect } from "bun:test";
 import { Font } from "../src/font/font.ts";
 import { rasterizeGlyph } from "../src/raster/rasterize.ts";
 import { PixelMode } from "../src/raster/types.ts";
+import { prepareFtDump } from "./helpers/freetype.ts";
 
 const DEFAULT_FONT_DIRS = [
 	"reference/rustybuzz/benches/fonts",
@@ -85,35 +95,79 @@ function getFontList(): string[] {
 	return fonts;
 }
 
-function resolveFtDumpBin(): string | null {
-	const envBin = process.env.FTDUMP_BIN;
-	if (envBin && existsSync(envBin)) return envBin;
-
-	const source = "tools/freetype/ftdump.c";
-	if (!existsSync(source)) return null;
-
-	const pkg = spawnSync("pkg-config", ["--cflags", "--libs", "freetype2"], {
-		encoding: "utf8",
-	});
-	if (pkg.status !== 0) return null;
-
-	const outPath = join(tmpdir(), `text-shaper-ftdump-${process.pid}`);
-	const args = [
-		"-O2",
-		"-std=c99",
-		source,
-		...pkg.stdout.trim().split(/\s+/),
-		"-o",
-		outPath,
-	];
-	const build = spawnSync("cc", args, { encoding: "utf8" });
-	if (build.status !== 0) return null;
-
-	return outPath;
-}
-
-const ftdumpBin = resolveFtDumpBin();
-const testFn = ftdumpBin ? test : test.skip;
+const ftdump = prepareFtDump();
+const testFn = ftdump ? test : test.skip;
+testFn("ftdump compiles with C99 and FreeType", () => {
+	expect(ftdump?.path).toBeTruthy();
+});
+test.skipIf(!ftdump || ftdump.prebuilt)(
+	"native parity honors a supplied helper relative to the working directory",
+	() => {
+		const directory = mkdtempSync(join(tmpdir(), "text-shaper-prebuilt-test-"));
+		try {
+			symlinkSync(resolve("tests"), join(directory, "tests"), "dir");
+			const supplied = join(directory, "supplied-ftdump");
+			if (process.platform === "win32") {
+				symlinkSync(resolve(ftdump!.path), supplied);
+			} else {
+				const target = join(directory, "target");
+				mkdirSync(target);
+				const wrapper = join(target, "wrapper");
+				writeFileSync(
+					wrapper,
+					'#!/bin/sh\nexec "$(dirname "$0")/actual" "$@"\n',
+					{ mode: 0o755 },
+				);
+				symlinkSync(resolve(ftdump!.path), join(directory, "actual"));
+				symlinkSync(wrapper, supplied);
+			}
+			const result = spawnSync(
+				process.execPath,
+				["test", "tests/hinting-parity.test.ts", "-t", "ftdump expands"],
+				{
+					cwd: directory,
+					encoding: "utf8",
+					env: { ...process.env, FTDUMP_BIN: "supplied-ftdump" },
+				},
+			);
+			if (result.status !== 0)
+				throw new Error(result.stderr || "The prebuilt helper did not run");
+			expect(result.stderr + result.stdout).toContain("(pass) ftdump expands");
+			expect(existsSync(supplied)).toBe(true);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+);
+test.skipIf(!ftdump || ftdump.prebuilt)(
+	"native parity tests remove their compiler outputs at suite exit",
+	() => {
+		const directory = mkdtempSync(join(tmpdir(), "text-shaper-parity-test-"));
+		try {
+			const result = spawnSync(
+				process.execPath,
+				[
+					"test",
+					"tests/hinting-parity.test.ts",
+					"tests/raster/bitmap-transform-parity.test.ts",
+					"-t",
+					"ftdump expands",
+				],
+				{ encoding: "utf8", env: { ...process.env, TMPDIR: directory } },
+			);
+			if (result.status !== 0)
+				throw new Error(result.stderr || "The parity test subprocess failed");
+			expect(
+				readdirSync(directory).filter((name) =>
+					name.startsWith("text-shaper-ftdump-"),
+				),
+			).toEqual([]);
+		} finally {
+			rmSync(directory, { recursive: true, force: true });
+		}
+	},
+	{ timeout: 15000 },
+);
 const debug = process.env.HINTING_PARITY_DEBUG === "1";
 const testTimeout = Number.parseInt(
 	process.env.HINTING_PARITY_TIMEOUT ?? "60000",
@@ -157,6 +211,18 @@ function runFtDump(
 		pixels?: number[];
 	}>;
 }
+
+testFn("ftdump expands monochrome pixels to one coverage value per pixel", async () => {
+	const path = "tests/fixtures/NotoSansSyriac-Regular.ttf";
+	const font = await Font.fromFile(path);
+	const period = font.glyphId(0x2e);
+	const [dot] = runFtDump(ftdump!.path, path, 16, [period], {
+		hinting: false,
+		renderMode: "mono",
+		pixels: true,
+	});
+	expect(dot?.pixels).toEqual([255, 255, 255, 255]);
+});
 
 function getSizes(): number[] {
 	const sizesEnv = process.env.HINTING_PARITY_SIZES;
@@ -234,7 +300,7 @@ testFn(
 		console.warn("hinting parity: no candidate fonts found");
 		return;
 	}
-	if (!ftdumpBin) {
+	if (!ftdump?.path) {
 		console.warn("hinting parity: ftdump binary not available");
 		return;
 	}
@@ -290,7 +356,7 @@ testFn(
 		for (const fontSize of sizes) {
 			let ft: ReturnType<typeof runFtDump>;
 			try {
-				ft = runFtDump(ftdumpBin, fontPath, fontSize, glyphIds, {
+				ft = runFtDump(ftdump.path, fontPath, fontSize, glyphIds, {
 					target: "light",
 				});
 			} catch (err) {
@@ -354,7 +420,7 @@ testFn(
 		console.warn("hinting parity: no candidate fonts found");
 		return;
 	}
-	if (!ftdumpBin) {
+	if (!ftdump?.path) {
 		console.warn("hinting parity: ftdump binary not available");
 		return;
 	}
@@ -390,7 +456,7 @@ testFn(
 		for (const fontSize of sizes) {
 			let ft: ReturnType<typeof runFtDump>;
 			try {
-				ft = runFtDump(ftdumpBin, fontPath, fontSize, glyphIds, {
+				ft = runFtDump(ftdump.path, fontPath, fontSize, glyphIds, {
 					hinting: false,
 				});
 			} catch (err) {
@@ -460,7 +526,7 @@ testFn(
 			console.warn("hinting parity: no candidate fonts found");
 			return;
 		}
-		if (!ftdumpBin) {
+		if (!ftdump?.path) {
 			console.warn("hinting parity: ftdump binary not available");
 			return;
 		}
@@ -496,7 +562,7 @@ testFn(
 			for (const fontSize of sizes) {
 				let ft: ReturnType<typeof runFtDump>;
 				try {
-					ft = runFtDump(ftdumpBin, fontPath, fontSize, glyphIds, {
+					ft = runFtDump(ftdump.path, fontPath, fontSize, glyphIds, {
 						hinting: false,
 						target: "normal",
 						sizeMode: "real",
@@ -558,7 +624,7 @@ testFn(
 testFn(
 	"light hinting pixels match FreeType for Arial X",
 	async () => {
-		if (!ftdumpBin) {
+		if (!ftdump?.path) {
 			console.warn("hinting parity: ftdump binary not available");
 			return;
 		}
@@ -576,7 +642,7 @@ testFn(
 		if (!gid) return;
 
 		const fontSize = 72;
-		const ft = runFtDump(ftdumpBin, arialPath, fontSize, [gid], {
+		const ft = runFtDump(ftdump.path, arialPath, fontSize, [gid], {
 			target: "light",
 			pixels: true,
 		});
@@ -627,7 +693,7 @@ testFn(
 testFn(
 	"explicit hint target light matches FreeType light for Arial X",
 	async () => {
-		if (!ftdumpBin) {
+		if (!ftdump?.path) {
 			console.warn("hinting parity: ftdump binary not available");
 			return;
 		}
@@ -645,7 +711,7 @@ testFn(
 		if (!gid) return;
 
 		const fontSize = 72;
-		const ft = runFtDump(ftdumpBin, arialPath, fontSize, [gid], {
+		const ft = runFtDump(ftdump.path, arialPath, fontSize, [gid], {
 			target: "light",
 			pixels: true,
 		});
@@ -793,7 +859,7 @@ testFn(
 		console.warn("hinting parity: no candidate fonts found");
 		return;
 	}
-	if (!ftdumpBin) {
+	if (!ftdump?.path) {
 		console.warn("hinting parity: ftdump binary not available");
 		return;
 	}
@@ -834,7 +900,7 @@ testFn(
 
 		let ft: ReturnType<typeof runFtDump>;
 		try {
-			ft = runFtDump(ftdumpBin, fontPath, fontSize, glyphIds, {
+			ft = runFtDump(ftdump.path, fontPath, fontSize, glyphIds, {
 				target: "light",
 			});
 		} catch (err) {
@@ -892,7 +958,7 @@ testFn(
 testFn(
 	"Geneva hinted metrics match FreeType (strict)",
 	async () => {
-	if (!ftdumpBin) {
+	if (!ftdump?.path) {
 		console.warn("hinting parity: ftdump binary not available");
 		return;
 	}
@@ -935,7 +1001,7 @@ testFn(
 	for (const fontSize of sizes) {
 		let ft: ReturnType<typeof runFtDump>;
 		try {
-			ft = runFtDump(ftdumpBin, genevaPath, fontSize, [glyphId], {
+			ft = runFtDump(ftdump.path, genevaPath, fontSize, [glyphId], {
 				target: "light",
 			});
 		} catch (err) {

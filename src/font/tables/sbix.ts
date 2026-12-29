@@ -51,29 +51,40 @@ export function parseSbix(reader: Reader, numGlyphs: number): SbixTable {
 	const flags = reader.uint16();
 	const numStrikes = reader.uint32();
 
-	// Read strike offsets
-	const strikeOffsets: uint32[] = [];
-	for (let i = 0; i < numStrikes; i++) {
-		strikeOffsets.push(reader.uint32());
+	const strikeOffsets = reader.uint32Array(numStrikes);
+	const headerLength = reader.offset - tableStart;
+	// The next physical strike bounds the current one. Keep the directory
+	// order for lookups when records have the same PPEM.
+	const sortedOffsets = strikeOffsets.slice().sort();
+	const strikeEnds = new Map<number, number>();
+	let end = reader.length - tableStart;
+	for (let i = sortedOffsets.length - 1; i >= 0; i--) {
+		const offset = sortedOffsets[i]!;
+		if (offset < headerLength)
+			throw new RangeError("Invalid sbix strike offset");
+		if (offset === sortedOffsets[i + 1]) continue;
+		strikeEnds.set(offset, end);
+		end = offset;
 	}
 
 	// Parse each strike
 	const strikes: SbixStrike[] = [];
 	for (let i = 0; i < strikeOffsets.length; i++) {
 		const strikeOffset = strikeOffsets[i]!;
-		const strike = parseStrike(reader, tableStart + strikeOffset, numGlyphs);
+		const strike = parseStrike(
+			reader.slice(
+				tableStart + strikeOffset,
+				strikeEnds.get(strikeOffset)! - strikeOffset,
+			),
+			numGlyphs,
+		);
 		strikes.push(strike);
 	}
 
 	return { version, flags, strikes };
 }
 
-function parseStrike(
-	reader: Reader,
-	strikeOffset: number,
-	numGlyphs: number,
-): SbixStrike {
-	const strikeReader = reader.sliceFrom(strikeOffset);
+function parseStrike(strikeReader: Reader, numGlyphs: number): SbixStrike {
 	const ppem = strikeReader.uint16();
 	const ppi = strikeReader.uint16();
 
@@ -97,7 +108,7 @@ function parseStrike(
 			continue;
 		}
 
-		const glyphReader = reader.sliceFrom(strikeOffset + offset);
+		const glyphReader = strikeReader.slice(offset, dataLength);
 		const originOffsetX = glyphReader.int16();
 		const originOffsetY = glyphReader.int16();
 		const graphicType = glyphReader.tagString();
@@ -133,7 +144,7 @@ export function getGlyphBitmap(
 	for (let i = 0; i < sbix.strikes.length; i++) {
 		const strike = sbix.strikes[i]!;
 		const diff = Math.abs(strike.ppem - ppem);
-		if (diff < bestDiff) {
+		if (diff < bestDiff && strike.glyphData.has(glyphId)) {
 			bestDiff = diff;
 			bestStrike = strike;
 		}
@@ -169,15 +180,11 @@ export function hasGlyphBitmap(
 	glyphId: GlyphId,
 	ppem?: number,
 ): boolean {
-	if (ppem !== undefined) {
-		const strike = getStrikeForPpem(sbix, ppem);
-		return strike?.glyphData.has(glyphId) ?? false;
-	}
-
-	// Check any strike
-	for (let i = 0; i < sbix.strikes.length; i++) {
-		const strike = sbix.strikes[i]!;
-		if (strike.glyphData.has(glyphId)) {
+	for (const strike of sbix.strikes) {
+		if (
+			(ppem === undefined || strike.ppem === ppem) &&
+			strike.glyphData.has(glyphId)
+		) {
 			return true;
 		}
 	}
@@ -189,26 +196,18 @@ export function hasGlyphBitmap(
  * Returns the actual glyph data for duplicates
  */
 export function resolveDupeGlyph(
-	sbix: SbixTable,
+	_sbix: SbixTable,
 	strike: SbixStrike,
 	glyph: SbixGlyph,
 ): SbixGlyph | null {
-	if (glyph.graphicType !== SbixGraphicType.DUPE) {
-		return glyph;
+	// Each step must lead to a new glyph. A longer chain repeats a glyph.
+	let remaining = strike.glyphData.size;
+	while (glyph.graphicType === SbixGraphicType.DUPE) {
+		if (remaining-- === 0 || glyph.data.length < 2) return null;
+		const id = (glyph.data[0]! << 8) | glyph.data[1]!;
+		const next = strike.glyphData.get(id);
+		if (!next) return null;
+		glyph = next;
 	}
-
-	// Data contains the glyph ID to reference
-	if (glyph.data.length < 2) return null;
-
-	const dupeGlyphId = ((glyph.data[0] ?? 0) << 8) | (glyph.data[1] ?? 0);
-	const resolved = strike.glyphData.get(dupeGlyphId);
-
-	if (!resolved) return null;
-
-	// Recursively resolve if it's also a dupe
-	if (resolved.graphicType === SbixGraphicType.DUPE) {
-		return resolveDupeGlyph(sbix, strike, resolved);
-	}
-
-	return resolved;
+	return glyph;
 }

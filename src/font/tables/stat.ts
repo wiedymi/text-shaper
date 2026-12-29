@@ -3,7 +3,7 @@ import type { Reader } from "../binary/reader.ts";
 
 /**
  * Style Attributes table (STAT)
- * Provides style information for variable fonts
+ * Provides style information for static and variable fonts
  * Used for font selection and naming
  */
 export interface StatTable {
@@ -105,44 +105,76 @@ export function parseStat(reader: Reader): StatTable {
 		elidedFallbackNameID = reader.uint16();
 	}
 
-	// Parse design axes
+	const headerSize = reader.offset - tableStart;
+	const designAxesSize = designAxisCount * designAxisSize;
+	const designAxesEnd = designAxesOffset + designAxesSize;
+	const axisValueOffsetsSize = axisValueCount * 2;
+	const axisValueOffsetsEnd = axisValueArrayOffset + axisValueOffsetsSize;
+
+	if (
+		designAxisCount > 0 &&
+		(designAxesOffset < headerSize || designAxisSize < 8)
+	)
+		throw new RangeError("Invalid STAT design axis array");
+	if (
+		axisValueCount > 0 &&
+		(axisValueArrayOffset < headerSize ||
+			(designAxisCount > 0 &&
+				designAxesOffset < axisValueOffsetsEnd &&
+				axisValueArrayOffset < designAxesEnd))
+	)
+		throw new RangeError("Invalid STAT axis value offset array");
+
 	const designAxes: AxisRecord[] = [];
-	if (designAxesOffset !== 0) {
-		const axesReader = reader.sliceFrom(tableStart + designAxesOffset);
+	if (designAxisCount > 0) {
+		const axesReader = reader.slice(
+			tableStart + designAxesOffset,
+			designAxesSize,
+		);
 		for (let i = 0; i < designAxisCount; i++) {
 			designAxes.push({
 				axisTag: axesReader.tag(),
 				axisNameID: axesReader.uint16(),
 				axisOrdering: axesReader.uint16(),
 			});
-			// Skip any additional bytes if designAxisSize > 8
-			if (designAxisSize > 8) {
-				axesReader.skip(designAxisSize - 8);
-			}
+			axesReader.skip(designAxisSize - 8);
 		}
 	}
 
-	// Parse axis values
 	const axisValues: AxisValue[] = [];
-	if (axisValueArrayOffset !== 0 && axisValueCount > 0) {
-		const arrayReader = reader.sliceFrom(tableStart + axisValueArrayOffset);
+	if (axisValueCount > 0) {
+		const arrayReader = reader.slice(
+			tableStart + axisValueArrayOffset,
+			axisValueOffsetsSize,
+		);
+		const offsets = arrayReader.uint16Array(axisValueCount);
+		// Find the end of each value in file order, then decode in list order.
+		const sortedStarts = [...new Set(offsets)].sort((a, b) => a - b);
+		const valueEnds = new Map<number, number>();
+		let end = reader.length - tableStart;
+		for (let i = sortedStarts.length - 1; i >= 0; i--) {
+			const offset = sortedStarts[i]!;
+			const start = axisValueArrayOffset + offset;
+			if (
+				offset < axisValueOffsetsSize ||
+				(start >= designAxesOffset && start < designAxesEnd)
+			)
+				throw new RangeError("Invalid STAT axis value offset");
 
-		// Read axis value offsets
-		const axisValueOffsets: uint16[] = [];
-		for (let i = 0; i < axisValueCount; i++) {
-			axisValueOffsets.push(arrayReader.uint16());
+			if (designAxisCount > 0 && start < designAxesOffset)
+				end = Math.min(end, designAxesOffset);
+			valueEnds.set(offset, end);
+			end = start;
 		}
 
-		// Parse each axis value
-		for (let i = 0; i < axisValueOffsets.length; i++) {
-			const offset = axisValueOffsets[i]!;
-			const valueReader = reader.sliceFrom(
-				tableStart + axisValueArrayOffset + offset,
+		for (const offset of offsets) {
+			const start = axisValueArrayOffset + offset;
+			const valueReader = reader.slice(
+				tableStart + start,
+				valueEnds.get(offset)! - start,
 			);
 			const axisValue = parseAxisValue(valueReader);
-			if (axisValue) {
-				axisValues.push(axisValue);
-			}
+			if (axisValue) axisValues.push(axisValue);
 		}
 	}
 
@@ -304,11 +336,16 @@ export function matchAxisValue(
 		}
 		case 2: {
 			const coord = coords.get(axisValue.axisIndex);
-			return (
-				coord !== undefined &&
-				coord >= axisValue.rangeMinValue &&
-				coord <= axisValue.rangeMaxValue
-			);
+			// The extreme 16.16 values encode open ends.
+			const min =
+				axisValue.rangeMinValue === -32768
+					? -Infinity
+					: axisValue.rangeMinValue;
+			const max =
+				axisValue.rangeMaxValue === 0x7fffffff / 65536
+					? Infinity
+					: axisValue.rangeMaxValue;
+			return coord !== undefined && coord >= min && coord <= max;
 		}
 		case 4: {
 			return axisValue.axisValues.every((av) => {

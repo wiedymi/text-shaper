@@ -28,6 +28,17 @@ describe("bidi reordering", () => {
 			expect(segments.length).toBeGreaterThan(0);
 		});
 
+		test("applying the reversals preserves supplementary RTL and neutral characters", () => {
+			const text = "א😀𞤀ב";
+			const result = getEmbeddingLevels(text, "rtl");
+			const units = text.split("");
+			for (const [start, end] of getReorderSegments(text, result)) {
+				const reversed = units.slice(start, end + 1).reverse();
+				units.splice(start, reversed.length, ...reversed);
+			}
+			expect(units.join("")).toBe("ב𞤀😀א");
+		});
+
 		test("returns array of tuples", () => {
 			const text = "\u05D0\u05D1\u05D2";
 			const levels = getEmbeddingLevels(text);

@@ -149,6 +149,45 @@ function createJpegData(): Uint8Array {
 }
 
 describe("sbix table", () => {
+	test.each([false, true])("bounds each strike with reversed offsets %s", (reversed) => {
+		const buffer = createSbixTableData(
+			1,
+			1,
+			[32, 64].map((ppem) => ({
+				ppem,
+				ppi: 72,
+				glyphs: [
+					{
+						glyphId: 0,
+						originOffsetX: 0,
+						originOffsetY: 0,
+						graphicType: SbixGraphicType.PNG,
+						data: createPngData(),
+					},
+				],
+			})),
+			1,
+		);
+		const view = new DataView(buffer);
+		const first = view.getUint32(8);
+		const second = view.getUint32(12);
+		if (reversed) {
+			view.setUint32(8, second);
+			view.setUint32(12, first);
+		}
+		const table = parseSbix(new Reader(view), 1);
+		expect(table.strikes.map(({ ppem }) => ppem)).toEqual(
+			reversed ? [64, 32] : [32, 64],
+		);
+		for (const strike of table.strikes) {
+			expect(strike.glyphData.get(0)?.data).toEqual(createPngData());
+		}
+
+		// The first physical strike must end before the next strike's header.
+		view.setUint32(first + 8, second - first + 1);
+		expect(() => parseSbix(new Reader(view), 1)).toThrow(RangeError);
+	});
+
 	describe("parseSbix", () => {
 		test("parses valid sbix table with single strike", () => {
 			const pngData = createPngData();

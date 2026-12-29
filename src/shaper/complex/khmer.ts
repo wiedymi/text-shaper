@@ -310,24 +310,38 @@ export function preprocessKhmer(
 	return result ?? buffer;
 }
 
+function setKhmerSyllable(info: GlyphInfo, syllable: number, afterRo: boolean) {
+	const cfar = KhmerFeatureMask.cfar;
+	info.mask = (info.mask & (0xffff ^ cfar)) | syllable | (afterRo ? cfar : 0);
+}
+
 /** Keep COENG pairs together while moving RO and pre-base vowels. */
 export function reorderKhmer(
 	infos: GlyphInfo[],
 	clusterLevel = ClusterLevel.MonotoneGraphemes,
+	trackSyllables = false,
 ): void {
 	const moved: GlyphInfo[] = [];
+	let syllable = 0;
 	let i = 0;
 	while (i < infos.length) {
 		const start = i;
 		const base = infos[i++];
+		if (!base) continue;
+		if (trackSyllables) {
+			syllable = (syllable + 0x10000) | 0;
+			setKhmerSyllable(base, syllable, false);
+		}
 		if (
-			!base ||
-			(!isKhmerConsonant(base.codepoint) && !isKhmerPlaceholder(base.codepoint))
+			!isKhmerConsonant(base.codepoint) &&
+			!isKhmerPlaceholder(base.codepoint)
 		)
 			continue;
 		let write = i,
 			mergeEnd = start,
 			tail = base.cluster;
+		// Mark the logical tail before COENG RO moves in front of the base.
+		let afterRo = false;
 		while (i < infos.length) {
 			const glyph = infos[i];
 			if (!glyph) break;
@@ -339,8 +353,13 @@ export function reorderKhmer(
 			} else if (cp < 0x17b6 || cp > 0x17d2) break;
 			if (cp === 0x17d2) {
 				const next = infos[i + 1];
-				if (!next || next.codepoint < 0x1780 || next.codepoint > 0x17a2) break;
+				if (!next || !isKhmerConsonant(next.codepoint)) break;
 				const ro = next.codepoint === 0x179a;
+				if (trackSyllables) {
+					setKhmerSyllable(glyph, syllable, afterRo);
+					setKhmerSyllable(next, syllable, afterRo);
+					afterRo ||= ro;
+				}
 				if (
 					(clusterLevel === ClusterLevel.MonotoneGraphemes &&
 						(ro || glyph.cluster === base.cluster)) ||
@@ -360,6 +379,7 @@ export function reorderKhmer(
 				i += 2;
 				continue;
 			}
+			if (trackSyllables) setKhmerSyllable(glyph, syllable, afterRo);
 			if (cp >= 0x17c1 && cp <= 0x17c3) {
 				moved.push(glyph);
 				if (clusterLevel !== ClusterLevel.Characters) {

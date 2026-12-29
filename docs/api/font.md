@@ -21,6 +21,8 @@ For TrueType Collections (`.ttc`), pass `collectionIndex` to select a subfont.
 
 Use this method for WOFF2 or uncompressed fonts. `fromURL` and `fromFile` also decode WOFF2. WOFF1 is unsupported.
 
+Pass `collectionIndex` to select a face from a WOFF2 collection. Index zero selects the first face and is the default. This option also works with `fromURL` and `fromFile`.
+
 ```typescript
 import { Font } from "text-shaper";
 
@@ -46,7 +48,7 @@ const font = await Font.fromFile("./fonts/font.ttf");
 
 #### `Font.collection(buffer: ArrayBuffer): FontCollection | null`
 
-Create a TTC collection helper if the buffer is a TrueType Collection.
+Create a collection helper from an uncompressed TrueType Collection.
 
 ```typescript
 const buffer = await fetch("fonts.ttc").then(r => r.arrayBuffer());
@@ -63,7 +65,7 @@ if (collection) {
 interface FontLoadOptions {
   /** Tables to parse eagerly (default: lazy) */
   eagerTables?: Tag[];
-  /** TTC collection index (default: 0 when loading a TTC) */
+  /** Collection face index for TTC and WOFF2 (default: 0) */
   collectionIndex?: number;
 }
 ```
@@ -80,7 +82,7 @@ interface CollectionFaceName {
 }
 
 declare class FontCollection {
-  count: number;
+  readonly count: number;
   get(index: number, options?: FontLoadOptions): Font;
   names(): CollectionFaceName[];
 }
@@ -101,8 +103,8 @@ declare class FontCollection {
 - `isTrueType: boolean` - Is this a TrueType font (vs CFF)?
 - `isCFF: boolean` - Is this a CFF font?
 - `isVariable: boolean` - Is this a variable font?
-- `hasOpenTypeLayout: boolean` - Has OpenType layout tables?
-- `hasAATLayout: boolean` - Has AAT layout tables?
+- `hasOpenTypeLayout: boolean` - `true` if the font contains `GSUB` or `GPOS`.
+- `hasAATLayout: boolean` - `true` if the font contains `morx` or `kerx`.
 - `isColorFont: boolean` - Is this a color font?
 - `hasHinting: boolean` - Does this font have TrueType hinting?
 
@@ -169,7 +171,7 @@ Get left side bearing for a glyph.
 
 **`getGlyph(glyphId: GlyphId): Glyph | null`**
 
-Get raw glyph data (TrueType only, returns simple or composite glyph).
+Get raw glyph data from the TrueType outline table. The glyph can be simple, composite, or empty.
 
 **`getGlyphContours(glyphId: GlyphId): Contour[] | null`**
 
@@ -188,20 +190,26 @@ if (contours) {
 
 **`getGlyphBounds(glyphId: GlyphId): {xMin, yMin, xMax, yMax} | null`**
 
-Get bounding box for a glyph.
+Get the bounds stored in the glyph record for TrueType. For CFF and CFF2, the method computes the bounds from the outline points.
+
+**`getGlyphContoursAndBounds(glyphId: GlyphId)`**
+
+Get `{ contours, bounds }` in one call, or `null` if the font cannot supply contours. For TrueType composites, the method computes the bounds from the flattened contours. An empty composite has null bounds.
 
 **`getGlyphContoursWithVariation(glyphId: GlyphId, axisCoords: number[]): Contour[] | null`**
 
-Get contours for a glyph with variation applied. Use normalized axis coordinates (-1 to 1).
+Get contours for a glyph with variation applied. Use normalized coordinates in `fvar` axis order. A `Face` converts user values for you.
 
 ```typescript
-const coords = [0.5, 0]; // wght=500, wdth=default
-const contours = font.getGlyphContoursWithVariation(glyphId, coords);
+import { Face } from "text-shaper";
+
+const face = new Face(font, { wght: 500 });
+const contours = font.getGlyphContoursWithVariation(glyphId, face.normalizedCoords);
 ```
 
 ### Table Getters
 
-All table getters are lazy-loaded and cached. Returns `null` if table is not present.
+Table getters parse and cache tables. Parsing is lazy by default. Pass `eagerTables` to parse selected tables during loading. A getter returns `null` when an optional table is absent and throws when its required table is missing.
 
 #### Required Tables
 
@@ -229,7 +237,6 @@ All table getters are lazy-loaded and cached. Returns `null` if table is not pre
 - `gvar: GvarTable | null` - Glyph variations
 - `avar: AvarTable | null` - Axis variations
 - `mvar: MvarTable | null` - Metrics variations
-- `stat: StatTable | null` - Style attributes
 
 #### Vertical Layout Tables
 
@@ -258,7 +265,7 @@ All table getters are lazy-loaded and cached. Returns `null` if table is not pre
 - `loca: LocaTable | null` - Glyph location (TrueType)
 - `glyf: GlyfTable | null` - Glyph data (TrueType)
 - `cff: CffTable | null` - Compact Font Format
-- `cff2: Cff2Table | null` - CFF2 (with variations)
+- `cff2: Cff2Table | null` - CFF2 outlines for static and variable fonts
 
 #### Hinting Tables
 
@@ -272,6 +279,7 @@ All table getters are lazy-loaded and cached. Returns `null` if table is not pre
 - `os2: Os2Table | null` - OS/2 and Windows metrics
 - `name: NameTable | null` - Naming table
 - `post: PostTable | null` - PostScript information
+- `stat: StatTable | null` - Style attributes for static and variable fonts
 
 ## Face Class
 
@@ -309,11 +317,16 @@ const weight = face.getAxisValue("wght");
 
 **`advanceWidth(glyphId: GlyphId): number`**
 
-Get advance width for a glyph, including HVAR variation deltas.
+Get the advance width for a glyph with variation deltas. TrueType fonts without
+`HVAR` use `gvar` phantom points, which store changes to the glyph metrics. For a
+composite, `USE_MY_METRICS` can select a component as the source of those points.
 
 **`leftSideBearing(glyphId: GlyphId): number`**
 
 Get left side bearing for a glyph, including variation deltas.
+When `HVAR` supplies a left-bearing map, `Face` uses that map. Otherwise,
+variable TrueType outlines use the first `gvar` phantom point as the glyph
+origin. A composite can inherit that point from its metrics component.
 
 ### Properties
 

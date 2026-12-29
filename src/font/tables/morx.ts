@@ -1,5 +1,5 @@
 import type { GlyphId, uint16, uint32 } from "../../types.ts";
-import type { Reader } from "../binary/reader.ts";
+import { type Reader, uint32At } from "../binary/reader.ts";
 
 /**
  * Extended Glyph Metamorphosis table (morx)
@@ -51,6 +51,7 @@ export interface MorxSubtableBase {
 
 export interface MorxCoverage {
 	vertical: boolean;
+	allDirections?: boolean;
 	descending: boolean;
 	logical: boolean;
 }
@@ -173,8 +174,10 @@ export function parseMorx(reader: Reader): MorxTable {
 	const chains: MorxChain[] = [];
 
 	for (let i = 0; i < nChains; i++) {
-		const chain = parseMorxChain(reader);
-		chains.push(chain);
+		// Version 3 chains can end with a glyph coverage array.
+		const length = reader[uint32At](reader.offset + 4);
+		chains.push(parseMorxChain(reader.slice(reader.offset, length)));
+		reader.skip(length);
 	}
 
 	return { version, chains };
@@ -182,7 +185,7 @@ export function parseMorx(reader: Reader): MorxTable {
 
 function parseMorxChain(reader: Reader): MorxChain {
 	const defaultFlags = reader.uint32();
-	const _chainLength = reader.uint32();
+	reader.skip(4); // chainLength
 	const nFeatureEntries = reader.uint32();
 	const nSubtables = reader.uint32();
 
@@ -209,6 +212,7 @@ function parseMorxChain(reader: Reader): MorxChain {
 
 function parseMorxSubtable(reader: Reader): MorxSubtable | null {
 	const length = reader.uint32();
+	if (length < 12) throw new RangeError("Invalid morx subtable length");
 	const coverageBits = reader.uint32();
 	const subFeatureFlags = reader.uint32();
 
@@ -219,11 +223,13 @@ function parseMorxSubtable(reader: Reader): MorxSubtable | null {
 		logical: (coverageBits & 0x10000000) !== 0,
 	};
 
+	if (coverageBits & 0x20000000) coverage.allDirections = true;
+
 	const subtableStart = reader.offset;
 	const subtableEnd = subtableStart + length - 12;
 	// Bound each parser to its own subtable: header offsets are relative to
 	// the subtable content, and lookup formats 0/4 need a real end boundary.
-	const body = reader.slice(subtableStart, Math.max(0, length - 12));
+	const body = reader.slice(subtableStart, length - 12);
 
 	let subtable: MorxSubtable | null = null;
 
@@ -271,26 +277,62 @@ function parseContextualSubtable(
 	coverage: MorxCoverage,
 	subFeatureFlags: uint32,
 ): MorxContextualSubtable {
-	const stateTableOffset = reader.offset;
 	const nClasses = reader.uint32();
-	const classTableOffset = reader.offset32();
-	const _stateArrayOffset = reader.offset32();
-	const _entryTableOffset = reader.offset32();
-	const _substitutionTableOffset = reader.offset32();
-
-	// Parse class table
-	const classTable = parseClassTable(
-		reader.sliceFrom(stateTableOffset + classTableOffset),
+	const classOffset = reader.offset32();
+	const stateOffset = reader.offset32();
+	const entryOffset = reader.offset32();
+	const substitutionOffset = reader.offset32();
+	const region = stateRegions(
+		reader,
+		classOffset,
+		stateOffset,
+		entryOffset,
+		substitutionOffset,
 	);
 
-	// Parse state array and entries (simplified)
-	const stateTable: StateTable<ContextualEntry> = {
+	const stateArray = readStates<ContextualEntry>(
+		region(stateOffset),
+		region(entryOffset),
 		nClasses,
-		classTable,
-		stateArray: [],
-	};
+		8,
+		(r) => ({
+			newState: r.uint16(),
+			flags: r.uint16(),
+			markIndex: r.uint16(),
+			currentIndex: r.uint16(),
+		}),
+		{ newState: 0, flags: 0, markIndex: 0xffff, currentIndex: 0xffff },
+	);
 
-	const substitutionTable: Map<GlyphId, GlyphId>[] = [];
+	// The directory has no explicit count. It ends at the first lookup.
+	// Lookup offsets can repeat or appear in any order. In particular,
+	// a format 0 lookup must stop before the next table.
+	const data = region(substitutionOffset);
+	const offsets: number[] = [];
+	let end = data.length;
+	while (data.offset + 4 <= end && offsets.length < 0xffff) {
+		const offset = data.offset32();
+		if (offset >= data.offset && offset < end) end = offset;
+		offsets.push(offset);
+	}
+	const starts = [
+		...new Set(offsets.filter((o) => o >= data.offset && o + 2 <= data.length)),
+	].sort((a, b) => a - b);
+	const lookups = new Map<number, Map<GlyphId, GlyphId>>();
+	for (let i = 0; i < starts.length; i++) {
+		const start = starts[i];
+		const length = (starts[i + 1] ?? data.length) - start;
+		if (length >= 2)
+			lookups.set(start, parseLookupTable(data.slice(start, length)).mapping);
+	}
+	const substitutionTable = offsets.map(
+		(offset) => lookups.get(offset) ?? new Map<GlyphId, GlyphId>(),
+	);
+	const stateTable = {
+		nClasses,
+		classTable: parseClassTable(region(classOffset)),
+		stateArray,
+	};
 
 	return {
 		type: MorxSubtableType.Contextual,
@@ -512,7 +554,13 @@ function parseInsertionSubtable(
  * format 0 runs to the end of the data and format 4 uses offsets relative to
  * the lookup table start.
  */
-function parseLookupTable(reader: Reader): LookupTable {
+export function parseLookupTable(
+	reader: Reader,
+	width: 2 | 4 = 2,
+	includeZero = false,
+): LookupTable {
+	const readValue = (data: Reader) =>
+		width === 4 ? data.uint32() : data.uint16();
 	const format = reader.uint16();
 	const mapping = new Map<GlyphId, GlyphId>();
 
@@ -520,8 +568,8 @@ function parseLookupTable(reader: Reader): LookupTable {
 		case 0: {
 			// Simple array: one value per glyph, bounded by the enclosing slice
 			let glyph = 0;
-			while (reader.hasRemaining(2)) {
-				mapping.set(glyph, reader.uint16());
+			while (reader.hasRemaining(width)) {
+				mapping.set(glyph, readValue(reader));
 				glyph++;
 			}
 			break;
@@ -535,7 +583,7 @@ function parseLookupTable(reader: Reader): LookupTable {
 			for (let i = 0; i < nUnits; i++) {
 				const lastGlyph = reader.uint16();
 				const firstGlyph = reader.uint16();
-				const value = reader.uint16();
+				const value = readValue(reader);
 				if (firstGlyph === 0xffff) continue; // binary-search terminator
 
 				for (let g = firstGlyph; g <= lastGlyph; g++) {
@@ -560,10 +608,10 @@ function parseLookupTable(reader: Reader): LookupTable {
 				if (count <= 0 || valueOffset >= reader.length) continue;
 				const values = reader.slice(
 					valueOffset,
-					Math.min(count * 2, reader.length - valueOffset),
+					Math.min(count * width, reader.length - valueOffset),
 				);
-				for (let g = 0; g < count && values.hasRemaining(2); g++) {
-					mapping.set(firstGlyph + g, values.uint16());
+				for (let g = 0; g < count && values.hasRemaining(width); g++) {
+					mapping.set(firstGlyph + g, readValue(values));
 				}
 			}
 			break;
@@ -576,7 +624,7 @@ function parseLookupTable(reader: Reader): LookupTable {
 
 			for (let i = 0; i < nUnits; i++) {
 				const glyph = reader.uint16();
-				const value = reader.uint16();
+				const value = readValue(reader);
 				if (glyph === 0xffff) continue;
 				mapping.set(glyph, value);
 			}
@@ -588,8 +636,8 @@ function parseLookupTable(reader: Reader): LookupTable {
 			const glyphCount = reader.uint16();
 
 			for (let i = 0; i < glyphCount; i++) {
-				const value = reader.uint16();
-				if (value !== 0) {
+				const value = readValue(reader);
+				if (includeZero || value !== 0) {
 					mapping.set(firstGlyph + i, value);
 				}
 			}

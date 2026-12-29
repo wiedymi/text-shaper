@@ -13,7 +13,6 @@ const emit = defineEmits<{
 const text = ref('Variable Font')
 const fontSize = ref(48)
 const axisValues = ref<Record<string, number>>({})
-const face = ref<any>(null)
 const svgOutput = ref('')
 
 const axes = computed(() => {
@@ -49,26 +48,23 @@ function initializeAxes() {
 }
 
 async function updateFace() {
-  if (!props.font || !isVariable.value) {
-    face.value = null
-    return
-  }
+  if (!props.font || !isVariable.value) return
 
   try {
     const { Face, shape, UnicodeBuffer, shapedTextToSVGWithVariation, glyphBufferToShapedGlyphs } = await import('text-shaper')
 
     // Create face with current axis values
-    face.value = new Face(props.font, axisValues.value)
-    emit('faceChanged', face.value)
+    const face = new Face(props.font, axisValues.value)
+    emit('faceChanged', face)
 
     // Shape and render
     const buffer = new UnicodeBuffer().addStr(text.value)
-    const result = shape(face.value, buffer)
+    const result = shape(face, buffer)
     const glyphs = glyphBufferToShapedGlyphs(result)
     svgOutput.value = shapedTextToSVGWithVariation(
       props.font,
       glyphs,
-      face.value.normalizedCoords,
+      face.normalizedCoords,
       { fontSize: fontSize.value }
     )
   } catch (e) {
@@ -126,7 +122,7 @@ function resetAllAxes() {
             <div class="axis-header">
               <span class="axis-tag">{{ axis.tag }}</span>
               <span class="axis-name" v-if="axis.name">{{ axis.name }}</span>
-              <span class="axis-value">{{ axisValues[axis.tag]?.toFixed(0) }}</span>
+              <span class="axis-value">{{ axisValues[axis.tag] }}</span>
               <button @click="resetAxis(axis.tag)" class="reset-btn" title="Reset to default">
                 ↺
               </button>
@@ -138,7 +134,7 @@ function resetAllAxes() {
                 v-model.number="axisValues[axis.tag]"
                 :min="axis.minValue"
                 :max="axis.maxValue"
-                :step="(axis.maxValue - axis.minValue) / 100"
+                step="any"
               />
               <span class="axis-max">{{ axis.maxValue }}</span>
             </div>

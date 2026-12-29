@@ -24,27 +24,27 @@ const transformedSvg = ref('')
 const error = ref('')
 
 async function generatePreviews() {
+  error.value = ''
+
   if (!props.font || !text.value) {
     originalSvg.value = ''
     transformedSvg.value = ''
     return
   }
 
-  error.value = ''
-
   try {
     const { getGlyphPath, pathToSVG, obliquePath, emboldenPath, condensePath } = await import('text-shaper')
     const svgScale = 10
 
     const characters = Array.from(text.value)
-    let xOffset = 0
-    let originalPaths: string[] = []
-    let transformedPaths: string[] = []
-
-    // Calculate total width and metrics for viewBox
-    let maxY = -Infinity
-    let minY = Infinity
-    let totalWidth = 0
+    const advanceScale = enableCondense.value ? condenseScale.value : 1
+    let advance = 0
+    const originalPaths: string[] = []
+    const transformedPaths: string[] = []
+    let minX = 0
+    let minY = 0
+    let maxX = 0
+    let maxY = 0
 
     for (const char of characters) {
       const codepoint = char.codePointAt(0) || 0
@@ -59,7 +59,7 @@ async function generatePreviews() {
 
       // Get original path
       const pathStr = pathToSVG(path, { flipY: false })
-      originalPaths.push(`<path d="${pathStr}" transform="translate(${xOffset * svgScale}, 0)"/>`)
+      originalPaths.push(`<path d="${pathStr}" transform="translate(${advance * svgScale}, 0)"/>`)
 
       // Apply transformations
       let transformedPath = path
@@ -78,25 +78,21 @@ async function generatePreviews() {
       }
 
       const transformedPathStr = pathToSVG(transformedPath, { flipY: false })
-      transformedPaths.push(`<path d="${transformedPathStr}" transform="translate(${xOffset * svgScale}, 0)"/>`)
+      const transformedOffset = advance * advanceScale
+      transformedPaths.push(`<path d="${transformedPathStr}" transform="translate(${transformedOffset * svgScale}, 0)"/>`)
 
-      // Update bounds
-      if (transformedPath.bounds) {
-        maxY = Math.max(maxY, transformedPath.bounds.yMax)
-        minY = Math.min(minY, transformedPath.bounds.yMin)
+      for (const [bounds, offset] of [
+        [path.bounds, advance],
+        [transformedPath.bounds, transformedOffset],
+      ] as const) {
+        if (!bounds) continue
+        minX = Math.min(minX, bounds.xMin + offset)
+        maxX = Math.max(maxX, bounds.xMax + offset)
+        minY = Math.min(minY, bounds.yMin)
+        maxY = Math.max(maxY, bounds.yMax)
       }
 
-      // Advance
-      const advanceWidth = props.font.advanceWidth(glyphId)
-      let scaledAdvance = advanceWidth
-
-      // Apply condense to advance as well
-      if (enableCondense.value) {
-        scaledAdvance = advanceWidth * condenseScale.value
-      }
-
-      xOffset += scaledAdvance
-      totalWidth = xOffset
+      advance += props.font.advanceWidth(glyphId)
     }
 
     if (originalPaths.length === 0) {
@@ -106,20 +102,17 @@ async function generatePreviews() {
       return
     }
 
-    if (!Number.isFinite(maxY)) {
-      maxY = 0
-      minY = 0
-    }
-
-    // Create viewBox with some padding
+    // Use one frame so the original and transformed previews share a scale.
     const padding = 50
+    const left = minX - padding
+    const right = Math.max(maxX, advance, advance * advanceScale) + padding
     const viewBoxMinY = (minY - padding) * svgScale
     const viewBoxHeight = (maxY - minY + padding * 2) * svgScale
-    const viewBoxWidth = (totalWidth + padding * 2) * svgScale
-    const viewBoxMinX = -padding * svgScale
+    const viewBoxWidth = (right - left) * svgScale
+    const viewBoxMinX = left * svgScale
 
     // Calculate display dimensions
-    const displayWidth = fontSize.value * ((totalWidth + padding * 2) / (maxY - minY || 100))
+    const displayWidth = fontSize.value * ((right - left) / (maxY - minY || 100))
     const displayHeight = fontSize.value
 
     originalSvg.value = `
@@ -127,7 +120,7 @@ async function generatePreviews() {
            width="${displayWidth}"
            height="${displayHeight}"
            style="transform: scaleY(-1)">
-        <line x1="${-padding * svgScale}" y1="0" x2="${(totalWidth + padding) * svgScale}" y2="0" stroke="#ccc" stroke-width="1" stroke-dasharray="4"/>
+        <line x1="${viewBoxMinX}" y1="0" x2="${right * svgScale}" y2="0" stroke="#ccc" stroke-width="1" stroke-dasharray="4"/>
         <g fill="currentColor">
           ${originalPaths.join('\n')}
         </g>
@@ -139,7 +132,7 @@ async function generatePreviews() {
            width="${displayWidth}"
            height="${displayHeight}"
            style="transform: scaleY(-1)">
-        <line x1="${-padding * svgScale}" y1="0" x2="${(totalWidth + padding) * svgScale}" y2="0" stroke="#ccc" stroke-width="1" stroke-dasharray="4"/>
+        <line x1="${viewBoxMinX}" y1="0" x2="${right * svgScale}" y2="0" stroke="#ccc" stroke-width="1" stroke-dasharray="4"/>
         <g fill="currentColor">
           ${transformedPaths.join('\n')}
         </g>

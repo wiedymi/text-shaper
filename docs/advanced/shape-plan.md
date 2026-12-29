@@ -43,31 +43,45 @@ Internally:
 1. Look up the script in GSUB/GPOS script list
 2. Find the language system (or use default)
 3. Collect enabled features (defaults + user overrides)
-4. For each enabled feature, collect its lookup indices
-5. Resolve lookups from the lookup list
-6. Handle feature variations for variable fonts
-7. Return plan with ordered lookups
+4. Select any alternate feature lookup lists for the current variation coordinates
+5. Collect and resolve lookup indices for the selected features
+6. Return the lookups in application order
 
 ## Default Features
+
+These are the horizontal defaults. For vertical text, set the buffer
+direction to `Direction.TTB` or `Direction.BTT`. The shaper selects
+`vert` and changes the horizontal defaults for that run.
 
 ### GSUB (Substitution)
 
 ```typescript
 const DEFAULT_GSUB_FEATURES = [
+  "rvrn", // Required variation alternates
   "ccmp", // Glyph composition/decomposition
   "locl", // Localized forms
   "rlig", // Required ligatures
   "rclt", // Required contextual alternates
   "calt", // Contextual alternates
+  "clig", // Contextual ligatures in horizontal text
   "liga", // Standard ligatures
 ];
 ```
+
+Horizontal plans also select directional features. Left-to-right plans
+use `ltra` and `ltrm`. Right-to-left plans use `rtla` and apply `rtlm`
+only to glyphs without an available Unicode mirror. An explicit `rtlm`
+setting overrides this default.
 
 ### GPOS (Positioning)
 
 ```typescript
 const DEFAULT_GPOS_FEATURES = [
   "kern", // Kerning
+  "curs", // Cursive attachment in horizontal text
+  "dist", // Distance adjustments in horizontal text
+  "abvm", // Above-base mark positioning
+  "blwm", // Below-base mark positioning
   "mark", // Mark positioning
   "mkmk", // Mark-to-mark positioning
 ];
@@ -196,10 +210,24 @@ for (const { index, lookup } of plan.gsubLookups) {
 
 ## Feature Order
 
-TextShaper collects the lookup indices for enabled features, removes duplicates, and applies them in lookup list order.
+For GSUB, TextShaper runs `rvrn` before other substitutions and uses script
+stages for scripts such as Devanagari and Newa. Lookups run in font lookup
+list order within each stage. Features in the same stage can share a lookup.
+In Indic and Myanmar shaping, `locl` and `ccmp` share a stage. They run
+within each syllable before the shaper changes glyph order.
+In horizontal Arabic and Syriac shaping, composition and localization run
+before the joining forms. Required Arabic ligatures then run before
+contextual substitutions. If the selected language lists `rclt` in GSUB
+or GPOS, contextual substitutions and standard ligatures share a stage.
+A lookup used in more than one stage runs once in each stage. GPOS uses
+font lookup list order.
+
+Khmer basic forms run within each syllable before presentation forms. By
+default, `cfar` applies to glyphs after COENG RO in the input syllable.
+The shaper keeps this selection when it moves COENG RO before the base.
 
 ```typescript
-// Features will be applied in font's order, not this order
+// This list selects features. The plan determines lookup order.
 shape(font, buffer, {
   features: [
     feature("kern"),
@@ -225,11 +253,12 @@ for (const { index, lookup } of plan.gsubLookups) {
 
 ### Script Fallback
 
-If the requested script is not found, TextShaper tries:
+For each layout table, TextShaper searches for these tags in order.
 
-1. Requested script (e.g., "arab")
-2. "DFLT" script
-3. "latn" script
+1. The modern OpenType tag, when applicable. For example, `dev2` for requested `deva` or `mym2` for requested `mymr`.
+2. The requested script, such as `deva` or `arab`.
+3. `DFLT`.
+4. `latn`.
 
 ```typescript
 // If font doesn't have "khmr" script

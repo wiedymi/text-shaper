@@ -327,7 +327,7 @@ const count = countGraphemes("👨‍👩‍👧‍👦Hello"); // 6 (family emo
 const graphemes = splitGraphemes("नमस्ते"); // Devanagari clusters
 
 // Split into words
-const words = splitWords("Hello World"); // ["Hello", " ", "World"]
+const words = splitWords("Hello World"); // ["Hello", "World"]
 ```
 
 ### Canvas Rendering
@@ -404,8 +404,12 @@ const textAtlas = buildStringAtlas(font, "Hello World!", {
   padding: 1,
 });
 
-// Convert to RGBA for WebGL texture
+// Create and upload the atlas texture
 const rgba = atlasToRGBA(atlas);
+const texture = gl.createTexture();
+if (!texture) throw new Error("Could not create the atlas texture");
+gl.bindTexture(gl.TEXTURE_2D, texture);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
 gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, atlas.bitmap.width, atlas.bitmap.rows,
               0, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
 
@@ -450,8 +454,8 @@ const uploadedFont = await Font.loadAsync(buffer);
 |----------|-------------|
 | `shape(font, buffer, options?)` | Shape text, returns new GlyphBuffer |
 | `shapeInto(font, buffer, glyphBuffer, options?)` | Shape into existing buffer (faster) |
-| `createShapePlan(font, options)` | Create reusable shape plan |
-| `getOrCreateShapePlan(font, options)` | Get cached or create shape plan |
+| `createShapePlan(font, script, language, direction, features?, axisCoords?)` | Create reusable shape plan |
+| `getOrCreateShapePlan(font, script, language, direction, features?, axisCoords?)` | Get cached or create shape plan |
 
 ### Rendering Functions
 
@@ -503,13 +507,16 @@ swash()                  // swsh
 
 ## Supported Tables
 
-### Required
-head, hhea, hmtx, maxp, cmap, loca, glyf, name, OS/2, post
+### Common sfnt tables
+head, hhea, hmtx, maxp, cmap, name, OS/2, post
 
 ### OpenType Layout
 GDEF, GSUB, GPOS, BASE
 
-### CFF
+### TrueType outlines
+loca, glyf
+
+### CFF outlines
 CFF, CFF2
 
 ### Variable Fonts

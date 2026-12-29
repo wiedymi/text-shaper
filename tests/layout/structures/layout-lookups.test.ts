@@ -58,6 +58,22 @@ for (const [name, parse] of [
 	["GSUB", parseGsub],
 	["GPOS", parseGpos],
 ] as const) {
+	test(`${name} keeps omitted script and feature lists empty`, () => {
+		const data = new DataView(new ArrayBuffer(12));
+		data.setUint16(0, 1);
+		for (const [scripts, features] of [
+			[0, 0],
+			[10, 0],
+			[0, 10],
+		] as const) {
+			data.setUint16(4, scripts);
+			data.setUint16(6, features);
+			const table = parse(new Reader(data));
+			expect(table.scriptList.scripts).toEqual([]);
+			expect(table.featureList.features).toEqual([]);
+		}
+	});
+
 	test(`${name} treats a zero lookup list offset as an empty list`, () => {
 		// A default script, no features and no lookup directory.
 		const words = [

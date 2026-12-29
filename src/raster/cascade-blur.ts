@@ -15,7 +15,8 @@
  * Traditional Gaussian: O(r) per pixel where r is radius
  */
 
-import { gaussianBlur } from "./blur.ts";
+import { convertBitmap, copyBitmap, getRowOffset } from "./bitmap-utils.ts";
+import { gaussianBlurXY } from "./blur.ts";
 import { type Bitmap, PixelMode } from "./types.ts";
 
 const PI = Math.PI;
@@ -168,7 +169,7 @@ function findBestMethod(r2: number): BlurMethod {
 		// frexp equivalent: extract exponent
 		const sqrtVal = Math.sqrt(0.11569 * r2 + 0.20591047);
 		level = Math.floor(Math.log2(sqrtVal)) + 1;
-		const frac = sqrtVal / 2 ** (level - 1) - 1; // Fractional part [0, 1)
+		const frac = sqrtVal / 2 ** level; // frexp mantissa in [0.5, 1)
 
 		const mul = 0.25 ** level;
 		radius = 8 - Math.floor((10.1525 + 0.8335 * mul) * (1 - frac));
@@ -189,6 +190,7 @@ function findBestMethod(r2: number): BlurMethod {
  * Shrink image horizontally by factor of 2
  * Uses smooth kernel [1, 5, 10, 10, 5, 1]/32
  */
+const shrinkWeights = [1, 5, 10, 10, 5, 1];
 function shrinkHorz(
 	dst: Float32Array,
 	src: Float32Array,
@@ -204,16 +206,12 @@ function shrinkHorz(
 		const dstRow = y * dstStride;
 
 		for (let x = 0; x < newW; x++) {
-			const sx = x * 2;
-
-			// Kernel: [1, 5, 10, 10, 5, 1]/32
+			// The expanded image is surrounded by transparent pixels.
 			let sum = 0;
-			sum += (src[srcRow + Math.max(0, sx - 2)] ?? 0) * 1;
-			sum += (src[srcRow + Math.max(0, sx - 1)] ?? 0) * 5;
-			sum += (src[srcRow + Math.min(w - 1, sx)] ?? 0) * 10;
-			sum += (src[srcRow + Math.min(w - 1, sx + 1)] ?? 0) * 10;
-			sum += (src[srcRow + Math.min(w - 1, sx + 2)] ?? 0) * 5;
-			sum += (src[srcRow + Math.min(w - 1, sx + 3)] ?? 0) * 1;
+			for (let k = 0; k < shrinkWeights.length; k++) {
+				const sx = x * 2 - 4 + k;
+				if (sx >= 0 && sx < w) sum += src[srcRow + sx] * shrinkWeights[k];
+			}
 
 			dst[dstRow + x] = sum / 32;
 		}
@@ -235,15 +233,12 @@ function shrinkVert(
 
 	for (let x = 0; x < w; x++) {
 		for (let y = 0; y < newH; y++) {
-			const sy = y * 2;
-
 			let sum = 0;
-			sum += (src[Math.max(0, sy - 2) * srcStride + x] ?? 0) * 1;
-			sum += (src[Math.max(0, sy - 1) * srcStride + x] ?? 0) * 5;
-			sum += (src[Math.min(h - 1, sy) * srcStride + x] ?? 0) * 10;
-			sum += (src[Math.min(h - 1, sy + 1) * srcStride + x] ?? 0) * 10;
-			sum += (src[Math.min(h - 1, sy + 2) * srcStride + x] ?? 0) * 5;
-			sum += (src[Math.min(h - 1, sy + 3) * srcStride + x] ?? 0) * 1;
+			for (let k = 0; k < shrinkWeights.length; k++) {
+				const sy = y * 2 - 4 + k;
+				if (sy >= 0 && sy < h)
+					sum += src[sy * srcStride + x] * shrinkWeights[k];
+			}
 
 			dst[y * dstStride + x] = sum / 32;
 		}
@@ -268,22 +263,12 @@ function expandHorz(
 		const dstRow = y * dstStride;
 
 		for (let x = 0; x < newW; x++) {
-			const sx = Math.floor((x - 2) / 2);
-			const odd = (x - 2) & 1;
-
-			let sum = 0;
-			if (odd === 0) {
-				// Even position: [1, 10, 5]/16 from left neighbor, [5, 10, 1]/16 from right
-				sum += (src[srcRow + Math.max(0, Math.min(w - 1, sx - 1))] ?? 0) * 1;
-				sum += (src[srcRow + Math.max(0, Math.min(w - 1, sx))] ?? 0) * 30;
-				sum += (src[srcRow + Math.max(0, Math.min(w - 1, sx + 1))] ?? 0) * 1;
-			} else {
-				// Odd position: interpolate between neighbors
-				sum += (src[srcRow + Math.max(0, Math.min(w - 1, sx))] ?? 0) * 16;
-				sum += (src[srcRow + Math.max(0, Math.min(w - 1, sx + 1))] ?? 0) * 16;
-			}
-
-			dst[dstRow + x] = sum / 32;
+			const sx = Math.floor(x / 2);
+			const prev = sx >= 2 ? src[srcRow + sx - 2] : 0;
+			const center = sx >= 1 && sx <= w ? src[srcRow + sx - 1] : 0;
+			const next = sx < w ? src[srcRow + sx] : 0;
+			dst[dstRow + x] =
+				(10 * center + (x & 1 ? prev + 5 * next : 5 * prev + next)) / 16;
 		}
 	}
 }
@@ -303,25 +288,12 @@ function expandVert(
 
 	for (let x = 0; x < w; x++) {
 		for (let y = 0; y < newH; y++) {
-			const sy = Math.floor((y - 2) / 2);
-			const odd = (y - 2) & 1;
-
-			let sum = 0;
-			if (odd === 0) {
-				sum +=
-					(src[Math.max(0, Math.min(h - 1, sy - 1)) * srcStride + x] ?? 0) * 1;
-				sum +=
-					(src[Math.max(0, Math.min(h - 1, sy)) * srcStride + x] ?? 0) * 30;
-				sum +=
-					(src[Math.max(0, Math.min(h - 1, sy + 1)) * srcStride + x] ?? 0) * 1;
-			} else {
-				sum +=
-					(src[Math.max(0, Math.min(h - 1, sy)) * srcStride + x] ?? 0) * 16;
-				sum +=
-					(src[Math.max(0, Math.min(h - 1, sy + 1)) * srcStride + x] ?? 0) * 16;
-			}
-
-			dst[y * dstStride + x] = sum / 32;
+			const sy = Math.floor(y / 2);
+			const prev = sy >= 2 ? src[(sy - 2) * srcStride + x] : 0;
+			const center = sy >= 1 && sy <= h ? src[(sy - 1) * srcStride + x] : 0;
+			const next = sy < h ? src[sy * srcStride + x] : 0;
+			dst[y * dstStride + x] =
+				(10 * center + (y & 1 ? prev + 5 * next : 5 * prev + next)) / 16;
 		}
 	}
 }
@@ -347,14 +319,13 @@ function blurHorz(
 
 		for (let x = 0; x < newW; x++) {
 			const cx = x - radius;
-			let sum = 0;
-
-			// Apply symmetric kernel
-			for (let i = 0; i < radius; i++) {
-				const left = Math.max(0, Math.min(w - 1, cx - i - 1));
-				const right = Math.max(0, Math.min(w - 1, cx + i));
-				sum +=
-					((src[srcRow + left] ?? 0) + (src[srcRow + right] ?? 0)) * coeff[i];
+			const center = cx >= 0 && cx < w ? src[srcRow + cx] : 0;
+			let sum = center;
+			// Center weight is one minus the sum of both sides.
+			for (let i = 1; i <= radius; i++) {
+				const left = cx >= i && cx - i < w ? src[srcRow + cx - i] : 0;
+				const right = cx + i >= 0 && cx + i < w ? src[srcRow + cx + i] : 0;
+				sum += (left + right - 2 * center) * coeff[i - 1];
 			}
 
 			dst[dstRow + x] = sum;
@@ -380,15 +351,13 @@ function blurVert(
 	for (let x = 0; x < w; x++) {
 		for (let y = 0; y < newH; y++) {
 			const cy = y - radius;
-			let sum = 0;
-
-			for (let i = 0; i < radius; i++) {
-				const top = Math.max(0, Math.min(h - 1, cy - i - 1));
-				const bottom = Math.max(0, Math.min(h - 1, cy + i));
-				sum +=
-					((src[top * srcStride + x] ?? 0) +
-						(src[bottom * srcStride + x] ?? 0)) *
-					coeff[i];
+			const center = cy >= 0 && cy < h ? src[cy * srcStride + x] : 0;
+			let sum = center;
+			for (let i = 1; i <= radius; i++) {
+				const top = cy >= i && cy - i < h ? src[(cy - i) * srcStride + x] : 0;
+				const bottom =
+					cy + i >= 0 && cy + i < h ? src[(cy + i) * srcStride + x] : 0;
+				sum += (top + bottom - 2 * center) * coeff[i - 1];
 			}
 
 			dst[y * dstStride + x] = sum;
@@ -397,47 +366,43 @@ function blurVert(
 }
 
 /**
- * Cascade blur for RGBA bitmaps - uses gaussianBlur which handles multi-channel
- * For RGBA, we fall back to the standard gaussian blur since cascade is optimized
- * for single-channel grayscale bitmaps.
- */
-function cascadeBlurRGBA(
-	bitmap: Bitmap,
-	radiusX: number,
-	radiusY: number,
-): Bitmap {
-	// For RGBA, use the standard gaussianBlur which handles multi-channel correctly
-	// Use average of radiusX and radiusY since gaussianBlur only supports single radius
-	const avgRadius = (radiusX + radiusY) / 2;
-	return gaussianBlur(bitmap, avgRadius);
-}
-
-/**
  * Cascade Gaussian blur with asymmetric X/Y radii
  * High-performance blur using pyramid scaling for large radii
+ * Converts Mono to Gray. LCD, LCD_V, and RGBA use separable Gaussian blur on a copy.
  * @param bitmap Input bitmap to blur
  * @param radiusX Blur radius along X axis in pixels
  * @param radiusY Blur radius along Y axis in pixels (defaults to radiusX)
- * @returns New bitmap with blur applied (dimensions may change)
+ * @returns The input when both radii are zero or less. Otherwise a new bitmap whose dimensions can change.
  */
 export function cascadeBlur(
 	bitmap: Bitmap,
 	radiusX: number,
 	radiusY: number = radiusX,
 ): Bitmap {
+	return cascadeBlurWithPadding(bitmap, radiusX, radiusY).bitmap;
+}
+
+/** Retain the leading padding for callers that track a glyph origin. */
+export function cascadeBlurWithPadding(
+	bitmap: Bitmap,
+	radiusX: number,
+	radiusY: number,
+): { bitmap: Bitmap; left: number; top: number } {
 	if (radiusX <= 0 && radiusY <= 0) {
-		return bitmap;
+		return { bitmap, left: 0, top: 0 };
+	}
+	if (bitmap.pixelMode === PixelMode.Mono) {
+		bitmap = convertBitmap(bitmap, PixelMode.Gray);
+	} else if (bitmap.pixelMode !== PixelMode.Gray) {
+		return {
+			bitmap: gaussianBlurXY(copyBitmap(bitmap), radiusX, radiusY),
+			left: 0,
+			top: 0,
+		};
 	}
 
-	// Handle RGBA bitmaps - fall back to gaussianBlur which handles multi-channel
-	if (bitmap.pixelMode === PixelMode.RGBA) {
-		return cascadeBlurRGBA(bitmap, radiusX, radiusY);
-	}
-
-	// Grayscale cascade blur implementation
-	const r2x = radiusX * radiusX;
-	const r2y = radiusY * radiusY;
-
+	const r2x = Math.max(radiusX, 0) ** 2;
+	const r2y = Math.max(radiusY, 0) ** 2;
 	const blurX = findBestMethod(r2x);
 	const blurY = findBestMethod(r2y);
 
@@ -445,10 +410,15 @@ export function cascadeBlur(
 	let h = bitmap.rows;
 
 	// Calculate output dimensions
-	const offsetX = ((2 * blurX.radius + 9) << blurX.level) - 5;
-	const offsetY = ((2 * blurY.radius + 9) << blurY.level) - 5;
-	const endW = ((w + offsetX) & ~((1 << blurX.level) - 1)) - 4;
-	const endH = ((h + offsetY) & ~((1 << blurY.level) - 1)) - 4;
+	const scaleX = 2 ** blurX.level;
+	const scaleY = 2 ** blurY.level;
+	const endW =
+		(Math.floor((w - 5) / scaleX) + 2 * blurX.radius + 9) * scaleX - 4;
+	const endH =
+		(Math.floor((h - 5) / scaleY) + 2 * blurY.radius + 9) * scaleY - 4;
+	if (!Number.isSafeInteger(endW * endH)) {
+		throw new RangeError("Cascade blur output is too large");
+	}
 
 	// Allocate working buffers (use Float32 for precision during cascade)
 	const maxSize = Math.max(w * h, endW * endH) * 2;
@@ -458,7 +428,7 @@ export function cascadeBlur(
 	// Unpack bitmap to float buffer
 	for (let y = 0; y < h; y++) {
 		for (let x = 0; x < w; x++) {
-			buf0[y * w + x] = bitmap.buffer[y * bitmap.pitch + x] ?? 0;
+			buf0[y * w + x] = bitmap.buffer[getRowOffset(bitmap, y) + x] ?? 0;
 		}
 	}
 
@@ -527,21 +497,25 @@ export function cascadeBlur(
 	}
 
 	return {
-		buffer: outBuffer,
-		width: outWidth,
-		rows: outHeight,
-		pitch: outWidth,
-		pixelMode: PixelMode.Gray,
-		numGrays: 256,
+		left: (blurX.radius + 4) * scaleX - 4,
+		top: (blurY.radius + 4) * scaleY - 4,
+		bitmap: {
+			buffer: outBuffer,
+			width: outWidth,
+			rows: outHeight,
+			pitch: outWidth,
+			pixelMode: PixelMode.Gray,
+			numGrays: 256,
+		},
 	};
 }
 
 /**
  * Fast Gaussian blur using cascade algorithm
- * This is the recommended blur function for large radii (> 3 pixels)
+ * Uses the same pixel-mode rules as cascadeBlur.
  * @param bitmap Input bitmap to blur
  * @param radius Blur radius in pixels
- * @returns New bitmap with blur applied (dimensions may change)
+ * @returns The input when radius is zero or less. Otherwise a new bitmap whose dimensions can change.
  */
 export function fastGaussianBlur(bitmap: Bitmap, radius: number): Bitmap {
 	return cascadeBlur(bitmap, radius, radius);
@@ -549,8 +523,9 @@ export function fastGaussianBlur(bitmap: Bitmap, radius: number): Bitmap {
 
 /**
  * Adaptive blur that chooses the best algorithm based on radius
- * For small radii (≤ 3): uses simple separable Gaussian (more precise)
- * For large radii (> 3): uses cascade algorithm (faster)
+ * When both radii are at most 3, uses separable Gaussian blur. This modifies
+ * the input unless it is Mono, which returns a new Gray bitmap.
+ * Otherwise calls cascadeBlur.
  * @param bitmap Input bitmap to blur
  * @param radiusX Horizontal blur radius in pixels
  * @param radiusY Vertical blur radius in pixels (defaults to radiusX)
@@ -566,8 +541,7 @@ export function adaptiveBlur(
 
 	if (maxRadius <= 3) {
 		// For small radii, use simple Gaussian (more precise for small kernels)
-		// gaussianBlur only supports single radius, use average
-		return gaussianBlur(bitmap, (radiusX + ry) / 2);
+		return gaussianBlurXY(bitmap, radiusX, ry);
 	}
 	return cascadeBlur(bitmap, radiusX, ry);
 }

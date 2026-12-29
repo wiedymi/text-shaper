@@ -12,6 +12,8 @@ import {
 	findScript,
 	findLangSys,
 	getFeature,
+	findFeatureIndex,
+	layoutLookups,
 	parseLayoutTable,
 	selectedFeature,
 	preferredScript,
@@ -887,4 +889,132 @@ test("lookup offsets must fit in the owning table", () => {
 test("the optional mark filtering set must stay inside the lookup", () => {
 	const bytes = createBuffer(0, 1, 0, 4, 0, 1, 0, 16, 0, 0, 0, 3);
 	expect(() => parseLookupHeaders(new Reader(bytes, 0, 10))).toThrow();
+});
+
+for (const key of ["lookups", "featureVariations"] as const) {
+	test(`frozen layout tables allow lazy ${key} reads and reject replacement`, () => {
+		const reader = new Reader(createBuffer(
+			0, 1, 0, 1, 0, 0, 0, 0, 0, 14, 0, 0, 0, 24,
+			0, 1, 0, 4, 0, 1, 0, 0, 0, 0,
+			0, 1, 0, 0, 0, 0, 0, 0,
+		));
+		const parse = () => parseLayoutTable(reader.sliceFrom(0), (r) => ({ type: r.uint16() }));
+		const table = Object.freeze(parse());
+		const rows = Reflect.get(table, key);
+		expect(rows).toEqual(key === "lookups" ? [{ type: 1 }] : { majorVersion: 1, minorVersion: 0, featureVariationRecords: [] });
+		const replacement = key === "lookups" ? [] : undefined;
+		expect(() => Reflect.set(table, key, replacement)).toThrow(TypeError);
+		expect(() => Reflect.set(Object.create(table), key, replacement)).toThrow(TypeError);
+		expect(Reflect.get(table, key)).toBe(rows);
+		const editable = Object.seal(parse());
+		expect(Reflect.set(editable, key, replacement)).toBe(true);
+		expect(Reflect.get(editable, key)).toBe(replacement);
+		const receiver = Object.freeze(Object.create(editable));
+		expect(() => Reflect.set(receiver, key, rows)).toThrow(TypeError);
+	});
+}
+
+for (const key of ["lookups", "featureVariations"] as const) {
+	test(`replacing inherited ${key} keeps the parsed layout table intact`, () => {
+		for (const warm of [false, true]) {
+			const reader = new Reader(createBuffer(
+				0, 1, 0, 1, 0, 0, 0, 0, 0, 14, 0, 0, 0, 24,
+				0, 1, 0, 4, 0, 1, 0, 0, 0, 0,
+				0, 1, 0, 0, 0, 0, 0, 0,
+			));
+			let parses = 0;
+			const table = parseLayoutTable(reader, (r) => {
+				parses++;
+				return { type: r.uint16() };
+			});
+			const previous = warm ? Reflect.get(table, key) : undefined;
+			if (warm) Object.seal(table);
+			const receiver = Object.create(table) as typeof table;
+			const replacement = key === "lookups" ? [] : undefined;
+			expect(Reflect.set(receiver, key, replacement)).toBe(true);
+			if (key === "lookups") {
+				expect(layoutLookups(receiver).length).toBe(0);
+				expect(layoutLookups(Object.create(receiver) as typeof table).length).toBe(0);
+				expect(layoutLookups(Object.create(table) as typeof table).length).toBe(1);
+				expect(parses).toBe(warm ? 1 : 0);
+				expect(layoutLookups(table).get(0)).toEqual({ type: 1 });
+			}
+			const retained = Reflect.get(table, key);
+			expect(retained).toEqual(key === "lookups" ? [{ type: 1 }] : {
+				majorVersion: 1, minorVersion: 0, featureVariationRecords: [],
+			});
+			if (warm) expect(retained).toBe(previous);
+			expect(Object.hasOwn(receiver, key)).toBe(true);
+			expect(Reflect.get(receiver, key)).toBe(replacement);
+			expect(Reflect.get(Object.create(table), key)).toBe(retained);
+			const nonextensible = Object.preventExtensions(Object.create(table, {
+				local: { value: true, writable: true },
+			}));
+			expect(() => Reflect.set(nonextensible, key, replacement)).toThrow(TypeError);
+			Object.seal(receiver);
+			expect(Reflect.set(table, key, retained, receiver)).toBe(true);
+			expect(Reflect.get(receiver, key)).toBe(retained);
+		}
+	});
+}
+
+test("script selection honors a public override over the cold directory", () => {
+	const latin = 0x6c61746e;
+	const greek = 0x6772656b;
+	const load = () => {
+		const reader = new Reader(createBuffer(
+			0, 1, 0, 0, 0, 12, 0, 10, 0, 10, 0, 0,
+			0, 1, 0x6c, 0x61, 0x74, 0x6e, 0, 8, 0, 0, 0, 0,
+		));
+		return parseLayoutTable(reader, () => null).scriptList;
+	};
+	const script = { defaultLangSys: null, langSysRecords: [] };
+	const scripts = [{ scriptTag: greek, script }];
+	const owner = load();
+	const child = Object.create(owner, {
+		scripts: { value: scripts },
+	}) as typeof owner;
+	const grandchild = Object.create(child) as typeof owner;
+	for (const list of [child, grandchild]) {
+		expect(list.scripts).toBe(scripts);
+		expect(findScript(list, latin)).toBeNull();
+		expect(preferredScript(list, latin, greek)).toBe(script);
+	}
+	expect(findScript(owner, latin)).not.toBeNull();
+	expect(findScript(owner, greek)).toBeNull();
+
+	const direct = load();
+	Object.defineProperty(direct, "scripts", { get: () => scripts });
+	expect(findScript(direct, greek)).toBe(script);
+	expect(findScript(direct, latin)).toBeNull();
+});
+
+test("feature selection honors a public override over the cold directory", () => {
+	const liga = 0x6c696761;
+	const vert = 0x76657274;
+	const replacement = {
+		featureTag: vert,
+		feature: { featureParamsOffset: 0, lookupListIndices: [11] },
+	};
+	const owner = oneFeature(1);
+	const features = [replacement];
+	const child = Object.create(owner, {
+		features: { value: features },
+	}) as typeof owner;
+	const grandchild = Object.create(child) as typeof owner;
+	for (const list of [child, grandchild]) {
+		expect(list.features).toBe(features);
+		expect(getFeature(list, 0)).toBe(replacement);
+		expect(selectedFeature(list, 0, new Set([liga]))).toBeNull();
+		expect(selectedFeature(list, 0, new Set([vert]))).toBe(replacement);
+		expect(findFeatureIndex(list, liga)).toBe(-1);
+		expect(findFeatureIndex(list, vert)).toBe(0);
+	}
+	expect(getFeature(owner, 0)?.feature.lookupListIndices).toEqual([7]);
+	expect(findFeatureIndex(owner, liga)).toBe(0);
+
+	const direct = oneFeature(1);
+	Object.defineProperty(direct, "features", { get: () => features });
+	expect(getFeature(direct, 0)).toBe(replacement);
+	expect(findFeatureIndex(direct, vert)).toBe(0);
 });

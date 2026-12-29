@@ -53,7 +53,8 @@ export interface GdefTable {
 	readonly itemVariationStore?: ItemVariationStore | null;
 }
 
-export function parseGdef(reader: Reader): GdefTable {
+export function parseGdef(source: Reader): GdefTable {
+	const reader = source.offset ? source.sliceFrom(source.offset) : source;
 	const majorVersion = reader.uint16();
 	const minorVersion = reader.uint16();
 
@@ -100,7 +101,15 @@ export function parseGdef(reader: Reader): GdefTable {
 			return attachList;
 		},
 		set attachList(value) {
-			attachList = value;
+			if (Object.isFrozen(table)) throw new TypeError("Frozen GDEF table");
+			if (this === table) attachList = value;
+			else
+				Object.defineProperty(this, "attachList", {
+					value,
+					writable: true,
+					configurable: true,
+					enumerable: true,
+				});
 		},
 		get ligCaretList() {
 			if (ligCaretList === undefined)
@@ -110,7 +119,15 @@ export function parseGdef(reader: Reader): GdefTable {
 			return ligCaretList;
 		},
 		set ligCaretList(value) {
-			ligCaretList = value;
+			if (Object.isFrozen(table)) throw new TypeError("Frozen GDEF table");
+			if (this === table) ligCaretList = value;
+			else
+				Object.defineProperty(this, "ligCaretList", {
+					value,
+					writable: true,
+					configurable: true,
+					enumerable: true,
+				});
 		},
 		markAttachClassDef,
 		markGlyphSets,
@@ -139,6 +156,7 @@ export function parseGdef(reader: Reader): GdefTable {
 }
 
 export function parseAttachList(reader: Reader): Map<GlyphId, AttachPoint> {
+	const start = reader.offset;
 	const coverageOffset = reader.offset16();
 	const glyphCount = reader.uint16();
 
@@ -146,7 +164,7 @@ export function parseAttachList(reader: Reader): Map<GlyphId, AttachPoint> {
 	const attachPointOffsets = reader.uint16Array(glyphCount);
 
 	// Parse coverage to get glyph IDs
-	const coverageReader = reader.sliceFrom(coverageOffset);
+	const coverageReader = reader.sliceFrom(start + coverageOffset);
 	const format = coverageReader.uint16();
 
 	const glyphIds: GlyphId[] = [];
@@ -174,7 +192,7 @@ export function parseAttachList(reader: Reader): Map<GlyphId, AttachPoint> {
 		const glyphId = glyphIds[i];
 		if (glyphId === undefined) continue;
 
-		const pointReader = reader.sliceFrom(offset);
+		const pointReader = reader.sliceFrom(start + offset);
 		const pointCount = pointReader.uint16();
 		const typedIndices = pointReader.uint16Array(pointCount);
 		const pointIndices = new Array(typedIndices.length);
@@ -188,6 +206,7 @@ export function parseAttachList(reader: Reader): Map<GlyphId, AttachPoint> {
 }
 
 export function parseLigCaretList(reader: Reader): Map<GlyphId, LigatureCaret> {
+	const start = reader.offset;
 	const coverageOffset = reader.offset16();
 	const ligGlyphCount = reader.uint16();
 
@@ -195,7 +214,7 @@ export function parseLigCaretList(reader: Reader): Map<GlyphId, LigatureCaret> {
 	const ligGlyphOffsets = reader.uint16Array(ligGlyphCount);
 
 	// Parse coverage to get glyph IDs
-	const coverageReader = reader.sliceFrom(coverageOffset);
+	const coverageReader = reader.sliceFrom(start + coverageOffset);
 	const format = coverageReader.uint16();
 
 	const glyphIds: GlyphId[] = [];
@@ -219,7 +238,7 @@ export function parseLigCaretList(reader: Reader): Map<GlyphId, LigatureCaret> {
 	// Parse ligature glyphs
 	const result = new Map<GlyphId, LigatureCaret>();
 	for (let i = 0; i < ligGlyphOffsets.length; i++) {
-		const offset = ligGlyphOffsets[i]!;
+		const offset = start + ligGlyphOffsets[i]!;
 		const glyphId = glyphIds[i];
 		if (glyphId === undefined) continue;
 
@@ -270,6 +289,7 @@ function deferredMarkSets(reader: Reader, offset: number): MarkGlyphSets {
 }
 
 function readMarkSets(reader: Reader) {
+	const start = reader.offset;
 	const _format = reader.uint16();
 	const markSetCount = reader.uint16();
 
@@ -278,7 +298,7 @@ function readMarkSets(reader: Reader) {
 	reader.ensureRemaining(markSetCount * 4);
 	const markSets = new Array<Coverage | undefined>(markSetCount);
 	for (let i = 0; i < markSetCount; i++) {
-		const table = reader.sliceFrom(reader.uint32());
+		const table = reader.sliceFrom(start + reader.uint32());
 		table.ensureRemaining(2);
 		const format = table.peek(() => table.uint16());
 		if (format === 1 || format === 2) markSets[i] = parseCoverage(table);

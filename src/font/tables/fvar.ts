@@ -67,6 +67,7 @@ export const AxisTags = {
  * @returns Parsed fvar table with variation axes and instances
  */
 export function parseFvar(reader: Reader): FvarTable {
+	const tableStart = reader.offset;
 	const majorVersion = reader.uint16();
 	const minorVersion = reader.uint16();
 	const axesArrayOffset = reader.offset16();
@@ -75,10 +76,23 @@ export function parseFvar(reader: Reader): FvarTable {
 	const axisSize = reader.uint16();
 	const instanceCount = reader.uint16();
 	const instanceSize = reader.uint16();
+	const minimumInstanceSize = 4 + axisCount * 4;
+
+	// Check both arrays before decoding records. Their declared strides may
+	// include extensions, but each must cover the fields of the current format.
+	if (
+		axesArrayOffset < reader.offset - tableStart ||
+		(axisCount > 0 && axisSize < 20) ||
+		(instanceCount > 0 && instanceSize < minimumInstanceSize) ||
+		axesArrayOffset + axisCount * axisSize + instanceCount * instanceSize >
+			reader.length - tableStart
+	) {
+		throw new RangeError("Invalid fvar record size or table length");
+	}
 
 	// Parse axes
 	const axes: VariationAxis[] = [];
-	reader.seek(axesArrayOffset);
+	reader.seek(tableStart + axesArrayOffset);
 
 	for (let i = 0; i < axisCount; i++) {
 		const axisStart = reader.offset;
@@ -104,7 +118,7 @@ export function parseFvar(reader: Reader): FvarTable {
 
 	// Parse instances
 	const instances: NamedInstance[] = [];
-	const hasPostScriptNameId = instanceSize >= 4 + axisCount * 4 + 2;
+	const hasPostScriptNameId = instanceSize >= minimumInstanceSize + 2;
 
 	for (let i = 0; i < instanceCount; i++) {
 		const instanceStart = reader.offset;

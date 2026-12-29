@@ -20,16 +20,46 @@
  * - On overflow, band is bisected and retried
  */
 
+import { type GlyphPath, STROKE_LOCAL_OVERLAP } from "../render/path.ts";
 import { CellBuffer, PoolOverflowError } from "./cell.ts";
-import { abs, ONE_PIXEL, PIXEL_BITS, PIXEL_MASK } from "./fixed-point.ts";
+import { correctFillCoverage } from "./fill-coverage.ts";
+import {
+	abs,
+	mulDiv,
+	ONE_PIXEL,
+	PIXEL_BITS,
+	PIXEL_MASK,
+	truncPixel,
+} from "./fixed-point.ts";
+import { decomposePath } from "./outline-decompose.ts";
+import { scanStrokeCoverage } from "./stroke-coverage.ts";
 import type { Bitmap, FillRule, Span } from "./types.ts";
 import { FillRule as FillRuleEnum, PixelMode } from "./types.ts";
 
-/** Maximum band bisection depth (like FreeType's 32 bands stack) */
-const MAX_BAND_DEPTH = 32;
+/** Maximum initial band height, in pixels. */
+export const RASTER_BAND_HEIGHT = 256;
 
 /** Span buffer size for direct rendering */
 const MAX_GRAY_SPANS = 16;
+
+// Both endpoints and their difference must fit a signed 32-bit word.
+function fitsLineRange(x: number, y: number): boolean {
+	return abs(x) <= 0x3fffffff && abs(y) <= 0x3fffffff;
+}
+
+// Interpolate from the smaller value so truncation always rounds down,
+// including descending edges. mulDiv widens products when necessary.
+function interpolate(
+	at: number,
+	a: number,
+	b: number,
+	x: number,
+	y: number,
+): number {
+	return (
+		Math.min(x, y) + mulDiv(abs(at - (x < y ? a : b)), abs(y - x), abs(b - a))
+	);
+}
 
 /**
  * Rasterizer state
@@ -42,6 +72,7 @@ export class GrayRaster {
 	private y: number = 0;
 
 	// Clip bounds in pixels
+	private minX: number = 0;
 	private minY: number = 0;
 	private maxX: number = 0;
 	private maxY: number = 0;
@@ -52,6 +83,7 @@ export class GrayRaster {
 	// still runs in JS and funnels through renderLine, so the recorded stream is
 	// exactly the post-flatten polyline the scalar sweep would rasterize.
 	private recording = false;
+	private recordFits = true;
 	private cmd: Int32Array = new Int32Array(3072);
 	private cmdLen = 0;
 
@@ -59,15 +91,137 @@ export class GrayRaster {
 		this.cells = new CellBuffer(cellPoolSize);
 	}
 
+	renderOverlaidStroke(
+		bitmap: Bitmap,
+		path: GlyphPath,
+		scaleX: number,
+		scaleY: number,
+		offsetX: number,
+		offsetY: number,
+		overlapOnly = false,
+	): boolean {
+		return scanStrokeCoverage(
+			path,
+			bitmap.width,
+			bitmap.rows,
+			scaleX,
+			scaleY,
+			offsetX,
+			offsetY,
+			(x, y, coverage) => this.replaceCoverage(bitmap, x, y, coverage),
+			overlapOnly,
+		);
+	}
+
+	correctPathCoverage(
+		bitmap: Bitmap,
+		path: GlyphPath,
+		scaleX: number,
+		scaleY: number,
+		offsetX: number,
+		offsetY: number,
+		fillRule: FillRule,
+	): void {
+		if (
+			fillRule === FillRuleEnum.NonZero &&
+			((path.flags ?? 0) & STROKE_LOCAL_OVERLAP) !== 0
+		) {
+			this.renderOverlaidStroke(
+				bitmap,
+				path,
+				scaleX,
+				scaleY,
+				offsetX,
+				offsetY,
+				true,
+			);
+			return;
+		}
+		correctFillCoverage(
+			path,
+			bitmap.width,
+			bitmap.rows,
+			scaleX,
+			scaleY,
+			offsetX,
+			offsetY,
+			fillRule,
+			(x, y, coverage) => this.replaceCoverage(bitmap, x, y, coverage),
+		);
+	}
+
+	renderTextGlyph(
+		bitmap: Bitmap,
+		path: GlyphPath,
+		scale: number,
+		offsetX: number,
+		offsetY: number,
+		composite: boolean,
+	): void {
+		let corrections: { x: number; y: number; coverage: number }[] | undefined;
+		// Read the previous glyphs before the ordinary sweep touches these pixels.
+		correctFillCoverage(
+			path,
+			bitmap.width,
+			bitmap.rows,
+			scale,
+			-scale,
+			offsetX,
+			offsetY,
+			FillRuleEnum.NonZero,
+			(x, y, coverage) => {
+				if (composite) {
+					const row = y * bitmap.pitch;
+					if (bitmap.pixelMode === PixelMode.Mono) {
+						const dst = bitmap.buffer[row + (x >> 3)]!;
+						if ((dst & (1 << (7 - (x & 7)))) !== 0) coverage = 255;
+					} else {
+						coverage = this.compositeCoverage(bitmap, row, x, coverage);
+					}
+				}
+				corrections ??= [];
+				corrections.push({ x, y, coverage });
+			},
+		);
+		this.renderWithBands(
+			bitmap,
+			() => decomposePath(this, path, scale, offsetX, offsetY, true),
+			undefined,
+			FillRuleEnum.NonZero,
+			composite,
+		);
+		if (corrections) {
+			for (const { x, y, coverage } of corrections) {
+				this.replaceCoverage(bitmap, x, y, coverage);
+			}
+		}
+	}
+
+	private replaceCoverage(
+		bitmap: Bitmap,
+		x: number,
+		y: number,
+		coverage: number,
+	): void {
+		const row = y * bitmap.pitch;
+		if (bitmap.pixelMode === PixelMode.Mono && coverage < 128) {
+			bitmap.buffer[row + (x >> 3)] &= ~(1 << (7 - (x & 7)));
+		} else {
+			this.setPixel(bitmap, row, x, coverage, false);
+		}
+	}
+
 	beginRecord(): void {
 		this.recording = true;
+		this.recordFits = true;
 		this.cmdLen = 0;
 		this.x = 0;
 		this.y = 0;
 	}
 
-	endRecord(): void {
+	endRecord(): boolean {
 		this.recording = false;
+		return this.recordFits;
 	}
 
 	getCmd(): Int32Array {
@@ -80,6 +234,7 @@ export class GrayRaster {
 	}
 
 	private pushCmd(op: number, x: number, y: number): void {
+		if (!fitsLineRange(x, y)) this.recordFits = false;
 		const n = this.cmdLen;
 		if (n + 3 > this.cmd.length) {
 			const grown = new Int32Array(this.cmd.length * 2);
@@ -96,10 +251,17 @@ export class GrayRaster {
 	 * Set clip rectangle (in pixels)
 	 */
 	setClip(minX: number, minY: number, maxX: number, maxY: number): void {
+		this.minX = minX;
 		this.minY = minY;
 		this.maxX = maxX;
 		this.maxY = maxY;
-		this.cells.setClip(minX, minY, maxX, maxY);
+		this.cells.setClip(minX - 1, minY, maxX, maxY);
+	}
+
+	// Accumulate all edges left of the clip in one invisible cell per row.
+	// The sweep needs their signed cover to know which visible spans are filled.
+	private setCell(x: number, y: number): void {
+		this.cells.setCurrentCellPixel(x < this.minX ? this.minX - 1 : x, y);
 	}
 
 	/**
@@ -129,7 +291,7 @@ export class GrayRaster {
 			this.pushCmd(0, x, y);
 			return;
 		}
-		this.cells.setCurrentCell(x, y);
+		this.setCell(truncPixel(x), truncPixel(y));
 	}
 
 	/**
@@ -148,6 +310,10 @@ export class GrayRaster {
 	private renderLine(toX: number, toY: number): void {
 		if (this.recording) {
 			this.pushCmd(1, toX, toY);
+			return;
+		}
+		if (!fitsLineRange(this.x, this.y) || !fitsLineRange(toX, toY)) {
+			this.renderWideLine(toX, toY);
 			return;
 		}
 		let ey1 = this.y >> PIXEL_BITS;
@@ -191,17 +357,17 @@ export class GrayRaster {
 
 			// First partial scanline
 			let delta = first - fy1;
-			this.cells.setCurrentCellPixel(exPix, ey1);
+			this.setCell(exPix, ey1);
 			this.cells.addArea(delta * twoFx, delta);
 			ey1 += incr;
 
 			// Full scanlines
-			this.cells.setCurrentCellPixel(exPix, ey1);
+			this.setCell(exPix, ey1);
 			delta = first + first - ONE_PIXEL;
 			while (ey1 !== ey2) {
 				this.cells.addArea(delta * twoFx, delta);
 				ey1 += incr;
-				this.cells.setCurrentCellPixel(exPix, ey1);
+				this.setCell(exPix, ey1);
 			}
 
 			// Last partial scanline
@@ -242,7 +408,7 @@ export class GrayRaster {
 		x = x2;
 		ey1 += incr;
 
-		this.cells.setCurrentCellPixel(x >> PIXEL_BITS, ey1);
+		this.setCell(x >> PIXEL_BITS, ey1);
 
 		// Full scanlines - use modular arithmetic to accumulate remainder
 		if (ey1 !== ey2) {
@@ -267,12 +433,59 @@ export class GrayRaster {
 				this.renderScanline(ey1, x, ONE_PIXEL - first, x2, first);
 				x = x2;
 				ey1 += incr;
-				this.cells.setCurrentCellPixel(x >> PIXEL_BITS, ey1);
+				this.setCell(x >> PIXEL_BITS, ey1);
 			}
 		}
 
 		// Last partial scanline
 		this.renderScanline(ey1, x, ONE_PIXEL - first, toX, fy2);
+	}
+
+	// For wide coordinates jump directly to the visible rows and cells.
+	// Walking every offscreen pixel would also wrap the normal 32-bit shifts.
+	private renderWideLine(x: number, y: number): void {
+		const x0 = this.x;
+		const y0 = this.y;
+		if (y === y0 || !Number.isFinite(x - x0) || !Number.isFinite(y - y0))
+			return;
+		const first = Math.max(this.minY, truncPixel(Math.min(y0, y)));
+		const end = Math.min(this.maxY, Math.ceil(Math.max(y0, y) / ONE_PIXEL));
+		const direction = y > y0 ? 1 : -1;
+		for (let row = first; row < end; row++) {
+			const top = Math.max(row * ONE_PIXEL, Math.min(y0, y));
+			const bottom = Math.min((row + 1) * ONE_PIXEL, Math.max(y0, y));
+			const a = interpolate(top, y0, y, x0, x);
+			const b = interpolate(bottom, y0, y, x0, x);
+			const left = Math.min(a, b);
+			const right = Math.max(a, b);
+			const firstX = truncPixel(left);
+			if (firstX >= this.maxX) continue;
+			if (a === b || right <= this.minX * ONE_PIXEL) {
+				const delta = direction * (bottom - top);
+				this.setCell(firstX, row);
+				this.cells.addArea(delta * 2 * (a & PIXEL_MASK), delta);
+				continue;
+			}
+			const sign = a < b ? direction : -direction;
+			const start = Math.max(firstX, this.minX);
+			const stop = Math.min(Math.ceil(right / ONE_PIXEL), this.maxX);
+			let from = Math.max(start * ONE_PIXEL, left);
+			let prev = interpolate(from, a, b, top, bottom);
+			if (firstX < start) {
+				// The invisible left cell carries winding into the clip.
+				this.setCell(firstX, row);
+				this.cells.addArea(0, sign * (prev - (a < b ? top : bottom)));
+			}
+			for (let col = start; col < stop; col++) {
+				const to = Math.min((col + 1) * ONE_PIXEL, right);
+				const next = interpolate(to, a, b, top, bottom);
+				const delta = sign * (next - prev);
+				this.setCell(col, row);
+				this.cells.addArea(delta * (from + to - 2 * col * ONE_PIXEL), delta);
+				from = to;
+				prev = next;
+			}
+		}
 	}
 
 	/**
@@ -290,7 +503,7 @@ export class GrayRaster {
 
 		// Trivial case: horizontal line
 		if (y1 === y2) {
-			this.cells.setCurrentCellPixel(ex2, ey);
+			this.setCell(ex2, ey);
 			return;
 		}
 
@@ -300,7 +513,7 @@ export class GrayRaster {
 		// Single cell case
 		if (ex1 === ex2) {
 			const delta = y2 - y1;
-			this.cells.setCurrentCellPixel(ex1, ey);
+			this.setCell(ex1, ey);
 			this.cells.addArea(delta * (fx1 + fx2), delta);
 			return;
 		}
@@ -332,12 +545,12 @@ export class GrayRaster {
 			delta--;
 			mod += absDx;
 		}
-		this.cells.setCurrentCellPixel(ex1, ey);
+		this.setCell(ex1, ey);
 		this.cells.addArea(delta * (fx1 + first), delta);
 
 		let y = y1 + delta;
 		let ex = ex1 + incr;
-		this.cells.setCurrentCellPixel(ex, ey);
+		this.setCell(ex, ey);
 
 		// Middle cells (full width) - use modular arithmetic
 		if (ex !== ex2) {
@@ -360,7 +573,7 @@ export class GrayRaster {
 				this.cells.addArea(delta * ONE_PIXEL, delta);
 				y += delta;
 				ex += incr;
-				this.cells.setCurrentCellPixel(ex, ey);
+				this.setCell(ex, ey);
 			}
 		}
 
@@ -415,12 +628,12 @@ export class GrayRaster {
 		}
 
 		// De Casteljau subdivision at t=0.5
-		const x12 = (x1 + cx) >> 1;
-		const y12 = (y1 + cy) >> 1;
-		const x23 = (cx + x3) >> 1;
-		const y23 = (cy + y3) >> 1;
-		const x123 = (x12 + x23) >> 1;
-		const y123 = (y12 + y23) >> 1;
+		const x12 = Math.floor((x1 + cx) / 2);
+		const y12 = Math.floor((y1 + cy) / 2);
+		const x23 = Math.floor((cx + x3) / 2);
+		const y23 = Math.floor((cy + y3) / 2);
+		const x123 = Math.floor((x12 + x23) / 2);
+		const y123 = Math.floor((y12 + y23) / 2);
 
 		// Recurse on both halves
 		this.subdivConic(x1, y1, x12, y12, x123, y123, level + 1);
@@ -472,18 +685,18 @@ export class GrayRaster {
 		) {
 			// Need to subdivide
 			// De Casteljau midpoints
-			const x12 = (x1 + cx1) >> 1;
-			const y12 = (y1 + cy1) >> 1;
-			const x23 = (cx1 + cx2) >> 1;
-			const y23 = (cy1 + cy2) >> 1;
-			const x34 = (cx2 + x4) >> 1;
-			const y34 = (cy2 + y4) >> 1;
-			const x123 = (x12 + x23) >> 1;
-			const y123 = (y12 + y23) >> 1;
-			const x234 = (x23 + x34) >> 1;
-			const y234 = (y23 + y34) >> 1;
-			const x1234 = (x123 + x234) >> 1;
-			const y1234 = (y123 + y234) >> 1;
+			const x12 = Math.floor((x1 + cx1) / 2);
+			const y12 = Math.floor((y1 + cy1) / 2);
+			const x23 = Math.floor((cx1 + cx2) / 2);
+			const y23 = Math.floor((cy1 + cy2) / 2);
+			const x34 = Math.floor((cx2 + x4) / 2);
+			const y34 = Math.floor((cy2 + y4) / 2);
+			const x123 = Math.floor((x12 + x23) / 2);
+			const y123 = Math.floor((y12 + y23) / 2);
+			const x234 = Math.floor((x23 + x34) / 2);
+			const y234 = Math.floor((y23 + y34) / 2);
+			const x1234 = Math.floor((x123 + x234) / 2);
+			const y1234 = Math.floor((y123 + y234) / 2);
 
 			this.subdivCubic(x1, y1, x12, y12, x123, y123, x1234, y1234, level + 1);
 			this.subdivCubic(x1234, y1234, x234, y234, x34, y34, x4, y4, level + 1);
@@ -503,13 +716,18 @@ export class GrayRaster {
 	 * For positive pitch: y=0 is at top of image (first row in buffer)
 	 * For negative pitch: y=0 is at bottom of image (last row in buffer)
 	 */
-	sweep(bitmap: Bitmap, fillRule: FillRule = FillRuleEnum.NonZero): void {
+	sweep(
+		bitmap: Bitmap,
+		fillRule: FillRule = FillRuleEnum.NonZero,
+		composite = false,
+	): void {
 		// Calculate origin offset for pitch direction
 		// Positive pitch (top-down): origin at start of buffer
 		// Negative pitch (bottom-up): origin at (rows-1)*|pitch| for y=0 to be at bottom
 		const pitch = bitmap.pitch;
 		const origin = pitch < 0 ? (bitmap.rows - 1) * -pitch : 0;
-		const bitmapWidth = bitmap.width;
+		const left = Math.max(0, this.minX);
+		const bitmapWidth = Math.min(bitmap.width, this.maxX);
 		const bitmapRows = bitmap.rows;
 
 		// Get interleaved cell array and ycells for direct iteration (avoids
@@ -540,7 +758,7 @@ export class GrayRaster {
 			if (y < 0 || y >= bitmapRows) continue;
 
 			let cover = 0;
-			let x = 0;
+			let x = left;
 			// For positive pitch: row = y * pitch (y=0 at top)
 			// For negative pitch: row = origin - y * |pitch| (y=0 at bottom)
 			const row = pitch < 0 ? origin - y * -pitch : y * pitch;
@@ -552,27 +770,25 @@ export class GrayRaster {
 				const cx = cells[base]!;
 
 				// Fill span from previous x to current cell
-				// FreeType: coverage = area >> (PIXEL_BITS * 2 + 1 - 8) = >> 9
 				if (cx > x && cover !== 0) {
-					const gray = this.applyFillRule(cover >> (PIXEL_BITS + 1), fillRule);
+					const gray = this.applyFillRule(cover, fillRule);
 					if (gray > 0) {
 						// Inline Math.max/min with ternary
-						const start = x < 0 ? 0 : x;
+						const start = x < left ? left : x;
 						const end = cx > bitmapWidth ? bitmapWidth : cx;
-						this.fillSpan(bitmap, row, start, end, gray);
+						this.fillSpan(bitmap, row, start, end, gray, composite);
 					}
 				}
 
 				// Compute anti-aliased coverage for this edge cell
-				// FreeType: cover += cell->cover * (ONE_PIXEL * 2)
-				//           area = cover - cell->area
-				// IMPORTANT: Update cover BEFORE calculating area (FreeType order)
-				cover += cells[base + 2]! * (ONE_PIXEL * 2);
-				const area = cover - cells[base + 1]!;
-				const gray = this.applyFillRule(area >> (PIXEL_BITS + 1), fillRule);
+				// Keep cover in subpixel units. Shifting the scaled sum
+				// would wrap it to zero at a winding count of 32,768.
+				cover += cells[base + 2]!;
+				const area = cover - cells[base + 1]! / (ONE_PIXEL * 2);
+				const gray = this.applyFillRule(Math.floor(area), fillRule);
 
-				if (gray > 0 && cx >= 0 && cx < bitmapWidth) {
-					this.setPixel(bitmap, row, cx, gray);
+				if (gray > 0 && cx >= left && cx < bitmapWidth) {
+					this.setPixel(bitmap, row, cx, gray, composite);
 				}
 
 				x = cx + 1;
@@ -581,9 +797,16 @@ export class GrayRaster {
 
 			// Fill remaining span
 			if (x < bitmapWidth && cover !== 0) {
-				const gray = this.applyFillRule(cover >> (PIXEL_BITS + 1), fillRule);
+				const gray = this.applyFillRule(cover, fillRule);
 				if (gray > 0) {
-					this.fillSpan(bitmap, row, x, bitmapWidth, gray);
+					this.fillSpan(
+						bitmap,
+						row,
+						Math.max(x, left),
+						bitmapWidth,
+						gray,
+						composite,
+					);
 				}
 			}
 		}
@@ -607,8 +830,16 @@ export class GrayRaster {
 		start: number,
 		end: number,
 		gray: number,
+		composite: boolean,
 	): void {
-		if (bitmap.pixelMode === PixelMode.Gray) {
+		// A span entirely left of the bitmap can have a negative end.
+		// TypedArray.fill treats a negative index as relative to the buffer end.
+		if (start >= end) return;
+		if (composite && gray < 255) {
+			for (let x = start; x < end; x++) {
+				this.setPixel(bitmap, row, x, gray, true);
+			}
+		} else if (bitmap.pixelMode === PixelMode.Gray) {
 			// Use native TypedArray.fill() for contiguous spans
 			bitmap.buffer.fill(gray, row + start, row + end);
 		} else if (bitmap.pixelMode === PixelMode.Mono) {
@@ -644,7 +875,18 @@ export class GrayRaster {
 		}
 	}
 
-	private setPixel(bitmap: Bitmap, row: number, x: number, gray: number): void {
+	private setPixel(
+		bitmap: Bitmap,
+		row: number,
+		x: number,
+		gray: number,
+		composite: boolean,
+	): void {
+		// Source-over for overlapping glyphs. The two LCD modes store equal
+		// channel coverage here. Packed monochrome already combines with OR.
+		if (composite && gray < 255 && bitmap.pixelMode !== PixelMode.Mono) {
+			gray = this.compositeCoverage(bitmap, row, x, gray);
+		}
 		if (bitmap.pixelMode === PixelMode.Gray) {
 			bitmap.buffer[row + x] = gray;
 		} else if (bitmap.pixelMode === PixelMode.Mono) {
@@ -671,6 +913,22 @@ export class GrayRaster {
 		}
 	}
 
+	private compositeCoverage(
+		bitmap: Bitmap,
+		row: number,
+		x: number,
+		gray: number,
+	): number {
+		const offset =
+			bitmap.pixelMode === PixelMode.Gray
+				? x
+				: bitmap.pixelMode === PixelMode.RGBA
+					? x * 4 + 3
+					: x * 3;
+		const dst = bitmap.buffer[row + offset]!;
+		return gray + Math.floor((dst * (255 - gray) + 127) / 255);
+	}
+
 	/**
 	 * Sweep and call span callback (unbuffered)
 	 * @param callback Span callback function
@@ -682,51 +940,14 @@ export class GrayRaster {
 		fillRule: FillRule = FillRuleEnum.NonZero,
 		userData?: T,
 	): void {
-		const ycells = this.cells.getYCells();
-		const cells = this.cells.getCells();
-		const nullIndex = this.cells.getNullIndex();
-		const bandMinY = this.cells.getBandMinY();
-
-		for (let i = 0; i < ycells.length; i++) {
-			let cellIndex = ycells[i]!;
-			if (cellIndex === nullIndex) continue;
-
-			const y = bandMinY + i;
-			const spans: Span[] = [];
-			let cover = 0;
-			let spanStart = -1;
-
-			while (cellIndex !== nullIndex) {
-				const base = cellIndex << 2;
-				const cx = cells[base]!;
-				// If we have cover, emit span
-				if (cover !== 0 && cx > spanStart + 1) {
-					const gray = this.applyFillRule(cover >> (PIXEL_BITS + 1), fillRule);
-					if (gray > 0) {
-						spans.push({
-							x: spanStart + 1,
-							len: cx - spanStart - 1,
-							coverage: gray,
-						});
-					}
-				}
-
-				// Edge cell - update cover BEFORE calculating area (FreeType order)
-				cover += cells[base + 2]! * (ONE_PIXEL * 2);
-				const area = cover - cells[base + 1]!;
-				const gray = this.applyFillRule(area >> (PIXEL_BITS + 1), fillRule);
-				if (gray > 0) {
-					spans.push({ x: cx, len: 1, coverage: gray });
-				}
-
-				spanStart = cx;
-				cellIndex = cells[base + 3]!;
-			}
-
-			if (spans.length > 0) {
-				callback(y, spans, userData as T);
-			}
-		}
+		this.sweepRows(
+			callback,
+			fillRule,
+			this.minX,
+			this.maxX,
+			Infinity,
+			userData,
+		);
 	}
 
 	/**
@@ -745,13 +966,32 @@ export class GrayRaster {
 		maxX: number = Infinity,
 		userData?: T,
 	): void {
+		this.sweepRows(
+			callback,
+			fillRule,
+			Math.max(this.minX, minX),
+			Math.min(this.maxX, maxX),
+			MAX_GRAY_SPANS,
+			userData,
+		);
+	}
+
+	private sweepRows<T>(
+		callback: (y: number, spans: Span[], userData: T) => void,
+		fillRule: FillRule,
+		minX: number,
+		maxX: number,
+		limit: number,
+		userData?: T,
+	): void {
+		if (minX >= maxX) return;
 		const spanBuffer: Span[] = [];
 		const ycells = this.cells.getYCells();
 		const cells = this.cells.getCells();
 		const nullIndex = this.cells.getNullIndex();
 		const bandMinY = this.cells.getBandMinY();
 
-		for (let i = 0; i < ycells.length; i++) {
+		for (let i = 0; i < this.cells.getBandHeight(); i++) {
 			let cellIndex = ycells[i]!;
 			if (cellIndex === nullIndex) continue;
 
@@ -763,11 +1003,12 @@ export class GrayRaster {
 				const base = cellIndex << 2;
 				const cx = cells[base]!;
 				// Fill span from previous x to current cell
-				if (cover !== 0 && cx > x) {
-					const gray = this.applyFillRule(cover >> (PIXEL_BITS + 1), fillRule);
+				const end = Math.min(maxX, cx);
+				if (cover !== 0 && end > x) {
+					const gray = this.applyFillRule(cover, fillRule);
 					if (gray > 0) {
-						spanBuffer.push({ x, len: cx - x, coverage: gray });
-						if (spanBuffer.length >= MAX_GRAY_SPANS) {
+						spanBuffer.push({ x, len: end - x, coverage: gray });
+						if (spanBuffer.length >= limit) {
 							callback(
 								y,
 								spanBuffer.splice(0, spanBuffer.length),
@@ -778,27 +1019,27 @@ export class GrayRaster {
 				}
 
 				// Edge cell - update cover BEFORE calculating area (FreeType order)
-				cover += cells[base + 2]! * (ONE_PIXEL * 2);
-				const area = cover - cells[base + 1]!;
-				const gray = this.applyFillRule(area >> (PIXEL_BITS + 1), fillRule);
+				cover += cells[base + 2]!;
+				const area = cover - cells[base + 1]! / (ONE_PIXEL * 2);
+				const gray = this.applyFillRule(Math.floor(area), fillRule);
 				if (gray > 0 && cx >= minX && cx < maxX) {
 					spanBuffer.push({ x: cx, len: 1, coverage: gray });
-					if (spanBuffer.length >= MAX_GRAY_SPANS) {
+					if (spanBuffer.length >= limit) {
 						callback(y, spanBuffer.splice(0, spanBuffer.length), userData as T);
 					}
 				}
 
-				x = cx + 1;
+				x = Math.max(minX, cx + 1);
 				cellIndex = cells[base + 3]!;
 			}
 
 			// Fill remaining span
 			if (cover !== 0 && x < maxX) {
-				const gray = this.applyFillRule(cover >> (PIXEL_BITS + 1), fillRule);
+				const gray = this.applyFillRule(cover, fillRule);
 				if (gray > 0) {
 					spanBuffer.push({
 						x,
-						len: Math.min(maxX, this.maxX + 1) - x,
+						len: maxX - x,
 						coverage: gray,
 					});
 				}
@@ -814,88 +1055,55 @@ export class GrayRaster {
 	/**
 	 * Render with band processing for bounded memory.
 	 * Divides large glyphs into bands, retries with bisection on overflow.
-	 * This implementation only bisects in Y. FreeType can also retry narrower X
-	 * bands because its edge conversion preserves the winding state at the X clip
-	 * edges. Here CellBuffer clipping drops out-of-slice cells, which leaves sweep
-	 * without the left-side cover needed to close spans correctly.
+	 * If one row is still too dense, bisect it horizontally.
 	 *
 	 * @param bitmap Target bitmap
 	 * @param decomposeFn Function that decomposes outline to rasterizer commands
 	 * @param bounds Glyph bounds (minY, maxY, optionally minX, maxX)
 	 * @param fillRule Fill rule to apply
+	 * @param composite Combine coverage with previously drawn text
 	 */
 	renderWithBands(
 		bitmap: Bitmap,
 		decomposeFn: () => void,
-		bounds: { minY: number; maxY: number; minX?: number; maxX?: number },
+		bounds?: { minY: number; maxY: number; minX?: number; maxX?: number },
 		fillRule: FillRule = FillRuleEnum.NonZero,
+		composite = false,
 	): void {
-		// Calculate initial band height based on pool size
-		// Aim for bands that use ~1/8 of pool to leave room for overflow
-		const poolSize = 2048;
-		const height = bounds.maxY - bounds.minY;
-		let bandHeight = Math.max(1, Math.floor(poolSize / 8));
-
-		// Adjust if glyph is small enough for single band
-		if (height <= bandHeight) {
-			bandHeight = height;
-		}
-
-		// Stack for vertical band bisection.
-		const bandStack: Array<{
-			minY: number;
-			maxY: number;
-			depth: number;
-		}> = [];
-
-		// Initial bands.
-		for (let y = bounds.minY; y < bounds.maxY; y += bandHeight) {
-			bandStack.push({
-				minY: y,
-				maxY: Math.min(y + bandHeight, bounds.maxY),
-				depth: 0,
-			});
-		}
-
-		// Process bands with Y bisection on overflow.
-		while (bandStack.length > 0) {
-			const band = bandStack.pop();
-			if (!band) break;
-
+		const minX = Math.max(0, bounds?.minX ?? 0);
+		const maxX = Math.min(bitmap.width, bounds?.maxX ?? bitmap.width);
+		if (minX >= maxX) return;
+		const top = Math.max(0, bounds?.minY ?? 0);
+		const bottom = Math.min(bitmap.rows, bounds?.maxY ?? bitmap.rows);
+		for (let minY = top; minY < bottom; minY += RASTER_BAND_HEIGHT) {
+			const maxY = Math.min(minY + RASTER_BAND_HEIGHT, bottom);
 			if (
-				this.renderBand(bitmap, decomposeFn, band.minY, band.maxY, fillRule)
-			) {
-				continue; // Success
-			}
-
-			// Overflow - retry with a shorter vertical band.
-			const bandDepth = band.depth;
-			if (bandDepth >= MAX_BAND_DEPTH) {
-				console.warn(
-					`Rasterizer: band overflow at y=${band.minY}, depth limit reached`,
-				);
+				this.renderBand(
+					bitmap,
+					decomposeFn,
+					minY,
+					maxY,
+					fillRule,
+					minX,
+					maxX,
+					composite,
+				)
+			)
 				continue;
-			}
 
-			const childDepth = bandDepth + 1;
-			const midY = (band.minY + band.maxY) >> 1;
-			if (midY > band.minY) {
-				bandStack.push({
-					minY: midY,
-					maxY: band.maxY,
-					depth: childDepth,
-				});
-				bandStack.push({
-					minY: band.minY,
-					maxY: midY,
-					depth: childDepth,
-				});
-				continue;
+			// Only failed regions allocate retry bounds. Each split halves one
+			// dimension, down to a single pixel and its left winding cell.
+			const first = { minX, minY, maxX, maxY };
+			const second = { ...first };
+			if (maxY - minY > 1) {
+				first.maxY = second.minY = Math.floor((minY + maxY) / 2);
+			} else if (maxX - minX > 1) {
+				first.maxX = second.minX = Math.floor((minX + maxX) / 2);
+			} else {
+				throw new PoolOverflowError();
 			}
-
-			console.warn(
-				`Rasterizer: band overflow at y=${band.minY}, cannot bisect further`,
-			);
+			this.renderWithBands(bitmap, decomposeFn, first, fillRule, composite);
+			this.renderWithBands(bitmap, decomposeFn, second, fillRule, composite);
 		}
 	}
 
@@ -909,21 +1117,21 @@ export class GrayRaster {
 		minY: number,
 		maxY: number,
 		fillRule: FillRule,
+		minX: number,
+		maxX: number,
+		composite: boolean,
 	): boolean {
-		this.setClip(0, minY, bitmap.width, maxY);
-
-		// Set up band bounds
+		this.setClip(minX, minY, maxX, maxY);
 		this.cells.setBandBounds(minY, maxY);
-		this.cells.reset();
-		this.minY = minY;
-		this.maxY = maxY;
+		this.x = 0;
+		this.y = 0;
 
 		try {
 			// Decompose outline (may throw PoolOverflowError)
 			decomposeFn();
 
 			// Sweep and render to bitmap.
-			this.sweep(bitmap, fillRule);
+			this.sweep(bitmap, fillRule, composite);
 			return true;
 		} catch (e) {
 			if (e instanceof PoolOverflowError) {

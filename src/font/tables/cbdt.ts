@@ -69,6 +69,8 @@ export interface IndexSubTable {
 	indexFormat: uint16;
 	imageFormat: uint16;
 	imageDataOffset: uint32;
+	/** Horizontal metrics shared by constant-size glyphs. */
+	metrics?: GlyphBitmapMetrics;
 	/** Glyph offsets (format-dependent) */
 	glyphOffsets: Map<GlyphId, { offset: uint32; length: uint32 }>;
 }
@@ -99,7 +101,7 @@ export interface BitmapGlyph {
 export const CbdtImageFormat = {
 	SmallMetrics: 1, // Small metrics, byte-aligned
 	SmallMetricsPng: 17, // Small metrics + PNG
-	BigMetrics: 2, // Big metrics, byte-aligned
+	BigMetrics: 2, // Legacy name. Format 2 uses bit-aligned data and small metrics.
 	BigMetricsPng: 18, // Big metrics + PNG
 	CompressedPng: 19, // Metrics in CBLC + PNG
 } as const;
@@ -152,8 +154,9 @@ export function parseCblc(reader: Reader): CblcTable {
 	// Parse index sub-tables for each bitmap size
 	for (let i = 0; i < bitmapSizes.length; i++) {
 		const size = bitmapSizes[i]!;
-		const subTableReader = reader.sliceFrom(
+		const subTableReader = reader.slice(
 			tableStart + size.indexSubTableArrayOffset,
+			size.indexTablesSize,
 		);
 
 		// Read IndexSubTableArray
@@ -175,10 +178,8 @@ export function parseCblc(reader: Reader): CblcTable {
 		for (let j = 0; j < subTableHeaders.length; j++) {
 			const header = subTableHeaders[j]!;
 			const indexSubTable = parseIndexSubTable(
-				reader,
-				tableStart +
-					size.indexSubTableArrayOffset +
-					header.additionalOffsetToIndexSubtable,
+				subTableReader,
+				header.additionalOffsetToIndexSubtable,
 				header.firstGlyphIndex,
 				header.lastGlyphIndex,
 			);
@@ -219,6 +220,7 @@ function parseIndexSubTable(
 
 	const glyphOffsets = new Map<GlyphId, { offset: uint32; length: uint32 }>();
 	const numGlyphs = lastGlyph - firstGlyph + 1;
+	let metrics: GlyphBitmapMetrics | undefined;
 
 	switch (indexFormat) {
 		case 1: {
@@ -240,22 +242,23 @@ function parseIndexSubTable(
 			}
 			break;
 		}
-		case 2: {
-			// Constant image size
+		case 2:
+		case 5: {
+			// Constant-size records share big metrics in the index.
 			const imageSize = subReader.uint32();
-			// Big metrics follow
-			const _bigMetrics = {
+			metrics = {
 				height: subReader.uint8(),
 				width: subReader.uint8(),
-				horiBearingX: subReader.int8(),
-				horiBearingY: subReader.int8(),
-				horiAdvance: subReader.uint8(),
-				vertBearingX: subReader.int8(),
-				vertBearingY: subReader.int8(),
-				vertAdvance: subReader.uint8(),
+				bearingX: subReader.int8(),
+				bearingY: subReader.int8(),
+				advance: subReader.uint8(),
 			};
-			for (let i = 0; i < numGlyphs; i++) {
-				glyphOffsets.set(firstGlyph + i, {
+			subReader.bytes(3); // Vertical metrics
+			const count = indexFormat === 5 ? subReader.uint32() : numGlyphs;
+			for (let i = 0; i < count; i++) {
+				const glyphId = indexFormat === 5 ? subReader.uint16() : firstGlyph + i;
+				if (!imageSize || glyphId < firstGlyph || glyphId > lastGlyph) continue;
+				glyphOffsets.set(glyphId, {
 					offset: imageDataOffset + i * imageSize,
 					length: imageSize,
 				});
@@ -295,24 +298,15 @@ function parseIndexSubTable(
 				const entry = glyphArray[i];
 				const nextEntry = glyphArray[i + 1];
 				if (entry === undefined || nextEntry === undefined) continue;
+				if (
+					entry.glyphId < firstGlyph ||
+					entry.glyphId > lastGlyph ||
+					nextEntry.offset <= entry.offset
+				)
+					continue;
 				glyphOffsets.set(entry.glyphId, {
 					offset: imageDataOffset + entry.offset,
 					length: nextEntry.offset - entry.offset,
-				});
-			}
-			break;
-		}
-		case 5: {
-			// Constant metrics, sparse glyph array
-			const imageSize = subReader.uint32();
-			// Big metrics
-			subReader.skip(8);
-			const numGlyphsActual = subReader.uint32();
-			for (let i = 0; i < numGlyphsActual; i++) {
-				const glyphId = subReader.uint16();
-				glyphOffsets.set(glyphId, {
-					offset: imageDataOffset + i * imageSize,
-					length: imageSize,
 				});
 			}
 			break;
@@ -325,6 +319,7 @@ function parseIndexSubTable(
 		indexFormat,
 		imageFormat,
 		imageDataOffset,
+		metrics,
 		glyphOffsets,
 	};
 }
@@ -351,45 +346,38 @@ export function getBitmapGlyph(
 	glyphId: GlyphId,
 	ppem: number,
 ): BitmapGlyph | null {
-	// Find matching bitmap size
-	let bestSize: BitmapSize | null = null;
+	// Sparse strikes can omit an interior glyph. Choose among actual matches.
+	let best: IndexSubTable | undefined;
 	let bestDiff = Infinity;
-
-	for (let i = 0; i < cblc.bitmapSizes.length; i++) {
-		const size = cblc.bitmapSizes[i]!;
-		if (glyphId < size.startGlyphIndex || glyphId > size.endGlyphIndex) {
+	for (const size of cblc.bitmapSizes) {
+		if (glyphId < size.startGlyphIndex || glyphId > size.endGlyphIndex)
 			continue;
-		}
 		const diff = Math.abs(size.ppemX - ppem);
-		if (diff < bestDiff) {
+		if (diff >= bestDiff) continue;
+		for (const table of size.indexSubTables) {
+			if (!table.glyphOffsets.has(glyphId)) continue;
+			best = table;
 			bestDiff = diff;
-			bestSize = size;
+			break;
 		}
 	}
 
-	if (!bestSize) return null;
-
-	// Find glyph in index sub-tables
-	for (let i = 0; i < bestSize.indexSubTables.length; i++) {
-		const subTable = bestSize.indexSubTables[i]!;
-		const glyphInfo = subTable.glyphOffsets.get(glyphId);
-		if (!glyphInfo) continue;
-
-		// Read glyph data from CBDT
-		const glyphData = cbdt.data.slice(
-			glyphInfo.offset - 4, // Adjust for CBDT header
-			glyphInfo.offset - 4 + glyphInfo.length,
-		);
-
-		return parseGlyphData(glyphData, subTable.imageFormat);
-	}
-
-	return null;
+	const record = best?.glyphOffsets.get(glyphId);
+	if (!best || !record) return null;
+	const start = record.offset - 4; // The raw data excludes the CBDT header.
+	const end = start + record.length;
+	if (start < 0 || end <= start || end > cbdt.data.length) return null;
+	return parseGlyphData(
+		cbdt.data.subarray(start, end),
+		best.imageFormat,
+		best.metrics,
+	);
 }
 
 function parseGlyphData(
 	data: Uint8Array,
 	imageFormat: uint16,
+	sharedMetrics?: GlyphBitmapMetrics,
 ): BitmapGlyph | null {
 	if (data.length === 0) return null;
 
@@ -399,46 +387,54 @@ function parseGlyphData(
 	switch (imageFormat) {
 		case 1:
 		case 2:
+		case 6:
+		case 7:
 		case 17:
 		case 18: {
-			// Small or big metrics embedded
-			if (imageFormat === 1 || imageFormat === 17) {
-				// Small metrics (5 bytes)
-				if (offset + 5 > data.length) return null;
-				metrics = {
-					height: data[offset++] ?? 0,
-					width: data[offset++] ?? 0,
-					bearingX: ((data[offset++] ?? 0) << 24) >> 24, // Sign extend
-					bearingY: ((data[offset++] ?? 0) << 24) >> 24,
-					advance: data[offset++] ?? 0,
-				};
-			} else {
-				// Big metrics (8 bytes)
-				if (offset + 8 > data.length) return null;
-				metrics = {
-					height: data[offset++] ?? 0,
-					width: data[offset++] ?? 0,
-					bearingX: ((data[offset++] ?? 0) << 24) >> 24,
-					bearingY: ((data[offset++] ?? 0) << 24) >> 24,
-					advance: data[offset++] ?? 0,
-				};
-				offset += 3; // Skip vertical metrics
-			}
+			// Only big metrics include three additional vertical fields.
+			offset =
+				imageFormat === 6 || imageFormat === 7 || imageFormat === 18 ? 8 : 5;
+			if (data.length < offset) return null;
+			metrics = {
+				height: data[0]!,
+				width: data[1]!,
+				bearingX: (data[2]! << 24) >> 24,
+				bearingY: (data[3]! << 24) >> 24,
+				advance: data[4]!,
+			};
 			break;
 		}
+		case 5:
 		case 19: {
-			// Metrics in CBLC, just PNG data
-			metrics = { height: 0, width: 0, bearingX: 0, bearingY: 0, advance: 0 };
+			// Format 5 starts with bit-aligned pixels and format 19 with a PNG length.
+			if (imageFormat === 5 && !sharedMetrics) return null;
+			metrics = sharedMetrics
+				? { ...sharedMetrics }
+				: { height: 0, width: 0, bearingX: 0, bearingY: 0, advance: 0 };
 			break;
 		}
 		default:
 			return null;
 	}
 
+	let end = data.length;
+	if (imageFormat >= 17) {
+		if (offset + 4 > end) return null;
+		const length = new DataView(
+			data.buffer,
+			data.byteOffset + offset,
+			4,
+		).getUint32(0);
+		offset += 4;
+		if (!length || length > end - offset) return null;
+		end = offset + length;
+	}
+
 	return {
 		metrics,
 		imageFormat,
-		data: data.slice(offset),
+		// Buffer.slice returns a view. Each bitmap needs its own bytes.
+		data: new Uint8Array(data.subarray(offset, end)),
 	};
 }
 

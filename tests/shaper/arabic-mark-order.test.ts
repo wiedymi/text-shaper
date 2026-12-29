@@ -79,3 +79,51 @@ test("leading Arabic marks still get a dotted circle after reordering", () => {
 		368, 232,
 	]);
 });
+
+for (const level of [
+	ClusterLevel.MonotoneGraphemes,
+	ClusterLevel.MonotoneCharacters,
+	ClusterLevel.Characters,
+]) {
+	test(`Arabic maddah forms alef with or without an intervening vowel at level ${level}`, () => {
+		for (const [spelling, vowel] of [
+			["\u0627\u0653\u064e", 2],
+			["\u0627\u064e\u0653", 1],
+		] as const) {
+			const input = new UnicodeBuffer().addStr(spelling).setClusterLevel(level);
+			const result = shape(font, input, options);
+			const composed = shape(
+				font,
+				new UnicodeBuffer().addStr("آ\u064e"),
+				options,
+			);
+			expect(result.glyphIds()).toEqual(composed.glyphIds());
+			expect(result.positions).toEqual(composed.positions);
+			expect(result.clusters()).toEqual([
+				level === ClusterLevel.Characters ? vowel : 0,
+				0,
+				0,
+			]);
+			expect(input.clusters).toEqual([0, 1, 2]);
+		}
+	});
+}
+
+test("Arabic maddah follows short vowels when the base cannot compose", () => {
+	const input = new UnicodeBuffer()
+		.addStr("\u0628\u0653\u064e")
+		.setClusterLevel(ClusterLevel.MonotoneCharacters);
+	const result = shape(font, input, options);
+	expect(result.glyphIds()).toEqual([301, 370, 316, 14]);
+	expect(result.clusters()).toEqual([1, 1, 0, 0]);
+});
+
+test("a hamza above cannot jump over a preceding maddah of the same class", () => {
+	const input = new UnicodeBuffer().addStr("\u0627\u0653\u0654");
+	expect(shape(font, input, options).glyphIds()).toEqual([297, 301, 12]);
+});
+
+test("a hamza above can compose through a lower sign on waw", () => {
+	const input = new UnicodeBuffer().addStr("\u0648\u0655\u0654");
+	expect(shape(font, input, options).glyphIds()).toEqual([325, 297, 98]);
+});

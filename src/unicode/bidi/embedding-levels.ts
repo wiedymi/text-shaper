@@ -76,7 +76,7 @@ function getSeqIndex(seqIndices: number[], i: number): number {
 	return seqIndices[i] ?? 0;
 }
 
-function getCharAt(s: string, i: number): string {
+function getCharAt(s: string | string[], i: number): string {
 	return s[i] ?? "";
 }
 
@@ -90,6 +90,31 @@ function getCharAt(s: string, i: number): string {
  */
 export function getEmbeddingLevels(
 	string: string,
+	baseDirection?: "ltr" | "rtl" | "auto",
+): EmbeddingLevelsResult {
+	// Resolve each Unicode character once. Keep JS string offsets for callers.
+	if (!/[\uD800-\uDBFF][\uDC00-\uDFFF]/.test(string)) {
+		return resolveLevels(string, baseDirection);
+	}
+	const chars = [...string];
+	const resolved = resolveLevels(chars, baseDirection);
+	const levels = new Uint8Array(string.length);
+	let offset = 0;
+	for (const range of resolved.paragraphs) {
+		const start = offset;
+		for (let i = range.start; i <= range.end; i++) {
+			const level = resolved.levels[i]!;
+			levels[offset++] = level;
+			if (chars[i]!.length === 2) levels[offset++] = level;
+		}
+		range.start = start;
+		range.end = offset - 1;
+	}
+	return { levels, paragraphs: resolved.paragraphs };
+}
+
+export function resolveLevels(
+	string: string | string[],
 	baseDirection?: "ltr" | "rtl" | "auto",
 ): EmbeddingLevelsResult {
 	const MAX_DEPTH = 125;
@@ -400,7 +425,7 @@ export function getEmbeddingLevels(
 				const firstIdx = seqIndices[0] ?? 0;
 				const firstLevel = embedLevels[firstIdx] ?? 0;
 				let prevLevel = paragraph.level;
-				for (let i = firstIdx - 1; i >= 0; i--) {
+				for (let i = firstIdx - 1; i >= paragraph.start; i--) {
 					if (!(getCharType(charTypes, i) & BN_LIKE_TYPES)) {
 						prevLevel = embedLevels[i] ?? 0;
 						break;
@@ -597,36 +622,23 @@ export function getEmbeddingLevels(
 						const char = getCharAt(string, siIdx);
 						const closingBracket = openingToClosingBracket(char);
 						if (closingBracket !== null) {
-							if (openerStack.length < 63) {
-								openerStack.push({ char, seqIndex: si });
-							} else {
+							if (openerStack.length === 63) {
+								// BD16 returns no pairs for this isolating run sequence.
+								bracketPairs.length = 0;
 								break;
 							}
-						} else {
-							const oppositeBracket = closingToOpeningBracket(char);
-							if (oppositeBracket !== null) {
-								for (
-									let stackIdx = openerStack.length - 1;
-									stackIdx >= 0;
-									stackIdx--
-								) {
-									const opener = openerStack[stackIdx];
-									if (!opener) continue;
-									const stackChar = opener.char;
-									const canonicalChar = getCanonicalBracket(char);
-									const canonicalStack = getCanonicalBracket(stackChar);
-									if (
-										stackChar === oppositeBracket ||
-										(canonicalChar &&
-											stackChar === closingToOpeningBracket(canonicalChar)) ||
-										(canonicalStack &&
-											openingToClosingBracket(canonicalStack) === char)
-									) {
-										bracketPairs.push([opener.seqIndex, si]);
-										openerStack.length = stackIdx;
-										break;
-									}
-								}
+							openerStack.push({
+								char: getCanonicalBracket(closingBracket) ?? closingBracket,
+								seqIndex: si,
+							});
+						} else if (closingToOpeningBracket(char) !== null) {
+							const close = getCanonicalBracket(char) ?? char;
+							for (let idx = openerStack.length - 1; idx >= 0; idx--) {
+								const opener = openerStack[idx]!;
+								if (opener.char !== close) continue;
+								bracketPairs.push([opener.seqIndex, si]);
+								openerStack.length = idx;
+								break;
 							}
 						}
 					}
@@ -665,29 +677,16 @@ export function getEmbeddingLevels(
 						}
 					}
 
-					if (useStrongType) {
-						charTypes[getSeqIndex(seqIndices, openSeqIdx)] = useStrongType;
-						charTypes[getSeqIndex(seqIndices, closeSeqIdx)] = useStrongType;
-
-						if (useStrongType !== embedDirection) {
-							for (let si = openSeqIdx + 1; si < seqIndices.length; si++) {
-								const siIdx = getSeqIndex(seqIndices, si);
-								if (!(getCharType(charTypes, siIdx) & BN_LIKE_TYPES)) {
-									if (getBidiCharType(getCharAt(string, siIdx)) & TYPE_NSM) {
-										charTypes[siIdx] = useStrongType;
-									}
-									break;
-								}
-							}
-							for (let si = closeSeqIdx + 1; si < seqIndices.length; si++) {
-								const siIdx = getSeqIndex(seqIndices, si);
-								if (!(getCharType(charTypes, siIdx) & BN_LIKE_TYPES)) {
-									if (getBidiCharType(getCharAt(string, siIdx)) & TYPE_NSM) {
-										charTypes[siIdx] = useStrongType;
-									}
-									break;
-								}
-							}
+					if (!useStrongType) continue;
+					for (let side = 0; side < pair.length; side++) {
+						const bracket = pair[side]!;
+						charTypes[getSeqIndex(seqIndices, bracket)] = useStrongType;
+						// N0 applies to the full sequence of original NSMs after each bracket.
+						for (let si = bracket + 1; si < seqIndices.length; si++) {
+							const idx = getSeqIndex(seqIndices, si);
+							if (getCharType(charTypes, idx) & BN_LIKE_TYPES) continue;
+							if (!(getBidiCharType(getCharAt(string, idx)) & TYPE_NSM)) break;
+							charTypes[idx] = useStrongType;
 						}
 					}
 				}
@@ -744,8 +743,16 @@ export function getEmbeddingLevels(
 		for (let i = paragraph.start; i <= paragraph.end; i++) {
 			const level = embedLevels[i] ?? 0;
 			const type = getCharType(charTypes, i);
+			const originalType = getBidiCharType(getCharAt(string, i));
 
-			if (level & 1) {
+			// W5, W6 and N1 can change retained X9 controls to visible types.
+			// Keep them at the preceding level so L2 cannot split a visible run.
+			if (originalType & BN_LIKE_TYPES) {
+				embedLevels[i] =
+					i === paragraph.start
+						? paragraph.level
+						: (embedLevels[i - 1] ?? paragraph.level);
+			} else if (level & 1) {
 				if (type & (TYPE_L | TYPE_EN | TYPE_AN)) {
 					embedLevels[i]++;
 				}
@@ -757,18 +764,11 @@ export function getEmbeddingLevels(
 				}
 			}
 
-			if (type & BN_LIKE_TYPES) {
-				embedLevels[i] =
-					i === 0 ? paragraph.level : (embedLevels[i - 1] ?? paragraph.level);
-			}
-
-			if (
-				i === paragraph.end ||
-				getBidiCharType(getCharAt(string, i)) & (TYPE_S | TYPE_B)
-			) {
+			if (i === paragraph.end || originalType & (TYPE_S | TYPE_B)) {
 				for (
 					let j = i;
-					j >= 0 && getBidiCharType(getCharAt(string, j)) & TRAILING_TYPES;
+					j >= paragraph.start &&
+					getBidiCharType(getCharAt(string, j)) & TRAILING_TYPES;
 					j--
 				) {
 					embedLevels[j] = paragraph.level;

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import {
+	IndicFeatureMask,
 	reorderIndic,
 	setupIndicMasks,
 	shapeIndic,
@@ -30,4 +31,19 @@ test("streaming Indic analysis preserves masks and clusters across syllables", (
 		shapeIndic(infos, merge);
 		expect(infos).toEqual(expected);
 	}
+});
+
+test("the initial vowel mask follows the left sign at a word boundary", () => {
+	const infos = Array.from("কেকে কে ককে।কে", (c, cluster) => ({
+		codepoint: c.charCodeAt(0),
+		cluster,
+		glyphId: cluster,
+		mask: 0,
+	}));
+	shapeIndic(infos, false);
+	expect(
+		infos
+			.filter((info) => info.mask & IndicFeatureMask.init)
+			.map((info) => info.cluster),
+	).toEqual([1, 6, 13]);
 });

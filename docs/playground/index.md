@@ -3,7 +3,7 @@ title: Playground
 ---
 
 <script setup>
-import { ref } from 'vue'
+import { ref, shallowRef } from 'vue'
 import FontPicker from '../.vitepress/components/FontPicker.vue'
 import ShapingPlayground from '../.vitepress/components/ShapingPlayground.vue'
 import VariableFontPlayground from '../.vitepress/components/VariableFontPlayground.vue'
@@ -16,7 +16,7 @@ import EffectsPreview from '../.vitepress/components/EffectsPreview.vue'
 import TransformPreview from '../.vitepress/components/TransformPreview.vue'
 import StrokePreview from '../.vitepress/components/StrokePreview.vue'
 
-const font = ref(null)
+const font = shallowRef(null)
 const fontName = ref('')
 
 function handleFontLoaded(loadedFont, name) {

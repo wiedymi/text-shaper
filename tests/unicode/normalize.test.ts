@@ -132,11 +132,11 @@ describe("unicode normalization", () => {
 
 			test("Hebrew marks in 0591-05a1 range", () => {
 				expect(getCombiningClass(0x0591)).toBe(220);
-				expect(getCombiningClass(0x05a1)).toBe(220);
+				expect(getCombiningClass(0x05a1)).toBe(230);
 			});
 
 			test("Hebrew marks in 05a2-05af range", () => {
-				expect(getCombiningClass(0x05a2)).toBe(230);
+				expect(getCombiningClass(0x05a2)).toBe(220);
 				expect(getCombiningClass(0x05af)).toBe(230);
 			});
 		});
@@ -176,7 +176,7 @@ describe("unicode normalization", () => {
 
 			test("extended Arabic marks", () => {
 				expect(getCombiningClass(0x0610)).toBe(230);
-				expect(getCombiningClass(0x061a)).toBe(230);
+				expect(getCombiningClass(0x061a)).toBe(32);
 				expect(getCombiningClass(0x0670)).toBe(35);
 				expect(getCombiningClass(0x06d6)).toBe(230);
 				expect(getCombiningClass(0x06dc)).toBe(230);
@@ -184,7 +184,7 @@ describe("unicode normalization", () => {
 
 			test("Arabic mark maddah and hamza above", () => {
 				expect(getCombiningClass(0x0653)).toBe(230);
-				expect(getCombiningClass(0x0655)).toBe(230);
+				expect(getCombiningClass(0x0655)).toBe(220);
 			});
 
 			test("Arabic subscript alef", () => {
@@ -198,7 +198,7 @@ describe("unicode normalization", () => {
 
 			test("Arabic marks 0x0659-0x065f (line 278)", () => {
 				expect(getCombiningClass(0x0659)).toBe(230);
-				expect(getCombiningClass(0x065f)).toBe(230);
+				expect(getCombiningClass(0x065f)).toBe(220);
 			});
 		});
 
@@ -283,7 +283,7 @@ describe("unicode normalization", () => {
 
 			test("Thai/Lao vowels and tone marks", () => {
 				expect(getCombiningClass(0x0e31)).toBe(0);
-				expect(getCombiningClass(0x0e3a)).toBe(0);
+				expect(getCombiningClass(0x0e3a)).toBe(9);
 				expect(getCombiningClass(0x0eb1)).toBe(0);
 				expect(getCombiningClass(0x0ebc)).toBe(0);
 			});
@@ -336,7 +336,7 @@ describe("unicode normalization", () => {
 		describe("Combining Diacritical Marks Extended", () => {
 			test("CDME marks", () => {
 				expect(getCombiningClass(0x1ab0)).toBe(230);
-				expect(getCombiningClass(0x1abe)).toBe(230);
+				expect(getCombiningClass(0x1abe)).toBe(0);
 				expect(getCombiningClass(0x1abf)).toBe(220);
 				expect(getCombiningClass(0x1ac0)).toBe(220);
 			});
@@ -701,9 +701,9 @@ describe("unicode normalization", () => {
 		});
 
 		test("getCdmsClass ranges 0x1dfb-0x1dff (line 232-233)", () => {
-			// Test 0x1dfb-0x1dff range returns 230
+			// The last mark in the block is below the base.
 			expect(getCombiningClass(0x1dfb)).toBe(230);
-			expect(getCombiningClass(0x1dff)).toBe(230);
+			expect(getCombiningClass(0x1dff)).toBe(220);
 		});
 
 		test("getHebrewCcc Hebrew vowel points (lines 247-251)", () => {

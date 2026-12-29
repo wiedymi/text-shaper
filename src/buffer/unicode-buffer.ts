@@ -5,6 +5,10 @@ import {
 	type GlyphInfo,
 } from "../types.ts";
 
+function nextCluster(clusters: number[]): number {
+	return clusters.length ? clusters[clusters.length - 1]! + 1 : 0;
+}
+
 /**
  * Input buffer for text to be shaped.
  * Holds Unicode codepoints with associated properties.
@@ -27,7 +31,7 @@ export class UnicodeBuffer {
 	postContext: number[] = [];
 
 	/** Add a string to the buffer */
-	addStr(text: string, startCluster = 0): this {
+	addStr(text: string, startCluster = nextCluster(this.clusters)): this {
 		const len = text.length;
 		if (len === 0) return this;
 
@@ -60,9 +64,13 @@ export class UnicodeBuffer {
 	}
 
 	/** Add codepoints directly */
-	addCodepoints(codepoints: number[], startCluster = 0): this {
+	addCodepoints(
+		codepoints: number[],
+		startCluster = nextCluster(this.clusters),
+	): this {
 		let cluster = startCluster;
-		for (let i = 0; i < codepoints.length; i++) {
+		const length = codepoints.length;
+		for (let i = 0; i < length; i++) {
 			const cp = codepoints[i]!;
 			this.codepoints.push(cp);
 			this.clusters.push(cluster);
@@ -74,7 +82,7 @@ export class UnicodeBuffer {
 	/** Add a single codepoint */
 	addCodepoint(codepoint: number, cluster?: number): this {
 		this.codepoints.push(codepoint);
-		this.clusters.push(cluster ?? this.codepoints.length - 1);
+		this.clusters.push(cluster ?? nextCluster(this.clusters));
 		return this;
 	}
 
@@ -90,7 +98,7 @@ export class UnicodeBuffer {
 		return this;
 	}
 
-	/** Set language (BCP 47 tag, e.g., 'en', 'ar') */
+	/** Set the OpenType language system tag, such as "ROM ", or null for the default. */
 	setLanguage(language: string | null): this {
 		this._language = language;
 		return this;
@@ -154,7 +162,7 @@ export class UnicodeBuffer {
 		return this._flags;
 	}
 
-	/** Convert to initial glyph infos (codepoint = glyphId initially) */
+	/** Copy code points and clusters to glyph infos. The glyphId and mask start at zero. */
 	toGlyphInfos(): GlyphInfo[] {
 		return this.codepoints.map((codepoint, i) => ({
 			glyphId: 0, // Will be set during shaping

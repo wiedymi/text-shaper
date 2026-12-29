@@ -364,7 +364,7 @@ export function combineFeatures(
 	for (let i = 0; i < featureSets.length; i++) {
 		const set = featureSets[i]!;
 		if (Array.isArray(set)) {
-			result.push(...set);
+			for (const item of set) result.push(item);
 		} else {
 			result.push(set);
 		}

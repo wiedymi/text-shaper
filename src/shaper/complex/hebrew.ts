@@ -1,5 +1,27 @@
 import type { GlyphInfo } from "../../types.ts";
 
+// These canonically equivalent forms are excluded from NFC. Older fonts
+// can use them when the shaping run has no OpenType mark attachment.
+let presentationForms: Map<number, number> | undefined;
+
+export function hebrewPresentationForm(base: number, mark: number): number {
+	if (!presentationForms) {
+		const forms = new Map<number, number>();
+		for (let cp = 0xfb1d; cp <= 0xfb4e; cp++) {
+			const parts = String.fromCharCode(cp).normalize("NFD");
+			if (parts.length === 2)
+				forms.set(parts.charCodeAt(0) * 0x10000 + parts.charCodeAt(1), cp);
+		}
+		// Shin with dagesh and a dot can compose through either single mark.
+		forms.set(0xfb2a * 0x10000 + 0x5bc, 0xfb2c);
+		forms.set(0xfb2b * 0x10000 + 0x5bc, 0xfb2d);
+		forms.set(0xfb49 * 0x10000 + 0x5c1, 0xfb2c);
+		forms.set(0xfb49 * 0x10000 + 0x5c2, 0xfb2d);
+		presentationForms = forms;
+	}
+	return presentationForms.get(base * 0x10000 + mark) ?? 0;
+}
+
 /**
  * Hebrew character categories
  */

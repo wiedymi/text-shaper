@@ -138,7 +138,7 @@ describe("feat table - synthetic tests", () => {
 			view.setUint16(24, FeatureType.VerticalPosition, false);
 			view.setUint16(26, 2, false);
 			view.setUint32(28, 40, false); // settings at 40
-			view.setUint16(32, 0x8001, false); // exclusive with default index 1
+			view.setUint16(32, 0xc001, false); // exclusive with default index 1
 			view.setUint16(34, 257, false);
 
 			// Settings for feature 1 at offset 36
@@ -187,6 +187,25 @@ describe("feat table - synthetic tests", () => {
 
 			expect(feat.features[0]?.featureFlags).toBe(0x0000);
 			expect(isExclusiveFeature(feat.features[0]!)).toBe(false);
+			expect(getDefaultSetting(feat.features[0]!)).toBeUndefined();
+		});
+
+		test("exclusive features use the first setting without an explicit default", () => {
+			const view = new DataView(new ArrayBuffer(32));
+			view.setUint32(0, 0x00010000);
+			view.setUint16(4, 1);
+			view.setUint16(12, FeatureType.NumberCase);
+			view.setUint16(14, 2);
+			view.setUint32(16, 24);
+			view.setUint16(20, 0x8001);
+			view.setUint16(22, 256);
+			view.setUint16(24, NumberCaseSetting.LowerCaseNumbers);
+			view.setUint16(26, 300);
+			view.setUint16(28, NumberCaseSetting.UpperCaseNumbers);
+			view.setUint16(30, 301);
+			const feature = parseFeat(new Reader(view)).features[0]!;
+			expect(feature.defaultSettingIndex).toBe(0);
+			expect(getDefaultSetting(feature)?.nameId).toBe(300);
 		});
 
 		test("extracts default setting index from feature flags", () => {
@@ -202,7 +221,7 @@ describe("feat table - synthetic tests", () => {
 			view.setUint16(12, FeatureType.NumberCase, false);
 			view.setUint16(14, 4, false);
 			view.setUint32(16, 28, false);
-			view.setUint16(20, 0x8003, false); // exclusive with index 3
+			view.setUint16(20, 0xc003, false); // exclusive with index 3
 			view.setUint16(22, 270, false);
 
 			// Settings
@@ -413,7 +432,7 @@ describe("feat table - synthetic tests", () => {
 				featureType: FeatureType.NumberCase,
 				nSettings: 2,
 				settingTableOffset: 0,
-				featureFlags: 0x8001, // default index 1
+				featureFlags: 0xc001, // default index 1
 				defaultSettingIndex: 1,
 				nameId: 100,
 				settings: [
@@ -455,7 +474,7 @@ describe("feat table - synthetic tests", () => {
 				featureType: FeatureType.Ligatures,
 				nSettings: 2,
 				settingTableOffset: 0,
-				featureFlags: 0x8005, // index 5, but only 2 settings
+				featureFlags: 0xc005, // index 5, but only 2 settings
 				defaultSettingIndex: 5,
 				nameId: 100,
 				settings: [
@@ -692,13 +711,17 @@ describe("feat table - synthetic tests", () => {
 		});
 
 		describe("fractions", () => {
-			test("maps vertical fractions to frac", () => {
+			test("maps vertical fractions to afrc and back", () => {
 				expect(
 					aatToOpenTypeTag(
 						FeatureType.Fractions,
 						FractionsSetting.VerticalFractions,
 					),
-				).toBe("frac");
+				).toBe("afrc");
+				expect(openTypeTagToAat("afrc")).toEqual({
+					featureType: FeatureType.Fractions,
+					settingValue: FractionsSetting.VerticalFractions,
+				});
 			});
 
 			test("maps diagonal fractions to frac", () => {
@@ -1200,10 +1223,25 @@ describe("feat table - synthetic tests", () => {
 				expect(result?.settingValue).toBe(FractionsSetting.DiagonalFractions);
 			});
 
-			test("maps swsh to word initial swashes", () => {
+			test("maps swsh to Swash Alternates On", () => {
 				const result = openTypeTagToAat("swsh");
-				expect(result?.featureType).toBe(FeatureType.SmartSwashes);
-				expect(result?.settingValue).toBe(SmartSwashSetting.WordInitialSwashesOn);
+				expect(result).toEqual({
+					featureType: FeatureType.ContextualAlternatives,
+					settingValue: ContextualAlternativesSetting.SwashAlternatesOn,
+				});
+			});
+
+			test("maps cswh to Contextual Swash Alternates On and back", () => {
+				expect(openTypeTagToAat("cswh")).toEqual({
+					featureType: FeatureType.ContextualAlternatives,
+					settingValue: ContextualAlternativesSetting.ContextualSwashAlternatesOn,
+				});
+				expect(
+					aatToOpenTypeTag(
+						FeatureType.ContextualAlternatives,
+						ContextualAlternativesSetting.ContextualSwashAlternatesOn,
+					),
+				).toBe("cswh");
 			});
 
 			test("maps calt to contextual alternates", () => {
@@ -1226,16 +1264,23 @@ describe("feat table - synthetic tests", () => {
 				expect(result?.settingValue).toBe(0);
 			});
 
-			test("maps ruby to ruby kana", () => {
+			test("maps ruby to the Ruby Kana On selector", () => {
 				const result = openTypeTagToAat("ruby");
 				expect(result?.featureType).toBe(FeatureType.RubyKana);
-				expect(result?.settingValue).toBe(0);
+				expect(result?.settingValue).toBe(2);
+				expect(aatToOpenTypeTag(FeatureType.RubyKana, 2)).toBe("ruby");
 			});
 		});
 
 		test("returns null for unsupported tag", () => {
 			const result = openTypeTagToAat("kern");
 			expect(result).toBeNull();
+		});
+
+		test("stylistic set tags require two decimal digits", () => {
+			for (const tag of ["ss1x", "ss+2", "ss 3", "ss4."]) {
+				expect(openTypeTagToAat(tag)).toBeNull();
+			}
 		});
 
 		test("returns null for invalid tag format", () => {
@@ -1439,11 +1484,14 @@ describe("feat table - real font tests", () => {
 		for (const feature of feat.features) {
 			const defaultSetting = getDefaultSetting(feature);
 
-			if (defaultSetting) {
-				expect(typeof defaultSetting.settingValue).toBe("number");
-				expect(typeof defaultSetting.nameId).toBe("number");
-				expect(feature.settings).toContain(defaultSetting);
+			if (!isExclusiveFeature(feature)) {
+				expect(defaultSetting).toBeUndefined();
+				continue;
 			}
+			expect(defaultSetting).toBeDefined();
+			expect(typeof defaultSetting!.settingValue).toBe("number");
+			expect(typeof defaultSetting!.nameId).toBe("number");
+			expect(feature.settings).toContain(defaultSetting!);
 		}
 	});
 

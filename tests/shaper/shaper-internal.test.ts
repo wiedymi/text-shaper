@@ -261,8 +261,8 @@ describe("shaper internal functions", () => {
 				subtables: [
 					{
 						coverage: createCoverage([20]),
-						backtrackCoverages: [createCoverage([30])], // glyph after must be 30
-						lookaheadCoverages: [createCoverage([10])], // glyph before must be 10
+						backtrackCoverages: [createCoverage([10])], // glyph before must be 10
+						lookaheadCoverages: [createCoverage([30])], // glyph after must be 30
 						substituteGlyphIds: [200],
 					},
 				],

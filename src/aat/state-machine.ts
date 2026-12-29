@@ -1,14 +1,19 @@
+import { aatInsertedGlyphs } from "../buffer/glyph-buffer.ts";
 import type {
 	ClassTable,
-	ContextualEntry,
-	InsertionEntry,
 	LigatureEntry,
 	MorxContextualSubtable,
 	MorxInsertionSubtable,
 	MorxLigatureSubtable,
 	MorxRearrangementSubtable,
 } from "../font/tables/morx.ts";
+import { setGlyphSubstitution } from "../shaper/glyph-properties.ts";
 import type { GlyphId, GlyphInfo } from "../types.ts";
+
+/** Record a real change even if a later morph restores the original ID. */
+export function replaceMorxGlyph(info: GlyphInfo, replacement: GlyphId): void {
+	if (replacement !== info.glyphId) setGlyphSubstitution(info, replacement);
+}
 
 /**
  * State machine driver for AAT processing
@@ -52,6 +57,23 @@ export function getGlyphClass(
 	return classTable.classArray[glyphId] ?? CLASS_OUT_OF_BOUNDS;
 }
 
+function transitionLimit(length: number) {
+	return (length + 1) * 4 + 16;
+}
+
+// Allow a first visit to each DontAdvance state at the current position.
+// Limit repeated visits across the run. Ordinary scans need no map.
+function retryGuard(length: number) {
+	let remaining = transitionLimit(length) - 1;
+	let lastVisit: Map<number, number> | undefined;
+	return (index: number, state: number) => {
+		lastVisit ??= new Map();
+		if (lastVisit.get(state) === index) return remaining-- > 0;
+		lastVisit.set(state, index);
+		return true;
+	};
+}
+
 /**
  * Process rearrangement subtable to reorder glyphs based on state machine rules
  * @param subtable - The rearrangement subtable containing state machine and rules
@@ -60,13 +82,24 @@ export function getGlyphClass(
 export function processRearrangement(
 	subtable: MorxRearrangementSubtable,
 	infos: GlyphInfo[],
+	mergeClusters = false,
+): void {
+	runRearrangement(subtable, infos, mergeClusters);
+}
+
+export function runRearrangement(
+	subtable: MorxRearrangementSubtable,
+	infos: GlyphInfo[],
+	mergeClusters: boolean,
+	beforeMove?: () => void,
 ): void {
 	const { stateTable } = subtable;
 	let state = 0;
 	let markFirst = 0;
-	let markLast = 0;
+	let markLast = -1;
+	const canStay = retryGuard(infos.length);
 
-	for (let i = 0; i <= infos.length; i++) {
+	for (let i = 0; i <= infos.length; ) {
 		const isEnd = i >= infos.length;
 		const glyphClass = isEnd
 			? CLASS_END_OF_TEXT
@@ -79,6 +112,7 @@ export function processRearrangement(
 		if (!entry) break;
 
 		const flags = entry.flags;
+		if (flags & 0x4000 && !canStay(i, state)) break;
 
 		// Set mark first
 		if (flags & 0x8000) {
@@ -87,182 +121,84 @@ export function processRearrangement(
 
 		// Set mark last
 		if (flags & 0x2000) {
-			markLast = i;
+			markLast = Math.min(i, infos.length - 1);
 		}
 
 		// Perform rearrangement
 		const verb = flags & 0x000f;
 		if (verb !== 0 && markFirst <= markLast && markLast < infos.length) {
-			rearrangeGlyphs(infos, markFirst, markLast, verb);
-		}
-
-		// Don't advance if flag set
-		if (!(flags & 0x4000)) {
-			// Stay at current position
+			if (
+				rearrangeGlyphs(
+					infos,
+					markFirst,
+					markLast,
+					verb,
+					mergeClusters,
+					beforeMove,
+				)
+			)
+				beforeMove = undefined;
 		}
 
 		state = entry.newState;
+		if (!(flags & 0x4000) || isEnd) i++;
 	}
 }
 
-/**
- * Rearrangement verbs
- */
+// Each verb moves one or two glyphs from either end of the marked range.
+// A negative count reverses that pair. The middle may have any length.
+const leftMoves = [0, 1, 0, 1, 2, -2, 0, 0, 1, 1, 2, -2, 2, -2, 2, -2];
+const rightMoves = [0, 0, 1, 1, 0, 0, 2, -2, 2, -2, 1, 1, 2, 2, -2, -2];
+
+// Merge whole clusters that cross. During insertion the current input may
+// still be waiting to be appended to the output.
+function mergeSpan(
+	infos: GlyphInfo[],
+	first: number,
+	last: number,
+	current?: GlyphInfo,
+): void {
+	if (first > last) return;
+	let cluster = current?.cluster ?? infos[first]!.cluster;
+	for (let i = first; i <= last; i++)
+		cluster = Math.min(cluster, infos[i]!.cluster);
+	// A previous insertion may have split a vowel into two glyphs. If one
+	// moves across a base, its other half still shares its source cluster.
+	if (infos[first]!.cluster !== cluster)
+		while (first && infos[first - 1]!.cluster === infos[first]!.cluster)
+			first--;
+	if (infos[last]!.cluster !== cluster)
+		while (infos[last + 1]?.cluster === infos[last]!.cluster) last++;
+	for (let i = first; i <= last; i++) infos[i]!.cluster = cluster;
+	if (current) current.cluster = cluster;
+}
+
 function rearrangeGlyphs(
 	infos: GlyphInfo[],
 	first: number,
 	last: number,
 	verb: number,
-): void {
-	if (first >= last || first >= infos.length || last >= infos.length) return;
+	mergeClusters: boolean,
+	beforeMove?: () => void,
+): boolean {
+	const left = leftMoves[verb];
+	const right = rightMoves[verb];
+	const l = Math.abs(left);
+	const r = Math.abs(right);
+	if (last - first + 1 < l + r) return false;
+	beforeMove?.();
+	if (mergeClusters) mergeSpan(infos, first, last);
 
 	const a = infos[first];
 	const b = infos[first + 1];
 	const c = infos[last - 1];
 	const d = infos[last];
-
-	if (!a || !d) return;
-
-	switch (verb) {
-		case 1: // Ax => xA
-			if (b) {
-				infos[first] = b;
-				infos[first + 1] = a;
-			}
-			break;
-		case 2: // xD => Dx
-			if (c) {
-				infos[last] = c;
-				infos[last - 1] = d;
-			}
-			break;
-		case 3: // AxD => DxA
-			infos[first] = d;
-			infos[last] = a;
-			break;
-		case 4: // ABx => xAB
-			if (b && c) {
-				const temp = infos.slice(first, first + 2);
-				const [tempFirst, tempSecond] = temp;
-				const thirdItem = infos[first + 2];
-				if (tempFirst && tempSecond && thirdItem) {
-					infos[first] = thirdItem;
-					infos[first + 1] = tempFirst;
-					infos[first + 2] = tempSecond;
-				}
-			}
-			break;
-		case 5: // ABx => xBA
-			if (b && c) {
-				const temp = infos.slice(first, first + 2);
-				const [tempFirst, tempSecond] = temp;
-				const thirdItem = infos[first + 2];
-				if (tempFirst && tempSecond && thirdItem) {
-					infos[first] = thirdItem;
-					infos[first + 1] = tempSecond;
-					infos[first + 2] = tempFirst;
-				}
-			}
-			break;
-		case 6: // xCD => CDx
-			if (c && b) {
-				const temp = infos.slice(last - 1, last + 1);
-				const [tempFirst, tempSecond] = temp;
-				const prevItem = infos[last - 2];
-				if (tempFirst && tempSecond && prevItem) {
-					infos[last] = prevItem;
-					infos[last - 1] = tempSecond;
-					infos[last - 2] = tempFirst;
-				}
-			}
-			break;
-		case 7: // xCD => DCx
-			if (c && b) {
-				const temp = infos.slice(last - 1, last + 1);
-				const [tempFirst, tempSecond] = temp;
-				const prevItem = infos[last - 2];
-				if (tempFirst && tempSecond && prevItem) {
-					infos[last] = prevItem;
-					infos[last - 1] = tempFirst;
-					infos[last - 2] = tempSecond;
-				}
-			}
-			break;
-		case 8: // AxCD => CDxA
-			if (c) {
-				const tempA = a;
-				infos[first] = c;
-				infos[last - 1] = d;
-				infos[last] = tempA;
-			}
-			break;
-		case 9: // AxCD => DCxA
-			if (c) {
-				const tempA = a;
-				infos[first] = d;
-				infos[last - 1] = c;
-				infos[last] = tempA;
-			}
-			break;
-		case 10: // ABxD => DxAB
-			if (b && c) {
-				const tempA = a;
-				const tempB = b;
-				const tempC = c;
-				infos[first] = d;
-				infos[first + 1] = tempC;
-				infos[last - 1] = tempA;
-				infos[last] = tempB;
-			}
-			break;
-		case 11: // ABxD => DxBA
-			if (b && c) {
-				const tempA = a;
-				const tempB = b;
-				const tempC = c;
-				infos[first] = d;
-				infos[first + 1] = tempC;
-				infos[last - 1] = tempB;
-				infos[last] = tempA;
-			}
-			break;
-		case 12: // ABxCD => CDxAB
-			if (b && c) {
-				const tempAB = [a, b];
-				infos[first] = c;
-				infos[first + 1] = d;
-				infos[last - 1] = tempAB[0];
-				infos[last] = tempAB[1];
-			}
-			break;
-		case 13: // ABxCD => CDxBA
-			if (b && c) {
-				const tempAB = [a, b];
-				infos[first] = c;
-				infos[first + 1] = d;
-				infos[last - 1] = tempAB[1];
-				infos[last] = tempAB[0];
-			}
-			break;
-		case 14: // ABxCD => DCxAB
-			if (b && c) {
-				const tempAB = [a, b];
-				infos[first] = d;
-				infos[first + 1] = c;
-				infos[last - 1] = tempAB[0];
-				infos[last] = tempAB[1];
-			}
-			break;
-		case 15: // ABxCD => DCxBA
-			if (b && c) {
-				const tempAB = [a, b];
-				infos[first] = d;
-				infos[first + 1] = c;
-				infos[last - 1] = tempAB[1];
-				infos[last] = tempAB[0];
-			}
-			break;
-	}
+	if (l !== r) infos.copyWithin(first + r, first + l, last + 1 - r);
+	if (r) infos[first] = right === 2 ? c : d;
+	if (r === 2) infos[first + 1] = right === 2 ? d : c;
+	if (l) infos[last] = left === 2 ? b : a;
+	if (l === 2) infos[last - 1] = left === 2 ? a : b;
+	return true;
 }
 
 /**
@@ -276,63 +212,38 @@ export function processContextual(
 ): void {
 	const { stateTable, substitutionTable } = subtable;
 	let state = 0;
-	let markIndex = -1;
+	let mark: GlyphInfo | undefined;
+	const canStay = retryGuard(infos.length);
 
-	for (let i = 0; i <= infos.length; i++) {
-		const isEnd = i >= infos.length;
-		const glyphClass = isEnd
-			? CLASS_END_OF_TEXT
-			: getGlyphClass(stateTable.classTable, infos[i]?.glyphId);
-
-		const stateRow = stateTable.stateArray[state];
-		if (!stateRow) break;
-
-		const entry = stateRow[glyphClass] as ContextualEntry | undefined;
+	for (let i = 0; i <= infos.length; ) {
+		const current = infos[i];
+		const glyphClass = current
+			? getGlyphClass(stateTable.classTable, current.glyphId)
+			: CLASS_END_OF_TEXT;
+		const entry = stateTable.stateArray[state]?.[glyphClass];
 		if (!entry) break;
+		if (entry.flags & 0x4000 && !canStay(i, state)) break;
 
-		// Set mark
-		if (entry.flags & 0x8000) {
-			markIndex = i;
+		// The first glyph is the implicit mark during traversal. At end of
+		// text, CoreText requires an explicit mark for either substitution.
+		const marked = mark ?? (current && infos[0]);
+		if (marked && entry.markIndex !== 0xffff) {
+			const replacement = substitutionTable[entry.markIndex]?.get(
+				marked.glyphId,
+			);
+			if (replacement) replaceMorxGlyph(marked, replacement);
 		}
 
-		// Apply substitution at mark
-		if (
-			entry.markIndex !== 0xffff &&
-			markIndex >= 0 &&
-			markIndex < infos.length
-		) {
-			const substTable = substitutionTable[entry.markIndex];
-			if (substTable) {
-				const markedInfo = infos[markIndex];
-				if (markedInfo) {
-					const replacement = substTable.get(markedInfo.glyphId);
-					if (replacement !== undefined) {
-						markedInfo.glyphId = replacement;
-					}
-				}
-			}
+		const target = current ?? (mark && infos[i - 1]);
+		if (target && entry.currentIndex !== 0xffff) {
+			const replacement = substitutionTable[entry.currentIndex]?.get(
+				target.glyphId,
+			);
+			if (replacement) replaceMorxGlyph(target, replacement);
 		}
-
-		// Apply substitution at current
-		if (!isEnd && entry.currentIndex !== 0xffff) {
-			const substTable = substitutionTable[entry.currentIndex];
-			if (substTable) {
-				const currentInfo = infos[i];
-				if (currentInfo) {
-					const replacement = substTable.get(currentInfo.glyphId);
-					if (replacement !== undefined) {
-						currentInfo.glyphId = replacement;
-					}
-				}
-			}
-		}
-
-		// Don't advance
-		if (!(entry.flags & 0x4000)) {
-			// Stay
-		}
-
+		if (entry.flags & 0x8000) mark = current;
 		state = entry.newState;
+		if (!(entry.flags & 0x4000) || !current) i++;
 	}
 }
 
@@ -346,19 +257,24 @@ export function processLigature(
 	subtable: MorxLigatureSubtable,
 	infos: GlyphInfo[],
 ): GlyphInfo[] {
+	const deleted = ligatureDeletions(subtable, infos, true);
+	return infos.filter((_, index) => !deleted.has(index));
+}
+
+// Other morx subtables still need to see the deleted class. Only the
+// standalone driver above compacts the result immediately.
+export function ligatureDeletions(
+	subtable: MorxLigatureSubtable,
+	infos: GlyphInfo[],
+	mergeClusters: boolean,
+): Set<number> {
 	const { stateTable, ligatureActions, components, ligatures } = subtable;
 	let state = 0;
 	const stack: number[] = [];
-	const result: GlyphInfo[] = [];
 	const deleted = new Set<number>();
 
-	// dontAdvance can revisit a glyph, so bound total steps to stay safe
-	// against malformed state machines.
-	let i = 0;
-	let steps = 0;
-	const maxSteps = (infos.length + 1) * 4 + 16;
-	while (i <= infos.length && steps < maxSteps) {
-		steps++;
+	const canStay = retryGuard(infos.length);
+	for (let i = 0; i <= infos.length; ) {
 		const isEnd = i >= infos.length;
 		const glyphClass = isEnd
 			? CLASS_END_OF_TEXT
@@ -371,6 +287,7 @@ export function processLigature(
 
 		const entry = stateRow[glyphClass] as LigatureEntry | undefined;
 		if (!entry) break;
+		if (entry.flags & 0x4000 && !canStay(i, state)) break;
 
 		// Push the current position onto the component stack
 		if (entry.flags & 0x8000 && !isEnd) {
@@ -422,18 +339,16 @@ export function processLigature(
 					const target = infos[stackIdx];
 					if (!target || ligature === undefined) break;
 
-					let cluster = target.cluster;
+					if (mergeClusters)
+						mergeSpan(infos, stackIdx, stack[stack.length - 1]!);
 					// Remove every component after the stored ligature. Truncating
 					// the stack leaves the new ligature available to later actions.
 					for (let j = stack.length - 1; j > cursor; j--) {
 						const deletedIndex = stack[j];
 						if (deletedIndex === undefined) continue;
-						const deletedInfo = infos[deletedIndex];
-						if (deletedInfo) cluster = Math.min(cluster, deletedInfo.cluster);
 						deleted.add(deletedIndex);
 					}
-					target.glyphId = ligature;
-					target.cluster = cluster;
+					replaceMorxGlyph(target, ligature);
 					stack.length = cursor + 1;
 				}
 
@@ -448,15 +363,7 @@ export function processLigature(
 		}
 	}
 
-	// Build result without deleted glyphs
-	for (let i = 0; i < infos.length; i++) {
-		if (!deleted.has(i)) {
-			const info = infos[i]!;
-			result.push(info);
-		}
-	}
-
-	return result;
+	return deleted;
 }
 
 /**
@@ -468,114 +375,164 @@ export function processLigature(
 export function processInsertion(
 	subtable: MorxInsertionSubtable,
 	infos: GlyphInfo[],
+	mergeClusters = false,
 ): GlyphInfo[] {
 	const { stateTable, insertionGlyphs } = subtable;
-	let state = 0;
-	let markIndex = -1;
 	const result: GlyphInfo[] = [];
-	const insertions: Map<number, { before: GlyphId[]; after: GlyphId[] }> =
-		new Map();
+	const pending: GlyphInfo[] = [];
+	let state = 0;
+	let markIndex: number | undefined;
+	let afterMark: { glyph: GlyphInfo; insertions: GlyphInfo[] } | undefined;
+	let i = 0;
+	// Moving past an inserted glyph advances the state machine without
+	// changing the original input index. Emitting glyphs alone does neither.
+	let advances = 0;
+	const canStay = retryGuard(infos.length);
+	// Preserve the output bound independently of traversal. Each action
+	// can add up to 31 glyphs at both the current and marked positions.
+	let remaining = transitionLimit(infos.length) * 2 * 0x1f;
 
-	for (let i = 0; i <= infos.length; i++) {
-		const isEnd = i >= infos.length;
-		const glyphClass = isEnd
-			? CLASS_END_OF_TEXT
-			: getGlyphClass(stateTable.classTable, infos[i]?.glyphId);
+	function mergeInsertion(first: number, current: GlyphInfo, before = false) {
+		const last = result.length - 1;
+		const source = current.cluster;
+		mergeSpan(
+			result,
+			first,
+			last,
+			before && result[last]?.cluster !== source ? undefined : current,
+		);
+		if (current.cluster === source) return;
+		// The rest of this cluster may still be awaiting a transition,
+		// first on the insertion stack, then in the original input.
+		for (let j = pending.length - 2; j >= 0; j--) {
+			if (pending[j]!.cluster !== source) return;
+			pending[j]!.cluster = current.cluster;
+		}
+		for (let j = pending.length ? i : i + 1; infos[j]?.cluster === source; j++)
+			infos[j]!.cluster = current.cluster;
+	}
 
-		const stateRow = stateTable.stateArray[state];
-		if (!stateRow) break;
+	function inserted(start: number, count: number, source: GlyphInfo) {
+		if (
+			!count ||
+			count > remaining ||
+			start === 0xffff ||
+			start + count > insertionGlyphs.length
+		)
+			return null;
+		remaining -= count;
+		const glyphs: GlyphInfo[] = [];
+		for (let j = 0; j < count; j++) {
+			const info = {
+				glyphId: insertionGlyphs[start + j],
+				cluster: source.cluster,
+				mask: source.mask,
+				codepoint: 0,
+			};
+			aatInsertedGlyphs.add(info);
+			glyphs.push(info);
+		}
+		return glyphs;
+	}
 
-		const entry = stateRow[glyphClass] as InsertionEntry | undefined;
+	while (true) {
+		const current = pending.length ? pending[pending.length - 1] : infos[i];
+		const glyphClass = current
+			? getGlyphClass(stateTable.classTable, current.glyphId)
+			: CLASS_END_OF_TEXT;
+		const entry = stateTable.stateArray[state]?.[glyphClass];
 		if (!entry) break;
-
-		// Set mark
-		if (entry.flags & 0x8000) {
-			markIndex = i;
-		}
-
-		// Insert at marked position
-		if (entry.markedInsertIndex !== 0xffff && markIndex >= 0) {
-			const count = (entry.flags >> 5) & 0x1f;
-			const insertBefore = (entry.flags & 0x0800) !== 0;
-			const glyphs = insertionGlyphs.slice(
-				entry.markedInsertIndex,
-				entry.markedInsertIndex + count,
-			);
-
-			let ins = insertions.get(markIndex);
-			if (!ins) {
-				ins = { before: [], after: [] };
-				insertions.set(markIndex, ins);
-			}
-			if (insertBefore) {
-				ins.before.push(...glyphs);
-			} else {
-				ins.after.push(...glyphs);
-			}
-		}
-
-		// Insert at current position
-		if (!isEnd && entry.currentInsertIndex !== 0xffff) {
-			const count = entry.flags & 0x1f;
-			const insertBefore = (entry.flags & 0x0020) !== 0;
-			const glyphs = insertionGlyphs.slice(
-				entry.currentInsertIndex,
-				entry.currentInsertIndex + count,
-			);
-
-			let ins = insertions.get(i);
-			if (!ins) {
-				ins = { before: [], after: [] };
-				insertions.set(i, ins);
-			}
-			if (insertBefore) {
-				ins.before.push(...glyphs);
-			} else {
-				ins.after.push(...glyphs);
-			}
-		}
-
-		// Don't advance
-		if (!(entry.flags & 0x4000)) {
-			// Stay
-		}
-
+		const { flags } = entry;
+		const stay = (flags & 0x4000) !== 0;
+		if (stay) {
+			if (!canStay(advances, state)) break;
+		} else advances++;
 		state = entry.newState;
-	}
 
-	// Build result with insertions
-	for (let i = 0; i < infos.length; i++) {
-		const info = infos[i]!;
-		const ins = insertions.get(i);
-
-		if (ins) {
-			// Insert before
-			for (let j = 0; j < ins.before.length; j++) {
-				const glyph = ins.before[j]!;
-				result.push({
-					glyphId: glyph,
-					cluster: info.cluster,
-					mask: info.mask,
-					codepoint: 0,
-				});
+		// A split vowel selects with its other half. A kashida selects
+		// with the glyph it extends.
+		const currentIndex = result.length;
+		const mark =
+			markIndex === undefined ? undefined : (result[markIndex] ?? current);
+		const markedCount = flags & 0x1f;
+		const insertionMark = markedCount ? (mark ?? infos[0]) : undefined;
+		if (insertionMark) {
+			const glyphs = inserted(
+				entry.markedInsertIndex,
+				markedCount,
+				flags & 0x1000 ? insertionMark : (current ?? insertionMark),
+			);
+			if (glyphs) {
+				// The output slot starts at zero and stays fixed until SetMark.
+				markIndex ??= 0;
+				const before = (flags & 0x0400) !== 0;
+				if (markIndex < result.length) {
+					const at = before ? markIndex : markIndex + 1;
+					if (mergeClusters && current && !(flags & 0x1000)) {
+						mergeInsertion(at, current);
+						for (const glyph of glyphs) glyph.cluster = current.cluster;
+					}
+					result.splice(at, 0, ...glyphs);
+				} else if (before) {
+					result.push(...glyphs);
+				} else {
+					// A DontAdvance transition can mark a glyph before it is output.
+					afterMark = {
+						glyph: insertionMark,
+						insertions: afterMark
+							? glyphs.concat(afterMark.insertions)
+							: glyphs,
+					};
+				}
 			}
 		}
-
-		result.push(info);
-
-		if (ins) {
-			// Insert after
-			for (let j = 0; j < ins.after.length; j++) {
-				const glyph = ins.after[j]!;
-				result.push({
-					glyphId: glyph,
-					cluster: info.cluster,
-					mask: info.mask,
-					codepoint: 0,
-				});
-			}
+		if (!current) break;
+		if (flags & 0x8000) {
+			// A marked insertion can fill the position saved by SetMark.
+			markIndex = currentIndex;
 		}
+
+		const glyphs = inserted(
+			entry.currentInsertIndex,
+			(flags >> 5) & 0x1f,
+			flags & 0x2000 || flags & 0x8000 ? current : (mark ?? current),
+		);
+		const before = (flags & 0x0800) !== 0;
+		if (stay && !glyphs) continue;
+		if (
+			mergeClusters &&
+			glyphs &&
+			mark &&
+			markIndex !== undefined &&
+			markIndex < result.length &&
+			!(flags & 0x2000)
+		) {
+			mergeInsertion(markIndex, current, before);
+			for (const glyph of glyphs) glyph.cluster = mark.cluster;
+		}
+
+		if (!stay || !before) {
+			if (pending.length) pending.pop();
+			else i++;
+		}
+		if (stay) {
+			// Keep the same slot. Before insertions fill it immediately.
+			// After insertions follow the current glyph when it advances.
+			pending.push(...glyphs!.reverse());
+			if (!before) pending.push(current);
+			continue;
+		}
+		if (glyphs && before) result.push(...glyphs);
+		result.push(current);
+		if (current === afterMark?.glyph) {
+			result.push(...afterMark.insertions);
+			afterMark = undefined;
+		}
+		if (glyphs && !before) result.push(...glyphs);
 	}
 
+	// Keep unprocessed input intact on an invalid state or a transition loop.
+	while (pending.length) result.push(pending.pop()!);
+	for (; i < infos.length; i++) result.push(infos[i]);
 	return result;
 }

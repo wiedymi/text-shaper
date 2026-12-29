@@ -819,21 +819,21 @@ describe("kern table - synthetic tests for coverage", () => {
 			view.setUint16(offset, 4, false);
 			offset += 2;
 			// leftClassOffset
-			view.setUint16(offset, 8, false);
+			view.setUint16(offset, 16, false);
 			offset += 2;
 			// rightClassOffset
-			view.setUint16(offset, 18, false);
+			view.setUint16(offset, 26, false);
 			offset += 2;
 			// arrayOffset
-			view.setUint16(offset, 28, false);
+			view.setUint16(offset, 36, false);
 			offset += 2;
 
 			// Left class table at format2Start + 8
 			const leftClassOffset = format2Start + 8;
 			view.setUint16(leftClassOffset, 10, false); // firstGlyph
 			view.setUint16(leftClassOffset + 2, 2, false); // nGlyphs
-			view.setUint16(leftClassOffset + 4, 2, false); // class for glyph 10
-			view.setUint16(leftClassOffset + 6, 0, false); // class for glyph 11
+			view.setUint16(leftClassOffset + 4, 40, false); // class for glyph 10
+			view.setUint16(leftClassOffset + 6, 36, false); // class for glyph 11
 
 			// Right class table at format2Start + 18
 			const rightClassOffset = format2Start + 18;
@@ -847,7 +847,7 @@ describe("kern table - synthetic tests for coverage", () => {
 			view.setInt16(arrayOffset, 0, false);
 			view.setInt16(arrayOffset + 2, 0, false);
 			view.setInt16(arrayOffset + 4, 0, false);
-			view.setInt16(arrayOffset + 6, -100, false); // row 0, col 1
+			view.setInt16(arrayOffset + 6, -100, false); // row 1, col 1
 
 			const reader = new Reader(buffer);
 			const kern = parseKern(reader);
@@ -919,24 +919,24 @@ describe("kern table - synthetic tests for coverage", () => {
 			// Format 2 data
 			const format2Start = offset;
 			// rowWidth
-			view.setUint16(offset, 4, false);
+			view.setUint16(offset, 6, false);
 			offset += 2;
 			// leftClassOffset
-			view.setUint16(offset, 8, false);
+			view.setUint16(offset, 14, false);
 			offset += 2;
 			// rightClassOffset
-			view.setUint16(offset, 18, false);
+			view.setUint16(offset, 24, false);
 			offset += 2;
 			// arrayOffset
-			view.setUint16(offset, 28, false);
+			view.setUint16(offset, 34, false);
 			offset += 2;
 
 			// Left class table at format2Start + 8
 			const leftClassOffset = format2Start + 8;
 			view.setUint16(leftClassOffset, 10, false); // firstGlyph
 			view.setUint16(leftClassOffset + 2, 2, false); // nGlyphs
-			view.setUint16(leftClassOffset + 4, 2, false); // class for glyph 10
-			view.setUint16(leftClassOffset + 6, 4, false); // class for glyph 11
+			view.setUint16(leftClassOffset + 4, 6, false); // class for glyph 10
+			view.setUint16(leftClassOffset + 6, 12, false); // class for glyph 11
 
 			// Right class table at format2Start + 18
 			const rightClassOffset = format2Start + 18;
@@ -950,9 +950,9 @@ describe("kern table - synthetic tests for coverage", () => {
 			// Row 0
 			view.setInt16(arrayOffset, 0, false);
 			view.setInt16(arrayOffset + 2, 0, false);
-			// Row 1
 			view.setInt16(arrayOffset + 4, 0, false);
-			view.setInt16(arrayOffset + 6, -100, false);
+			// Row 1
+			view.setInt16(arrayOffset + 8, -100, false);
 
 			const reader = new Reader(buffer);
 			const kern = parseKern(reader);
@@ -962,7 +962,7 @@ describe("kern table - synthetic tests for coverage", () => {
 			expect(kern.subtables[0]?.format).toBe(2);
 			if (kern.subtables[0]?.format === 2) {
 				expect(kern.subtables[0].coverage.horizontal).toBe(true);
-				expect(kern.subtables[0].rowWidth).toBe(4);
+				expect(kern.subtables[0].rowWidth).toBe(6);
 				expect(kern.subtables[0].leftClassTable.get(10)).toBe(2);
 				expect(kern.subtables[0].leftClassTable.get(11)).toBe(4);
 				expect(kern.subtables[0].rightClassTable.get(20)).toBe(2);
@@ -1003,13 +1003,13 @@ describe("kern table - synthetic tests for coverage", () => {
 			view.setUint16(offset, 4, false);
 			offset += 2;
 			// leftClassOffset
-			view.setUint16(offset, 8, false);
+			view.setUint16(offset, 14, false);
 			offset += 2;
 			// rightClassOffset
-			view.setUint16(offset, 16, false);
+			view.setUint16(offset, 22, false);
 			offset += 2;
 			// arrayOffset
-			view.setUint16(offset, 24, false);
+			view.setUint16(offset, 30, false);
 			offset += 2;
 
 			// Left class table with zero values

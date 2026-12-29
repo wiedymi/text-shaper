@@ -124,8 +124,7 @@ describe("Shaper coverage tests", () => {
 
 		test("ReverseChainingSingle with backtrack and lookahead matching", () => {
 			// This covers lines 1071-1102 - backtrack/lookahead matching in reverse chaining
-			// In reverse chaining: backtrack = glyphs AFTER current, lookahead = glyphs BEFORE current
-			// For glyph 20 at index 1: backtrack checks [30] at index 2, lookahead checks [10] at index 0
+			// Backtrack and lookahead stay in logical order during reverse traversal.
 			const buffer = createBuffer([10, 20, 30, 40]);
 			const lookup = {
 				type: GsubLookupType.ReverseChainingSingle as const,
@@ -134,8 +133,8 @@ describe("Shaper coverage tests", () => {
 				subtables: [{
 					format: 1 as const,
 					coverage: createCoverage([20]),
-					backtrackCoverages: [createCoverage([30])], // checks glyph AFTER (index 2)
-					lookaheadCoverages: [createCoverage([10])], // checks glyph BEFORE (index 0)
+					backtrackCoverages: [createCoverage([10])], // index 0
+					lookaheadCoverages: [createCoverage([30])], // index 2
 					substituteGlyphIds: [200],
 				}],
 			};
@@ -146,7 +145,7 @@ describe("Shaper coverage tests", () => {
 		test("ReverseChainingSingle with multiple backtrack coverages", () => {
 			// Tests multiple backtrack matching
 			// Buffer: [5, 10, 20, 30, 40]
-			// For glyph 20 at index 2: backtrack checks [30, 40] at indices 3, 4
+			// For glyph 20 at index 2: backtrack checks [10, 5] at indices 1, 0
 			const buffer = createBuffer([5, 10, 20, 30, 40]);
 			const lookup = {
 				type: GsubLookupType.ReverseChainingSingle as const,
@@ -155,8 +154,8 @@ describe("Shaper coverage tests", () => {
 				subtables: [{
 					format: 1 as const,
 					coverage: createCoverage([20]),
-					backtrackCoverages: [createCoverage([30]), createCoverage([40])], // [30] then [40]
-					lookaheadCoverages: [createCoverage([10])], // checks [10] at index 1
+					backtrackCoverages: [createCoverage([10]), createCoverage([5])],
+					lookaheadCoverages: [createCoverage([30])],
 					substituteGlyphIds: [200],
 				}],
 			};
@@ -1101,8 +1100,8 @@ describe("Shaper coverage tests", () => {
 				subtables: [{
 					format: 1 as const,
 					coverage: createCoverage([30]),
-					backtrackCoverages: [createCoverage([40])], // should match 40 after skipping marks
-					lookaheadCoverages: [createCoverage([20])], // should match 20 after skipping marks
+					backtrackCoverages: [createCoverage([20])],
+					lookaheadCoverages: [createCoverage([40])],
 					substituteGlyphIds: [300],
 				}],
 			};

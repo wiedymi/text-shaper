@@ -2,10 +2,11 @@
  * Decompose path commands into rasterizer calls
  */
 
+import type { Contour, GlyphPoint } from "../font/tables/glyf.ts";
 import {
-	type Contour,
-	type GlyphPoint,
-} from "../font/tables/glyf.ts";
+	moveStartsSegment,
+	resolvePathBounds,
+} from "../render/outline-transform.ts";
 import {
 	type GlyphPath,
 	OutlineFlags,
@@ -187,13 +188,32 @@ export function decomposePath(
 	offsetY: number = 0,
 	flipY: boolean = true,
 ): void {
+	decomposeScaledPath(
+		raster,
+		path,
+		scale,
+		flipY ? -scale : scale,
+		offsetX,
+		offsetY,
+	);
+}
+
+/** LCD subpixels require independent horizontal and vertical scales. */
+export function decomposeScaledPath(
+	raster: GrayRaster,
+	path: GlyphPath,
+	scale: number,
+	verticalScale: number,
+	offsetX: number,
+	offsetY: number,
+): void {
 	let startX = 0;
 	let startY = 0;
 	let inContour = false;
 
 	// Precompute scale factors to avoid per-command branching
 	const scaleX = scale * ONE_PIXEL;
-	const scaleY = (flipY ? -scale : scale) * ONE_PIXEL;
+	const scaleY = verticalScale * ONE_PIXEL;
 	const offX = offsetX * ONE_PIXEL;
 	const offY = offsetY * ONE_PIXEL;
 
@@ -218,6 +238,7 @@ export function decomposePath(
 			}
 
 			case "L": {
+				inContour = true;
 				const x = Math.round(cmd.x * scaleX + offX);
 				const y = Math.round(cmd.y * scaleY + offY);
 				raster.lineTo(x, y);
@@ -225,6 +246,7 @@ export function decomposePath(
 			}
 
 			case "Q": {
+				inContour = true;
 				const cx = Math.round(cmd.x1 * scaleX + offX);
 				const cy = Math.round(cmd.y1 * scaleY + offY);
 				const x = Math.round(cmd.x * scaleX + offX);
@@ -234,6 +256,7 @@ export function decomposePath(
 			}
 
 			case "C": {
+				inContour = true;
 				const cx1 = Math.round(cmd.x1 * scaleX + offX);
 				const cy1 = Math.round(cmd.y1 * scaleY + offY);
 				const cx2 = Math.round(cmd.x2 * scaleX + offX);
@@ -367,12 +390,15 @@ function decomposeQuadraticContour(
 		startPoint = contour[startIndex]!;
 	}
 
-	let startX: number;
-	let startY: number;
-	[startX, startY] = movePoint(raster, startPoint, scaleX, scaleY, offX, offY);
+	const [startX, startY] = movePoint(
+		raster,
+		startPoint,
+		scaleX,
+		scaleY,
+		offX,
+		offY,
+	);
 
-	let currentX = startX;
-	let currentY = startY;
 	let i = allOffCurve ? 0 : startIndex + 1;
 	if (i >= n) i = 0;
 	let iterations = 0;
@@ -380,12 +406,12 @@ function decomposeQuadraticContour(
 	while (iterations < n) {
 		const point = contour[i]!;
 		if (point.onCurve) {
-			[currentX, currentY] = linePoint(raster, point, scaleX, scaleY, offX, offY);
+			linePoint(raster, point, scaleX, scaleY, offX, offY);
 		} else {
 			const nextIndex = i + 1 < n ? i + 1 : 0;
 			const nextPoint = contour[nextIndex]!;
 			if (nextPoint.onCurve) {
-				[currentX, currentY] = conicPoint(
+				conicPoint(
 					raster,
 					point,
 					nextPoint.x,
@@ -398,7 +424,7 @@ function decomposeQuadraticContour(
 				i = nextIndex;
 				iterations++;
 			} else {
-				[currentX, currentY] = conicPoint(
+				conicPoint(
 					raster,
 					point,
 					(point.x + nextPoint.x) * 0.5,
@@ -414,8 +440,6 @@ function decomposeQuadraticContour(
 		i++;
 		if (i >= n) i = 0;
 		iterations++;
-
-		if (currentX === startX && currentY === startY) break;
 	}
 
 	raster.lineTo(startX, startY);
@@ -438,7 +462,14 @@ function decomposeCubicContour(
 	while (i < contour.length) {
 		const point = contour[i]!;
 		if (point.onCurve) {
-			[currentX, currentY] = linePoint(raster, point, scaleX, scaleY, offX, offY);
+			[currentX, currentY] = linePoint(
+				raster,
+				point,
+				scaleX,
+				scaleY,
+				offX,
+				offY,
+			);
 			i++;
 			continue;
 		}
@@ -512,7 +543,8 @@ export function decomposeContours(
 	for (let i = 0; i < contours.length; i++) {
 		const contour = contours[i]!;
 		if (contour.length === 0) continue;
-		if (contour[0]!.cubic) {
+		// The first point is usually on-curve. The control points identify CFF.
+		if (contour.some((point) => point.cubic)) {
 			decomposeCubicContour(raster, contour, scaleX, scaleY, offX, offY);
 		} else {
 			decomposeQuadraticContour(raster, contour, scaleX, scaleY, offX, offY);
@@ -575,29 +607,26 @@ export function getContourBounds(
 		}
 	}
 	if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
-	if (flipY) {
-		return {
-			minX: Math.floor(minX * scale),
-			minY: Math.floor(-maxY * scale),
-			maxX: Math.ceil(maxX * scale),
-			maxY: Math.ceil(-minY * scale),
-		};
-	}
+	return scaledBounds(minX, minY, maxX, maxY, scale, flipY);
+}
+
+function scaledBounds(
+	xMin: number,
+	yMin: number,
+	xMax: number,
+	yMax: number,
+	scale: number,
+	flipY: boolean,
+) {
+	const yScale = flipY ? -scale : scale;
 	return {
-		minX: Math.floor(minX * scale),
-		minY: Math.floor(minY * scale),
-		maxX: Math.ceil(maxX * scale),
-		maxY: Math.ceil(maxY * scale),
+		minX: Math.floor(Math.min(xMin * scale, xMax * scale)),
+		minY: Math.floor(Math.min(yMin * yScale, yMax * yScale)),
+		maxX: Math.ceil(Math.max(xMin * scale, xMax * scale)),
+		maxY: Math.ceil(Math.max(yMin * yScale, yMax * yScale)),
 	};
 }
 
-/**
- * Calculate bounding box of path in pixel coordinates
- * @param path Glyph path to measure
- * @param scale Scale factor (font units to pixels)
- * @param flipY Flip Y axis for bitmap coordinates (default: true)
- * @returns Bounding box in pixel coordinates, or null if path has no bounds
- */
 function mulFix(value: number, scaleFix: number): number {
 	if (value === 0 || scaleFix === 0) return 0;
 	let sign = 1;
@@ -615,6 +644,7 @@ function mulFix(value: number, scaleFix: number): number {
 	return sign < 0 ? -result : result;
 }
 
+/** Return scaled pixel bounds, or null when the path has no geometry. */
 export function getPathBounds(
 	path: GlyphPath,
 	scale: number,
@@ -637,7 +667,10 @@ export function getPathBounds(
 			if (ry > maxY26) maxY26 = ry;
 		};
 
-		for (const cmd of path.commands) {
+		const { commands } = path;
+		for (let i = 0; i < commands.length; i++) {
+			const cmd = commands[i]!;
+			if (cmd.type === "M" && !moveStartsSegment(commands, i)) continue;
 			switch (cmd.type) {
 				case "M":
 				case "L":
@@ -677,24 +710,8 @@ export function getPathBounds(
 		};
 	}
 
-	if (!path.bounds) return null;
-
-	const b = path.bounds;
-	if (flipY) {
-		return {
-			minX: Math.floor(b.xMin * scale),
-			minY: Math.floor(-b.yMax * scale),
-			maxX: Math.ceil(b.xMax * scale),
-			maxY: Math.ceil(-b.yMin * scale),
-		};
-	} else {
-		return {
-			minX: Math.floor(b.xMin * scale),
-			minY: Math.floor(b.yMin * scale),
-			maxX: Math.ceil(b.xMax * scale),
-			maxY: Math.ceil(b.yMax * scale),
-		};
-	}
+	const b = resolvePathBounds(path);
+	return b ? scaledBounds(b.xMin, b.yMin, b.xMax, b.yMax, scale, flipY) : null;
 }
 
 /**

@@ -61,7 +61,9 @@ test("fallback accents and hidden controls are independent across reused runs", 
 		);
 		if (text.includes("\u0301")) {
 			expect(out.positions[1]!.xAdvance).toBe(0);
-			expect(out.positions[1]!.yOffset).toBe(font.unitsPerEm * 0.7);
+			// Inter's acute already starts at y=1264. Clear the top of А
+			// (1490) by 1/16 em, including when a control was removed.
+			expect(out.positions[1]!.yOffset).toBe(1490 + 128 - 1264);
 		} else {
 			expect(
 				out.positions.every((p) => p.yOffset === 0 && p.xAdvance > 0),

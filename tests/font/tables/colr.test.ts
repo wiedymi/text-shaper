@@ -739,8 +739,8 @@ function createColrV1WithVariations(): ArrayBuffer {
 	view.setUint8(offset, 0);
 	offset += 1;
 
-	// entryFormat (4 inner bits, 4 outer bits = 0x33)
-	view.setUint8(offset, 0x33);
+	// entryFormat (one byte with four inner bits)
+	view.setUint8(offset, 0x03);
 	offset += 1;
 
 	// mapCount
@@ -1935,12 +1935,12 @@ describe("colr table", () => {
 			expect(delta).toBe(0);
 		});
 
-		test("getColorVariationDelta returns 0 for invalid varIndex", () => {
+		test("getColorVariationDelta returns 0 for the no-variation sentinel", () => {
 			const binary = createColrV1WithVariations();
 			const reader = new Reader(binary);
 			const table = parseColr(reader);
 
-			const delta = getColorVariationDelta(table, 999, [1.0]);
+			const delta = getColorVariationDelta(table, 0xffffffff, [1.0]);
 			expect(delta).toBe(0);
 		});
 	});
@@ -2120,7 +2120,7 @@ describe("colr table", () => {
 			view.setUint8(offset, PaintFormat.VarLinearGradient);
 			offset += 1;
 			view.setUint8(offset, 0);
-			view.setUint16(offset + 1, 19);
+			view.setUint16(offset + 1, 20);
 			offset += 3;
 			view.setInt16(offset, 0);
 			offset += 2;
@@ -2135,7 +2135,7 @@ describe("colr table", () => {
 			view.setInt16(offset, 50);
 			offset += 2;
 
-			offset = layerListOffset + 12 + 19;
+			offset = layerListOffset + 12 + 20;
 			view.setUint8(offset, Extend.Pad);
 			offset += 1;
 			view.setUint16(offset, 1);
@@ -2194,7 +2194,7 @@ describe("colr table", () => {
 			view.setUint8(offset, PaintFormat.VarRadialGradient);
 			offset += 1;
 			view.setUint8(offset, 0);
-			view.setUint16(offset + 1, 19);
+			view.setUint16(offset + 1, 20);
 			offset += 3;
 			view.setInt16(offset, 50);
 			offset += 2;
@@ -2209,7 +2209,7 @@ describe("colr table", () => {
 			view.setUint16(offset, 50);
 			offset += 2;
 
-			offset = layerListOffset + 12 + 19;
+			offset = layerListOffset + 12 + 20;
 			view.setUint8(offset, Extend.Repeat);
 			offset += 1;
 			view.setUint16(offset, 1);
@@ -2268,7 +2268,7 @@ describe("colr table", () => {
 			view.setUint8(offset, PaintFormat.VarSweepGradient);
 			offset += 1;
 			view.setUint8(offset, 0);
-			view.setUint16(offset + 1, 11);
+			view.setUint16(offset + 1, 16);
 			offset += 3;
 			view.setInt16(offset, 75);
 			offset += 2;
@@ -2279,7 +2279,7 @@ describe("colr table", () => {
 			view.setInt16(offset, 8192);
 			offset += 2;
 
-			offset = layerListOffset + 12 + 11;
+			offset = layerListOffset + 12 + 16;
 			view.setUint8(offset, Extend.Reflect);
 			offset += 1;
 			view.setUint16(offset, 1);
@@ -2339,19 +2339,17 @@ describe("colr table", () => {
 			const varSkewStart = offset;
 			view.setUint8(offset, PaintFormat.VarSkew);
 			offset += 1;
-			// paintOffset is relative to format byte (varSkewStart)
-			// VarSkew reads: format(1) + paintOffset(3) + xSkewAngle(2) + ySkewAngle(2) = 8 bytes
-			// Nested paint at varSkewStart + 8, so paintOffset = 8
+			// The four-byte variation index precedes the nested paint.
 			view.setUint8(offset, 0);
 			view.setUint8(offset + 1, 0);
-			view.setUint8(offset + 2, 8);
+			view.setUint8(offset + 2, 12);
 			offset += 3;
 			view.setInt16(offset, 3072); // xSkewAngle
 			offset += 2;
 			view.setInt16(offset, 1536); // ySkewAngle
 			offset += 2;
 
-			offset = varSkewStart + 8;
+			offset = varSkewStart + 12;
 			view.setUint8(offset, PaintFormat.Solid);
 			offset += 1;
 			view.setUint16(offset, 0);
@@ -2406,12 +2404,10 @@ describe("colr table", () => {
 			const varSkewAroundCenterStart = offset;
 			view.setUint8(offset, PaintFormat.VarSkewAroundCenter);
 			offset += 1;
-			// paintOffset relative to format byte (varSkewAroundCenterStart)
-			// VarSkewAroundCenter: format(1) + paintOffset(3) + xSkewAngle(2) + ySkewAngle(2) + centerX(2) + centerY(2) = 12 bytes
-			// Nested paint at varSkewAroundCenterStart + 12, so paintOffset = 12
+			// The four-byte variation index precedes the nested paint.
 			view.setUint8(offset, 0);
 			view.setUint8(offset + 1, 0);
-			view.setUint8(offset + 2, 12);
+			view.setUint8(offset + 2, 16);
 			offset += 3;
 			view.setInt16(offset, 512); // xSkewAngle
 			offset += 2;
@@ -2422,7 +2418,7 @@ describe("colr table", () => {
 			view.setInt16(offset, 55); // centerY
 			offset += 2;
 
-			offset = varSkewAroundCenterStart + 12;
+			offset = varSkewAroundCenterStart + 16;
 			view.setUint8(offset, PaintFormat.Solid);
 			offset += 1;
 			view.setUint16(offset, 0);
@@ -2549,11 +2545,7 @@ describe("colr table", () => {
 			offset = varIdxMapOffset;
 			view.setUint8(offset, 1); // format 1
 			offset += 1;
-			// entryFormat: innerBits=3 (0x03-1=2 bits), outerBits=3 (0x30>>4=3-1=2 bits)
-			// With 2 inner bits and 2 outer bits, entrySize = ceil(4/8) = 1 byte
-			// innerMask = (1 << 3) - 1 = 7
-			// For value 0x12: inner = 0x12 & 7 = 2, outer = 0x12 >> 3 = 2
-			view.setUint8(offset, 0x22); // innerBits=3, outerBits=3
+			view.setUint8(offset, 0x02); // One byte with three inner bits
 			offset += 1;
 			view.setUint32(offset, 3);
 			offset += 4;
@@ -2686,7 +2678,7 @@ describe("colr table", () => {
 			offset = varIdxMapOffset;
 			view.setUint8(offset, 0);
 			offset += 1;
-			view.setUint8(offset, 0x33);
+			view.setUint8(offset, 0x03);
 			offset += 1;
 			view.setUint16(offset, 1);
 			offset += 2;
@@ -2700,7 +2692,7 @@ describe("colr table", () => {
 			offset += 4;
 			view.setUint16(offset, 1);
 			offset += 2;
-			view.setUint32(offset, 20);
+			view.setUint32(offset, 22);
 			offset += 4;
 
 			offset = itemVariationStoreOffset + 12;
@@ -2716,7 +2708,7 @@ describe("colr table", () => {
 			view.setInt16(offset, 16384);
 			offset += 2;
 
-			offset = itemVariationStoreOffset + 20;
+			offset = itemVariationStoreOffset + 22;
 			view.setUint16(offset, 1);
 			offset += 2;
 			view.setUint16(offset, 1);

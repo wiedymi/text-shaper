@@ -345,6 +345,88 @@ describe("trak table - synthetic tests", () => {
 			expect(getTrackingValue(trackData, -0.5, 12.0)).toBe(10);
 		});
 
+		test("rounds once after interpolating both size and track", () => {
+			const trackData = createTrackData(
+				[
+					{ track: -1, values: [-3, -2] },
+					{ track: 0, values: [0, 1] },
+					{ track: 1, values: [1, 2] },
+				],
+				[10, 20],
+			);
+
+			expect([
+				getTrackingValue(trackData, -0.5, 15),
+				getTrackingValue(trackData, 0.5, 15),
+			]).toEqual([-1, 1]);
+			const advances = [500, 520];
+			applyTracking(
+				{ version: 1, format: 0, horizData: trackData, vertData: null },
+				advances,
+				15,
+				0.5,
+			);
+			expect(advances).toEqual([501, 521]);
+		});
+
+		test("rounds exact half-unit results toward positive infinity", () => {
+			const positive = createTrackData(
+				[
+					{ track: -1, values: [0, 1] },
+					{ track: 1, values: [-1, 1] },
+				],
+				[10, 13],
+			);
+			const negative = createTrackData(
+				[
+					{ track: -1, values: [0, 1] },
+					{ track: 1, values: [-1, -1] },
+				],
+				[10, 15],
+			);
+			const nearby = 2 ** -30;
+			expect([
+				getTrackingValue(positive, 0, 12 - nearby),
+				getTrackingValue(positive, 0, 12),
+				getTrackingValue(positive, 0, 12 + nearby),
+				getTrackingValue(negative, 0.375, 13 - nearby),
+				getTrackingValue(negative, 0.375, 13),
+				getTrackingValue(negative, 0.375, 13 + nearby),
+			]).toEqual([0, 1, 1, -1, -0, -0]);
+		});
+
+		test("distinguishes values just below and above a half unit", () => {
+			for (const value of [32766, -32768]) {
+				const trackData = createTrackData(
+					[
+						{ track: -1, values: [value, value + 1] },
+						{ track: 1, values: [value + 1, value] },
+					],
+					[10, 1000],
+				);
+				for (const tick of [2 ** -16, 2 ** -20]) {
+					expect([
+						getTrackingValue(trackData, -tick, 505 - tick),
+						getTrackingValue(trackData, 0, 505),
+						getTrackingValue(trackData, -tick, 505 + tick),
+					]).toEqual([value, value + 1, value + 1]);
+				}
+			}
+			const oppositeSigns = createTrackData(
+				[
+					{ track: -1, values: [-32768, 32767] },
+					{ track: 1, values: [32767, -32764] },
+				],
+				[10, 1000],
+			);
+			const tick = 2 ** -16;
+			expect([
+				getTrackingValue(oppositeSigns, -tick, 505 - tick),
+				getTrackingValue(oppositeSigns, 0, 505),
+				getTrackingValue(oppositeSigns, tick, 505 + tick),
+			]).toEqual([0, 1, 1]);
+		});
+
 		test("uses nearest track when outside range", () => {
 			const trackData = createTrackData(
 				[

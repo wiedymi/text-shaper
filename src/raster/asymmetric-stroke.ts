@@ -13,7 +13,17 @@
  * 5. Handle caps for open paths
  */
 
-import type { GlyphPath, PathCommand } from "../render/path.ts";
+import {
+	computeControlBox,
+	pathControlBox,
+} from "../render/outline-transform.ts";
+import {
+	type GlyphPath,
+	OutlineFlags,
+	type PathCommand,
+	STROKE_LOCAL_OVERLAP,
+} from "../render/path.ts";
+import { type StrokeBox, strokeBoxesOverlap } from "./stroke-coverage.ts";
 
 /**
  * Options for asymmetric stroking
@@ -36,6 +46,20 @@ interface Point {
 	y: number;
 }
 
+/** Grid rounding can collapse every control and endpoint onto one vertex. */
+export function isPointCurve(
+	start: Point,
+	curve: Extract<PathCommand, { type: "Q" | "C" }>,
+): boolean {
+	return (
+		curve.x === start.x &&
+		curve.y === start.y &&
+		curve.x1 === start.x &&
+		curve.y1 === start.y &&
+		(curve.type === "Q" || (curve.x2 === start.x && curve.y2 === start.y))
+	);
+}
+
 interface Normal {
 	x: number;
 	y: number;
@@ -54,13 +78,14 @@ function computeAsymmetricOffset(
 ): Normal {
 	// Perpendicular direction (rotated 90° CCW): (-dy, dx)
 	// Scale by border widths
-	const px = -dy * yBorder;
-	const py = dx * xBorder;
+	const px = -dy * xBorder;
+	const py = dx * yBorder;
 
 	// Length of scaled perpendicular
 	const len = Math.sqrt(px * px + py * py);
 	if (len < 1e-10) {
-		return { x: 0, y: 0, len: 0 };
+		// For a zero-width axis, keep the direction for corner intersections.
+		return { x: -dy, y: dx, len: 1 };
 	}
 
 	// Normalize
@@ -69,6 +94,25 @@ function computeAsymmetricOffset(
 		y: py / len,
 		len,
 	};
+}
+
+function controlDistance(
+	point: Point,
+	start: Point,
+	end: Point,
+	dx: number,
+	dy: number,
+	length: number,
+): number {
+	const x = point.x - start.x;
+	const y = point.y - start.y;
+	// A control beyond an endpoint can make a collinear curve double
+	// back. Measure from the finite chord, including a zero-length chord.
+	const projection = x * dx + y * dy;
+	if (projection <= 0) return Math.hypot(x, y);
+	if (projection >= length * length)
+		return Math.hypot(point.x - end.x, point.y - end.y);
+	return Math.abs(x * dy - y * dx) / length;
 }
 
 /**
@@ -81,15 +125,13 @@ function flattenQuadratic(
 	eps: number,
 	result: Point[],
 ): void {
-	// Check if flat enough using distance from control point to line
 	const dx = p2.x - p0.x;
 	const dy = p2.y - p0.y;
-	const d =
-		Math.abs((p1.x - p0.x) * dy - (p1.y - p0.y) * dx) /
-		Math.sqrt(dx * dx + dy * dy + 1e-10);
-
-	if (d <= eps) {
-		result.push(p2);
+	const length = Math.hypot(dx, dy);
+	if (controlDistance(p1, p0, p2, dx, dy, length) <= eps) {
+		// A flat segment can return to its start. A duplicate endpoint
+		// would hide the turn between the neighboring edges.
+		if (dx || dy) result.push(p2);
 		return;
 	}
 
@@ -113,17 +155,14 @@ function flattenCubic(
 	eps: number,
 	result: Point[],
 ): void {
-	// Check flatness using max distance of control points from line
 	const dx = p3.x - p0.x;
 	const dy = p3.y - p0.y;
-	const lenSq = dx * dx + dy * dy + 1e-10;
-	const d1 =
-		Math.abs((p1.x - p0.x) * dy - (p1.y - p0.y) * dx) / Math.sqrt(lenSq);
-	const d2 =
-		Math.abs((p2.x - p0.x) * dy - (p2.y - p0.y) * dx) / Math.sqrt(lenSq);
-
-	if (d1 <= eps && d2 <= eps) {
-		result.push(p3);
+	const length = Math.hypot(dx, dy);
+	if (
+		controlDistance(p1, p0, p3, dx, dy, length) <= eps &&
+		controlDistance(p2, p0, p3, dx, dy, length) <= eps
+	) {
+		if (dx || dy) result.push(p3);
 		return;
 	}
 
@@ -142,33 +181,57 @@ function flattenCubic(
 /**
  * Convert path commands to polyline contours
  */
-function pathToContours(
-	path: GlyphPath,
-	eps: number,
-): { points: Point[]; closed: boolean }[] {
-	const contours: { points: Point[]; closed: boolean }[] = [];
+function pathToContours(path: GlyphPath, eps: number): Point[][] {
+	const contours: Point[][] = [];
 	let current: Point[] = [];
 	let curPoint: Point = { x: 0, y: 0 };
 	let startPoint: Point = { x: 0, y: 0 };
+
+	const finish = () => {
+		if (current.length < 2) return;
+		// The closing edge is implicit. Keep the same vertices for loop
+		// comparison whether the last command returns to the start or not.
+		if (curPoint.x === startPoint.x && curPoint.y === startPoint.y)
+			current.pop();
+		// A point partway along a straight side is not a corner, even when
+		// it is the move point. Keep genuine reversals of direction.
+		let count = 0;
+		let prev = current[current.length - 1]!;
+		const first = current[0]!;
+		for (let i = 0; i < current.length; i++) {
+			const p = current[i]!;
+			const next = current[i + 1] ?? first;
+			const ax = p.x - prev.x;
+			const ay = p.y - prev.y;
+			const bx = next.x - p.x;
+			const by = next.y - p.y;
+			if (ax * by !== ay * bx || ax * bx + ay * by < 0) current[count++] = p;
+			prev = p;
+		}
+		current.length = count;
+		if (current.length > 1) contours.push(current);
+	};
 
 	for (let i = 0; i < path.commands.length; i++) {
 		const cmd = path.commands[i]!;
 		switch (cmd.type) {
 			case "M":
-				if (current.length > 1) {
-					contours.push({ points: current, closed: false });
-				}
+				finish();
 				curPoint = { x: cmd.x, y: cmd.y };
 				startPoint = curPoint;
 				current = [curPoint];
 				break;
 
 			case "L":
+				// A zero-length segment has no normal for the join.
+				if (current.length && curPoint.x === cmd.x && curPoint.y === cmd.y)
+					break;
 				curPoint = { x: cmd.x, y: cmd.y };
 				current.push(curPoint);
 				break;
 
 			case "Q":
+				if (isPointCurve(curPoint, cmd)) break;
 				flattenQuadratic(
 					curPoint,
 					{ x: cmd.x1, y: cmd.y1 },
@@ -180,6 +243,7 @@ function pathToContours(
 				break;
 
 			case "C":
+				if (isPointCurve(curPoint, cmd)) break;
 				flattenCubic(
 					curPoint,
 					{ x: cmd.x1, y: cmd.y1 },
@@ -192,53 +256,143 @@ function pathToContours(
 				break;
 
 			case "Z":
-				// Close path - connect back to start if needed
-				if (current.length > 1) {
-					// Check if already closed
-					const first = current[0];
-					const last = current[current.length - 1];
-					if (first && last) {
-						const dx = last.x - first.x;
-						const dy = last.y - first.y;
-						if (dx * dx + dy * dy > eps * eps) {
-							current.push({ ...first });
-						}
-					}
-					contours.push({ points: current, closed: true });
-				}
-				current = [];
+				finish();
+				current = [startPoint];
 				curPoint = startPoint;
 				break;
 		}
 	}
 
-	// Handle unclosed path
-	if (current.length > 1) {
-		contours.push({ points: current, closed: false });
-	}
+	finish();
 
 	return contours;
 }
 
-function contourSignedArea(points: Point[]): number {
-	if (points.length < 3) return 0;
-	let end = points.length;
-	const first = points[0];
-	const last = points[end - 1];
-	if (first && last) {
-		const dx = last.x - first.x;
-		const dy = last.y - first.y;
-		if (dx * dx + dy * dy < 1) end -= 1;
-	}
+// Accumulate triangle areas relative to one vertex. Using absolute
+// coordinates can lose the entire winding of a small, translated outline.
+function contourSignedArea(points: Point[], end = points.length): number {
 	if (end < 3) return 0;
+	const origin = points[0]!;
 	let area = 0;
-	for (let i = 0; i < end; i++) {
-		const p0 = points[i];
-		const p1 = points[(i + 1) % end];
-		if (!p0 || !p1) continue;
-		area += p0.x * p1.y - p1.x * p0.y;
+	for (let i = 2; i < end; i++) {
+		const a = points[i - 1]!;
+		const b = points[i]!;
+		area +=
+			(a.x - origin.x) * (b.y - origin.y) - (b.x - origin.x) * (a.y - origin.y);
 	}
 	return area;
+}
+
+/** Signed crossings of a rightward ray, including an implicit closing edge. */
+function windingAt(point: Point, points: Point[]): number {
+	let winding = 0;
+	let a = points[points.length - 1]!;
+	for (const b of points) {
+		if (a.y > point.y !== b.y > point.y) {
+			const x = a.x + ((point.y - a.y) * (b.x - a.x)) / (b.y - a.y);
+			if (x > point.x) winding += b.y > a.y ? 1 : -1;
+		}
+		a = b;
+	}
+	return winding;
+}
+
+/** Compare coincident loops even when the two moves use different vertices. */
+function sameLoop(a: Point[], b: Point[], reverse: boolean): boolean {
+	if (a.length !== b.length) return false;
+	const first = a[0]!;
+	const start = b.findIndex((p) => p.x === first.x && p.y === first.y);
+	if (start < 0) return false;
+	for (let i = 1; i < a.length; i++) {
+		const p = a[i]!;
+		const q = b[(start + (reverse ? -i : i) + b.length) % b.length]!;
+		if (p.x !== q.x || p.y !== q.y) return false;
+	}
+	return true;
+}
+
+// A bar crossing a hole can have every vertex inside the filled part of
+// a glyph. Only discard an interior loop when its entire boundary is hidden.
+function intersects(a: Point[], b: Point[]): boolean {
+	const side = (p: Point, q: Point, v: Point) =>
+		(q.x - p.x) * (v.y - p.y) - (q.y - p.y) * (v.x - p.x);
+	let p = a[a.length - 1]!;
+	for (const q of a) {
+		const left = Math.min(p.x, q.x);
+		const right = Math.max(p.x, q.x);
+		const top = Math.min(p.y, q.y);
+		const bottom = Math.max(p.y, q.y);
+		let u = b[b.length - 1]!;
+		for (const v of b) {
+			if (
+				Math.max(u.x, v.x) >= left &&
+				Math.min(u.x, v.x) <= right &&
+				Math.max(u.y, v.y) >= top &&
+				Math.min(u.y, v.y) <= bottom &&
+				side(p, q, u) * side(p, q, v) <= 0 &&
+				side(u, v, p) * side(u, v, q) <= 0
+			)
+				return true;
+			u = v;
+		}
+		p = q;
+	}
+	return false;
+}
+
+/** Classify the filled boundaries before changing any contour's direction. */
+function contourRoles(
+	contours: Point[][],
+	areas: number[],
+	evenOdd: boolean,
+	formRing: boolean,
+) {
+	const turns = new Int32Array(contours.length).fill(1);
+	if (!formRing) {
+		// Coincident copies cross the boundary together. Compare vertices,
+		// since different starting corners can change the rounded area.
+		for (let i = 0; i < contours.length; i++) {
+			if (!turns[i]) continue;
+			for (let j = i + 1; j < contours.length; j++) {
+				if (!turns[j]) continue;
+				const opposite = areas[i]! < 0 !== areas[j]! < 0;
+				if (!sameLoop(contours[i]!, contours[j]!, opposite)) continue;
+				turns[i] += opposite ? -1 : 1;
+				turns[j] = 0;
+			}
+			if (evenOdd) turns[i] &= 1;
+		}
+	}
+
+	return contours.map((contour, i) => {
+		let parent = -1;
+		let winding = 0;
+		if (turns[i]) {
+			for (let j = 0; j < contours.length; j++) {
+				if (!turns[j] || Math.abs(areas[j]!) <= Math.abs(areas[i]!)) continue;
+				const other = contours[j]!;
+				const crossings = windingAt(contour[0]!, other);
+				if (!crossings) continue;
+				winding += crossings * turns[j]!;
+				if (parent < 0 || Math.abs(areas[j]!) < Math.abs(areas[parent]!))
+					parent = j;
+			}
+		}
+		const inside = winding + (areas[i]! >= 0 ? turns[i]! : -turns[i]!);
+		// A contour between two filled regions contributes to the winding
+		// of its children, but has no visible edge to expand or contract.
+		const hidden =
+			!turns[i] ||
+			(!formRing &&
+				!evenOdd &&
+				winding !== 0 &&
+				inside !== 0 &&
+				!contours.some(
+					(other, j) => i !== j && turns[j] && intersects(contour, other),
+				));
+		const hole = evenOdd ? (winding & 1) !== 0 : inside === 0;
+		return { parent, hidden, hole };
+	});
 }
 
 /**
@@ -248,23 +402,18 @@ function addRoundJoin(
 	result: Point[],
 	center: Point,
 	normal0: Normal,
-	normal1: Normal,
+	angle: number,
 	xBorder: number,
 	yBorder: number,
 	outer: boolean,
 ): void {
-	// Compute angle between normals
-	const dot = normal0.x * normal1.x + normal0.y * normal1.y;
-	const cross = normal0.x * normal1.y - normal0.y * normal1.x;
-	const angle = Math.atan2(cross, dot);
-
 	// Number of segments for the arc
 	const numSegments = Math.max(2, Math.ceil(Math.abs(angle) / (Math.PI / 8)));
 
 	const sign = outer ? 1 : -1;
 	const startAngle = Math.atan2(normal0.y, normal0.x);
 
-	for (let i = 1; i <= numSegments; i++) {
+	for (let i = 0; i <= numSegments; i++) {
 		const t = i / numSegments;
 		const currentAngle = startAngle + angle * t;
 		const nx = Math.cos(currentAngle);
@@ -293,43 +442,107 @@ function addMiterJoin(
 
 	// Compute miter point
 	const dot = normal0.x * normal1.x + normal0.y * normal1.y;
-	const sinHalfAngle = Math.sqrt((1 - dot) / 2);
-
-	if (sinHalfAngle < 1e-10) {
-		return false; // Nearly parallel
-	}
-
-	const miterLength = 1 / sinHalfAngle;
-
-	if (miterLength > miterLimit) {
-		return false; // Exceeds miter limit, use bevel
-	}
-
-	// Miter direction (bisector)
-	const mx = normal0.x + normal1.x;
-	const my = normal0.y + normal1.y;
-	const mlen = Math.sqrt(mx * mx + my * my);
-
-	if (mlen < 1e-10) {
+	const denominator = 1 + dot;
+	if (denominator <= 1e-10 || 2 > miterLimit * miterLimit * denominator)
 		return false;
-	}
-
-	const miterDist =
-		(miterLength * Math.sqrt(xBorder * xBorder + yBorder * yBorder)) / 2;
-
+	// Intersect the two offset lines in unit-circle coordinates, then
+	// scale each axis independently to restore the requested ellipse.
 	result.push({
-		x: center.x + (mx / mlen) * miterDist * sign,
-		y: center.y + (my / mlen) * miterDist * sign,
+		x: center.x + ((normal0.x + normal1.x) * xBorder * sign) / denominator,
+		y: center.y + ((normal0.y + normal1.y) * yBorder * sign) / denominator,
 	});
 
 	return true;
+}
+
+// An inset has no area when the pen spans the contour on either axis.
+function penSpansContour(
+	points: Point[],
+	count: number,
+	xBorder: number,
+	yBorder: number,
+): boolean {
+	let minX = Infinity;
+	let maxX = -Infinity;
+	let minY = Infinity;
+	let maxY = -Infinity;
+	for (let i = 0; i < count; i++) {
+		const { x, y } = points[i]!;
+		minX = Math.min(minX, x);
+		maxX = Math.max(maxX, x);
+		minY = Math.min(minY, y);
+		maxY = Math.max(maxY, y);
+		if (maxX - minX > 2 * xBorder && maxY - minY > 2 * yBorder) return false;
+	}
+	return maxX - minX <= 2 * xBorder || maxY - minY <= 2 * yBorder;
+}
+
+// A convex inset is the intersection of the inward-shifted edge half-planes.
+// Clip the outline itself or an expanding hole to the surviving interior.
+function clipToConvexInset(
+	points: Point[],
+	count: number,
+	xBorder: number,
+	yBorder: number,
+	area: number,
+	subject?: Point[],
+): Point[] | null {
+	const direction = area > 0 ? 1 : -1;
+	for (let i = 0; i < count; i++) {
+		const a = points[(i + count - 1) % count]!;
+		const b = points[i]!;
+		const c = points[(i + 1) % count]!;
+		const ax = b.x - a.x;
+		const ay = b.y - a.y;
+		const bx = c.x - b.x;
+		const by = c.y - b.y;
+		const turn = ax * by - ay * bx;
+		// A retraced edge has opposite normals, not two convex half-planes.
+		if (turn * direction < 0 || (turn === 0 && ax * bx + ay * by < 0)) {
+			// A hole cannot survive a parent inset that already collapsed.
+			return subject && penSpansContour(points, count, xBorder, yBorder)
+				? []
+				: null;
+		}
+	}
+	let polygon = subject ?? points.slice(0, count);
+	let next: Point[] = [];
+	for (let i = 0; i < count && polygon.length >= 3; i++) {
+		const a = points[i]!;
+		const b = points[(i + 1) % count]!;
+		const dx = (b.x - a.x) * direction;
+		const dy = (b.y - a.y) * direction;
+		// Project the elliptical pen onto the unnormalized inward normal.
+		const offset = Math.hypot(dy * xBorder, dx * yBorder);
+		const side = (p: Point) => dx * (p.y - a.y) - dy * (p.x - a.x) - offset;
+		next.length = 0;
+		let prev = polygon[polygon.length - 1]!;
+		let before = side(prev);
+		for (const p of polygon) {
+			const after = side(p);
+			if ((before < 0 && after > 0) || (before > 0 && after < 0)) {
+				const t = before / (before - after);
+				next.push({
+					x: prev.x + t * (p.x - prev.x),
+					y: prev.y + t * (p.y - prev.y),
+				});
+			}
+			if (after >= 0) next.push(p);
+			prev = p;
+			before = after;
+		}
+		const spare = polygon;
+		polygon = next;
+		next = spare;
+	}
+	return contourSignedArea(polygon) === 0 ? [] : polygon;
 }
 
 /**
  * Stroke a single closed contour with asymmetric borders
  * Returns both outer and inner contours
  */
-function strokeClosedContour(
+export function strokeClosedContour(
 	points: Point[],
 	xBorder: number,
 	yBorder: number,
@@ -350,7 +563,7 @@ function strokeClosedContour(
 	if (first && last) {
 		const dx = last.x - first.x;
 		const dy = last.y - first.y;
-		if (dx * dx + dy * dy < 1) {
+		if (dx * dx + dy * dy < 1e-20) {
 			effectiveN = n - 1;
 		}
 	}
@@ -365,6 +578,7 @@ function strokeClosedContour(
 
 	// Compute normals for each segment
 	const normals: Normal[] = [];
+	const area = contourSignedArea(points, effectiveN);
 	for (let i = 0; i < effectiveN; i++) {
 		const p0 = points[i];
 		const p1 = points[(i + 1) % effectiveN];
@@ -377,12 +591,7 @@ function strokeClosedContour(
 		if (len < 1e-10) {
 			normals.push({ x: 0, y: 0, len: 0 });
 		} else {
-			const nrm = computeAsymmetricOffset(
-				dx / len,
-				dy / len,
-				xBorder,
-				yBorder,
-			);
+			const nrm = computeAsymmetricOffset(dx / len, dy / len, xBorder, yBorder);
 			if (normalFlip < 0) {
 				nrm.x = -nrm.x;
 				nrm.y = -nrm.y;
@@ -393,146 +602,135 @@ function strokeClosedContour(
 
 	const outer: Point[] = [];
 	const inner: Point[] = [];
+	const interiorIsLeft = area > 0;
 
-	// Generate outer contour
 	for (let i = 0; i < effectiveN; i++) {
 		const pt = points[i];
-		const prevNormal = normals[(i - 1 + effectiveN) % effectiveN];
-		const nextNormal = normals[i];
-		if (!pt || !prevNormal || !nextNormal) continue;
-
-		// Skip zero-length segments
-		if (prevNormal.len < 1e-10 || nextNormal.len < 1e-10) {
-			outer.push({
-				x: pt.x + (nextNormal.len > 0 ? nextNormal.x * xBorder : 0),
-				y: pt.y + (nextNormal.len > 0 ? nextNormal.y * yBorder : 0),
-			});
+		const prev = normals[(i - 1 + effectiveN) % effectiveN];
+		const next = normals[i];
+		const cross = prev.x * next.y - prev.y * next.x;
+		const dot = prev.x * next.x + prev.y * next.y;
+		if ((xBorder === 0 || yBorder === 0) && dot < 0) {
+			// At an extremum a one-axis pen has opposite normals, even
+			// when the original edges are not parallel. Join both ends of
+			// the pen outside and intersect the shifted edges inside.
+			const a = points[(i - 1 + effectiveN) % effectiveN];
+			const b = points[(i + 1) % effectiveN];
+			const ax = pt.x - a.x;
+			const ay = pt.y - a.y;
+			const bx = b.x - pt.x;
+			const by = b.y - pt.y;
+			const turn = ax * by - ay * bx;
+			const outside = outwardIsLeft ? turn < 0 : turn > 0;
+			const dx = prev.x * xBorder * (outside ? 1 : -1);
+			const dy = prev.y * yBorder * (outside ? 1 : -1);
+			const p = { x: pt.x + dx, y: pt.y + dy };
+			const q = { x: pt.x - dx, y: pt.y - dy };
+			(outside ? outer : inner).push(p, q);
+			const inset = outside ? inner : outer;
+			if (turn !== 0) {
+				const t = (2 * (dx * by - dy * bx)) / turn;
+				const u = (2 * (dx * ay - dy * ax)) / turn;
+				if (t < -1 || u > 1) {
+					// The intersection exhausted an edge. Keep its endpoint
+					// so the forward-edge test can detect a collapsed inset.
+					inset.push(
+						-t > u
+							? { x: a.x - dx, y: a.y - dy }
+							: { x: b.x + dx, y: b.y + dy },
+					);
+				} else {
+					inset.push({ x: q.x + ax * t, y: q.y + ay * t });
+				}
+				continue;
+			}
+			inset.push(q, p);
 			continue;
 		}
+		const outerCorner = outwardIsLeft ? cross < 0 : cross > 0;
+		const parallel = Math.abs(cross) < 1e-10;
+		const reversal = parallel && dot < 0;
 
-		// First point of segment
-		const offsetPt: Point = {
-			x: pt.x + nextNormal.x * xBorder,
-			y: pt.y + nextNormal.y * yBorder,
-		};
-
-		// Check if we need a join
-		const cross = prevNormal.x * nextNormal.y - prevNormal.y * nextNormal.x;
-		const isConvex = cross > 0;
-
-		if (Math.abs(cross) < 0.01) {
-			// Nearly parallel
-			outer.push(offsetPt);
-		} else if (isConvex) {
-			// Convex corner - add join
-			switch (lineJoin) {
-				case "round":
-					addRoundJoin(
-						outer,
+		for (let sign = 1; sign >= -1; sign -= 2) {
+			const isOuter = sign === 1;
+			const target = isOuter ? outer : inner;
+			const convex = outerCorner === isOuter;
+			if (prev.len && next.len && (!parallel || reversal)) {
+				if ((convex || reversal) && lineJoin === "round") {
+					// Both sides of a reversal turn around the incoming tip.
+					const angle = reversal
+						? -Math.PI * normalFlip * sign
+						: Math.atan2(cross, dot);
+					addRoundJoin(target, pt, prev, angle, xBorder, yBorder, isOuter);
+					continue;
+				}
+				if (
+					(!convex || lineJoin === "miter") &&
+					addMiterJoin(
+						target,
 						pt,
-						prevNormal,
-						nextNormal,
+						prev,
+						next,
 						xBorder,
 						yBorder,
-						true,
-					);
-					break;
-				case "miter":
-					if (
-						!addMiterJoin(
-							outer,
-							pt,
-							prevNormal,
-							nextNormal,
-							xBorder,
-							yBorder,
-							miterLimit,
-							true,
-						)
-					) {
-						outer.push(offsetPt);
-					}
-					break;
-				default:
-					outer.push(offsetPt);
-					break;
+						convex ? miterLimit : Math.max(4, miterLimit),
+						isOuter,
+					)
+				)
+					continue;
+				// A bevel connects both edge endpoints.
+				target.push({
+					x: pt.x + sign * prev.x * xBorder,
+					y: pt.y + sign * prev.y * yBorder,
+				});
 			}
-		} else {
-			// Concave corner - just add the point
-			outer.push(offsetPt);
+			const normal = next.len ? next : prev;
+			target.push({
+				x: pt.x + sign * normal.x * xBorder,
+				y: pt.y + sign * normal.y * yBorder,
+			});
 		}
 	}
 
-	// Generate inner contour (reverse direction)
-	for (let i = 0; i < effectiveN; i++) {
-		const pt = points[i];
-		const prevNormal = normals[(i - 1 + effectiveN) % effectiveN];
-		const nextNormal = normals[i];
-		if (!pt || !prevNormal || !nextNormal) continue;
-
-		if (prevNormal.len < 1e-10 || nextNormal.len < 1e-10) {
-			inner.push({
-				x: pt.x - (nextNormal.len > 0 ? nextNormal.x * xBorder : 0),
-				y: pt.y - (nextNormal.len > 0 ? nextNormal.y * yBorder : 0),
-			});
-			continue;
+	// An inward offset cannot survive if the pen spans the contour. Beyond
+	// that point, intersecting the offset lines creates an inverted hole.
+	const inset = interiorIsLeft === outwardIsLeft ? outer : inner;
+	if (penSpansContour(points, effectiveN, xBorder, yBorder)) {
+		inset.length = 0;
+	} else {
+		// The normal fast path has one intersection per corner, with each
+		// inset edge following its original direction. A short edge may
+		// disappear before the rest of the polygon does.
+		let valid = inset.length === effectiveN;
+		for (let i = 0; valid && i < effectiveN; i++) {
+			const j = (i + 1) % effectiveN;
+			const dx = points[j]!.x - points[i]!.x;
+			const dy = points[j]!.y - points[i]!.y;
+			valid =
+				dx * (inset[j]!.x - inset[i]!.x) + dy * (inset[j]!.y - inset[i]!.y) > 0;
 		}
-
-		const offsetPt: Point = {
-			x: pt.x - nextNormal.x * xBorder,
-			y: pt.y - nextNormal.y * yBorder,
-		};
-
-		const cross = prevNormal.x * nextNormal.y - prevNormal.y * nextNormal.x;
-		const isConvex = cross < 0; // Reversed for inner
-
-		if (Math.abs(cross) < 0.01) {
-			inner.push(offsetPt);
-		} else if (isConvex) {
-			switch (lineJoin) {
-				case "round":
-					addRoundJoin(
-						inner,
-						pt,
-						prevNormal,
-						nextNormal,
-						xBorder,
-						yBorder,
-						false,
-					);
-					break;
-				case "miter":
-					if (
-						!addMiterJoin(
-							inner,
-							pt,
-							prevNormal,
-							nextNormal,
-							xBorder,
-							yBorder,
-							miterLimit,
-							false,
-						)
-					) {
-						inner.push(offsetPt);
-					}
-					break;
-				default:
-					inner.push(offsetPt);
-					break;
+		if (!valid) {
+			const clipped = clipToConvexInset(
+				points,
+				effectiveN,
+				xBorder,
+				yBorder,
+				area,
+			);
+			if (clipped) {
+				return inset === outer
+					? { outer: clipped, inner }
+					: { outer, inner: clipped };
 			}
-		} else {
-			inner.push(offsetPt);
 		}
 	}
-
 	return { outer, inner };
 }
 
 /**
  * Convert points back to path commands
  */
-function pointsToPath(points: Point[], closed: boolean): PathCommand[] {
+export function pointsToPath(points: Point[], closed: boolean): PathCommand[] {
 	if (points.length === 0) return [];
 
 	const commands: PathCommand[] = [];
@@ -566,6 +764,39 @@ export function strokeAsymmetric(
 	path: GlyphPath,
 	options: AsymmetricStrokeOptions,
 ): { outer: GlyphPath; inner: GlyphPath } {
+	return offsetContours(path, options, "borders");
+}
+
+function borderBox(
+	commands: PathCommand[],
+	start: number,
+): StrokeBox | undefined {
+	if (start === commands.length) return undefined;
+	return {
+		...pathControlBox(commands, true, start),
+		commands,
+		start,
+		end: commands.length,
+	};
+}
+
+function encloseBorders(outer: StrokeBox, inner: StrokeBox): StrokeBox {
+	return {
+		...outer,
+		xMin: Math.min(outer.xMin, inner.xMin),
+		yMin: Math.min(outer.yMin, inner.yMin),
+		xMax: Math.max(outer.xMax, inner.xMax),
+		yMax: Math.max(outer.yMax, inner.yMax),
+		pair: inner,
+	};
+}
+
+/** Offset contours, using opposite winding on the two sides of a ring. */
+export function offsetContours(
+	path: GlyphPath,
+	options: AsymmetricStrokeOptions,
+	mode: "fill" | "borders" | "ring",
+): { outer: GlyphPath; inner: GlyphPath } {
 	const {
 		xBorder,
 		yBorder,
@@ -583,80 +814,112 @@ export function strokeAsymmetric(
 
 	// Flatten path to polylines
 	const contours = pathToContours(path, eps);
+	const formRing = mode !== "fill";
+	const outerBoxes: StrokeBox[] | undefined =
+		contours.length > 1 ? [] : undefined;
+	const innerBoxes: StrokeBox[] | undefined =
+		outerBoxes && mode !== "ring" ? [] : undefined;
 
 	const outerCommands: PathCommand[] = [];
 	const innerCommands: PathCommand[] = [];
 
-	const areas: number[] = [];
-	let outerSign = 1;
-	let maxAbs = 0;
-	for (let i = 0; i < contours.length; i++) {
-		const contour = contours[i]!;
-		const area = contourSignedArea(contour.points);
-		areas[i] = area;
-		const abs = Math.abs(area);
-		if (abs > maxAbs) {
-			maxAbs = abs;
-			outerSign = area >= 0 ? 1 : -1;
-		}
-	}
-	if (maxAbs === 0) outerSign = 1;
+	const areas = contours.map((points) => contourSignedArea(points));
+	const evenOdd = ((path.flags ?? 0) & OutlineFlags.EvenOddFill) !== 0;
+	const checkNesting =
+		evenOdd || areas.some((area) => area < 0 !== areas[0]! < 0);
+	const roles = checkNesting
+		? contourRoles(contours, areas, evenOdd, formRing)
+		: null;
 
 	for (let i = 0; i < contours.length; i++) {
 		const contour = contours[i]!;
-		if (!contour.closed) {
-			// For open paths, we'd need to handle caps
-			// For now, treat as closed by connecting ends
-			const firstPoint = contour.points[0];
-			if (firstPoint) contour.points.push(firstPoint);
-			contour.closed = true;
-		}
-
-		const area = areas[i] ?? 0;
-		const contourSign = area >= 0 ? 1 : -1;
-		const interiorIsLeft = contourSign > 0;
-		const isOuter = contourSign === outerSign;
-		// Outward relative to fill: outer contours go outside the fill,
-		// hole contours go toward the hole interior.
-		const outwardIsLeft = isOuter ? !interiorIsLeft : interiorIsLeft;
+		const role = roles?.[i];
+		if (role?.hidden) continue;
+		const interiorIsLeft = areas[i]! >= 0;
+		const hole = role?.hole ?? false;
+		const outwardIsLeft = hole === interiorIsLeft;
 
 		const { outer, inner } = strokeClosedContour(
-			contour.points,
+			contour,
 			xBorder,
 			yBorder,
 			lineJoin,
 			miterLimit,
 			outwardIsLeft,
 		);
-		// Ensure opposite winding to form a proper ring when combined.
-		inner.reverse();
+		// Wind exterior contours alike so they add ink where expansion
+		// closes a gap. Holes must keep the opposite winding.
+		if (formRing) (outwardIsLeft ? inner : outer).reverse();
+		else if (checkNesting && !outwardIsLeft) {
+			outer.reverse();
+			inner.reverse();
+		}
 
-		outerCommands.push(...pointsToPath(outer, true));
-		innerCommands.push(...pointsToPath(inner, true));
+		// A hole that extends outside its shrinking parent would draw ink
+		// there under nonzero fill. A stroke still needs both complete sides.
+		let parent = role?.parent ?? -1;
+		while (parent >= 0 && roles![parent]!.hidden)
+			parent = roles![parent]!.parent;
+		const container = contours[parent];
+		const clipped =
+			!formRing && hole && container
+				? clipToConvexInset(
+						container,
+						container.length,
+						xBorder,
+						yBorder,
+						areas[parent]!,
+						inner,
+					)
+				: null;
+		const outerStart = outerCommands.length;
+		const innerStart = innerCommands.length;
+		for (const command of pointsToPath(outer, true))
+			outerCommands.push(command);
+		for (const command of pointsToPath(clipped ?? inner, true))
+			innerCommands.push(command);
+
+		if (outerBoxes) {
+			const a = borderBox(outerCommands, outerStart);
+			const b = borderBox(innerCommands, innerStart);
+			if (mode === "ring") {
+				// Test distinct rings. Each ring's own inner border is a hole.
+				if (a) outerBoxes.push(b ? encloseBorders(a, b) : a);
+				else if (b) outerBoxes.push(b);
+			} else {
+				if (a) outerBoxes.push(a);
+				if (b) innerBoxes?.push(b);
+			}
+		}
 	}
 
-	// Compute bounds
-	let outerBounds = null;
-	let innerBounds = null;
+	// Projecting joins can extend beyond the nominal border widths.
+	const outerBounds = outerCommands.length
+		? computeControlBox({ commands: outerCommands, bounds: null })
+		: null;
+	const innerBounds = innerCommands.length
+		? computeControlBox({ commands: innerCommands, bounds: null })
+		: null;
 
-	if (path.bounds) {
-		outerBounds = {
-			xMin: path.bounds.xMin - xBorder,
-			yMin: path.bounds.yMin - yBorder,
-			xMax: path.bounds.xMax + xBorder,
-			yMax: path.bounds.yMax + yBorder,
-		};
-		innerBounds = {
-			xMin: path.bounds.xMin + xBorder,
-			yMin: path.bounds.yMin + yBorder,
-			xMax: path.bounds.xMax - xBorder,
-			yMax: path.bounds.yMax - yBorder,
-		};
-	}
-
+	// The source fill rule already determined which contours were holes.
+	const flags = path.flags && path.flags & ~OutlineFlags.EvenOddFill;
 	return {
-		outer: { commands: outerCommands, bounds: outerBounds, flags: path.flags },
-		inner: { commands: innerCommands, bounds: innerBounds, flags: path.flags },
+		outer: {
+			commands: outerCommands,
+			bounds: outerBounds,
+			flags:
+				outerBoxes && strokeBoxesOverlap(outerBoxes)
+					? (flags ?? 0) | STROKE_LOCAL_OVERLAP
+					: flags,
+		},
+		inner: {
+			commands: innerCommands,
+			bounds: innerBounds,
+			flags:
+				innerBoxes && strokeBoxesOverlap(innerBoxes)
+					? (flags ?? 0) | STROKE_LOCAL_OVERLAP
+					: flags,
+		},
 	};
 }
 
@@ -671,15 +934,20 @@ export function strokeAsymmetricCombined(
 	path: GlyphPath,
 	options: AsymmetricStrokeOptions,
 ): GlyphPath {
-	const { outer, inner } = strokeAsymmetric(path, options);
+	const { outer, inner } = offsetContours(path, options, "ring");
 
-	// Combine both paths - outer goes clockwise, inner goes counter-clockwise
-	// This creates a fillable ring shape
 	const commands: PathCommand[] = [...outer.commands, ...inner.commands];
 
-	const bounds = outer.bounds;
+	// A hole's inner miter can project beyond the outside of the glyph.
+	const bounds = outer.bounds ?? inner.bounds;
+	if (bounds && inner.bounds) {
+		bounds.xMin = Math.min(bounds.xMin, inner.bounds.xMin);
+		bounds.yMin = Math.min(bounds.yMin, inner.bounds.yMin);
+		bounds.xMax = Math.max(bounds.xMax, inner.bounds.xMax);
+		bounds.yMax = Math.max(bounds.yMax, inner.bounds.yMax);
+	}
 
-	return { commands, bounds, flags: path.flags };
+	return { commands, bounds, flags: outer.flags };
 }
 
 /**

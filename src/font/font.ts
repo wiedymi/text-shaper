@@ -9,7 +9,7 @@ import {
 	parseCbdt,
 	parseCblc,
 } from "./tables/cbdt.ts";
-import { type CffTable, parseCff } from "./tables/cff.ts";
+import { type CffTable, cffFont, parseCff } from "./tables/cff.ts";
 import {
 	executeCff2CharString,
 	executeCffCharString,
@@ -30,6 +30,8 @@ import {
 	getGlyphContours,
 	getGlyphContoursAndBounds,
 	getGlyphContoursWithVariation,
+	glyphPointCount,
+	hasGlyphInstructions,
 	parseGlyf,
 	parseGlyph,
 } from "./tables/glyf.ts";
@@ -68,7 +70,7 @@ import {
 	type NameTable,
 	parseName,
 } from "./tables/name.ts";
-import { type Os2Table, parseOs2 } from "./tables/os2.ts";
+import { LEGACY_OS2_LENGTH, type Os2Table, parseOs2 } from "./tables/os2.ts";
 import { type PostTable, parsePost } from "./tables/post.ts";
 import { parseSbix, type SbixTable } from "./tables/sbix.ts";
 import {
@@ -83,7 +85,13 @@ import { parseVhea, type VheaTable } from "./tables/vhea.ts";
 import { parseVmtx, type VmtxTable } from "./tables/vmtx.ts";
 import { parseVorg, type VorgTable } from "./tables/vorg.ts";
 import { parseVvar, type VvarTable } from "./tables/vvar.ts";
-import { isTtc, parseTtcHeader, TTCF_MAGIC, type TtcHeader } from "./ttc.ts";
+import {
+	checkTtcIndex,
+	isTtc,
+	parseTtcHeader,
+	TTCF_MAGIC,
+	type TtcHeader,
+} from "./ttc.ts";
 import { woff2ToSfnt } from "./woff2.ts";
 
 // WOFF/WOFF2 magic numbers
@@ -94,7 +102,7 @@ const WOFF2_MAGIC = 0x774f4632; // 'wOF2'
 export interface FontLoadOptions {
 	/** Tables to parse eagerly (default: lazy) */
 	eagerTables?: Tag[];
-	/** TTC collection index (default: 0 when loading a TTC) */
+	/** Face index in an uncompressed or WOFF2 collection (default: 0) */
 	collectionIndex?: number;
 }
 
@@ -185,6 +193,30 @@ export function packedWidth(
 	return data.getUint16(Math.min(glyph, last) * 4);
 }
 
+/** Bounds of decoded outlines, including active variation deltas. */
+export function contourBounds(contours: Contour[] | null) {
+	if (!contours || contours.length === 0) return null;
+
+	let xMin = Infinity;
+	let yMin = Infinity;
+	let xMax = -Infinity;
+	let yMax = -Infinity;
+
+	for (let i = 0; i < contours.length; i++) {
+		const contour = contours[i]!;
+		for (let j = 0; j < contour.length; j++) {
+			const point = contour[j]!;
+			xMin = Math.min(xMin, point.x);
+			yMin = Math.min(yMin, point.y);
+			xMax = Math.max(xMax, point.x);
+			yMax = Math.max(yMax, point.y);
+		}
+	}
+
+	if (xMin === Infinity) return null;
+	return { xMin, yMin, xMax, yMax };
+}
+
 /**
  * Represents a loaded font file.
  * Tables are parsed lazily on first access.
@@ -228,6 +260,7 @@ export class Font {
 	private _math: MathTable | null | undefined = undefined;
 	private _loca: LocaTable | null | undefined = undefined;
 	private _glyf: GlyfTable | null | undefined = undefined;
+	private _hasGlyphInstructions?: boolean;
 	private _svg: SvgTable | null | undefined = undefined;
 	private _vorg: VorgTable | null | undefined = undefined;
 	private _sbix: SbixTable | null | undefined = undefined;
@@ -243,10 +276,18 @@ export class Font {
 	private constructor(
 		reader: Reader,
 		directory: FontDirectory,
-		_options: FontLoadOptions = {},
+		options?: FontLoadOptions,
 	) {
 		this.reader = reader;
 		this.directory = directory;
+		if (options?.eagerTables?.length) {
+			// Tags keys match table getters after lowercasing, except for cvt.
+			for (const [name, tag] of Object.entries(Tags)) {
+				if (!options.eagerTables.includes(tag)) continue;
+				const key = name === "cvt" ? "cvtTable" : name.toLowerCase();
+				void this[key as keyof Font];
+			}
+		}
 	}
 
 	/** Load font from ArrayBuffer (sync - WOFF2 requires async loading) */
@@ -260,8 +301,11 @@ export class Font {
 		options?: FontLoadOptions,
 	): Promise<Font> {
 		let view = new DataView(buffer);
-		if (view.getUint32(0) === WOFF2_MAGIC)
-			view = new DataView(await woff2ToSfnt(buffer));
+		if (view.getUint32(0) === WOFF2_MAGIC) {
+			view = new DataView(
+				await woff2ToSfnt(buffer, options?.collectionIndex ?? 0),
+			);
+		}
 		return Font.loadFromView(view, options);
 	}
 
@@ -269,6 +313,8 @@ export class Font {
 	static async fromURL(url: string, options?: FontLoadOptions): Promise<Font> {
 		const response = await fetch(url);
 		if (!response.ok) {
+			// Release the connection without delaying or masking the HTTP error.
+			void response.body?.cancel().catch(() => undefined);
 			throw new Error(
 				`Failed to fetch font: ${response.status} ${response.statusText}`,
 			);
@@ -323,14 +369,7 @@ export class Font {
 	): Font {
 		const ttcHeader = header ?? parseTtcHeader(buffer);
 		const index = indexOverride ?? options?.collectionIndex ?? 0;
-		if (!Number.isInteger(index) || index < 0) {
-			throw new Error(`Invalid TTC collection index: ${index}`);
-		}
-		if (index >= ttcHeader.numFonts) {
-			throw new Error(
-				`TTC collection index out of range: ${index} (count ${ttcHeader.numFonts})`,
-			);
-		}
+		checkTtcIndex(index, ttcHeader.numFonts);
 		const offset = ttcHeader.offsets[index] ?? 0;
 		if (!Number.isFinite(offset) || offset < 0 || offset >= buffer.byteLength) {
 			throw new Error(`Invalid TTC font offset: ${offset}`);
@@ -356,7 +395,9 @@ export class Font {
 	getTableReader(tag: Tag): Reader | null {
 		const record = this.directory.tables.get(tag);
 		if (!record) return null;
-		return this.reader.slice(record.offset, record.length);
+		const reader = this.reader.slice(record.offset, record.length);
+		if (tag === Tags.CFF) cffFont.set(reader, this);
+		return reader;
 	}
 
 	// Required tables (lazy-loaded)
@@ -504,14 +545,7 @@ export class Font {
 						if (cached !== undefined) return cached;
 						if (!this.glyf || !this.loca) return 0;
 						const glyph = parseGlyph(this.glyf, this.loca, glyphId);
-						let pointCount = 0;
-						if (glyph.type === "simple") {
-							for (let i = 0; i < glyph.contours.length; i++) {
-								pointCount += glyph.contours[i]?.length ?? 0;
-							}
-						} else if (glyph.type === "composite") {
-							pointCount = glyph.components.length;
-						}
+						const pointCount = glyphPointCount(glyph);
 						pointCountCache[glyphId] = pointCount;
 						return pointCount;
 					})
@@ -523,7 +557,7 @@ export class Font {
 	get avar(): AvarTable | null {
 		if (this._avar === undefined) {
 			const fvar = this.fvar;
-			if (!fvar) {
+			if (!fvar?.axes.length) {
 				this._avar = null;
 			} else {
 				const reader = this.getTableReader(Tags.avar);
@@ -600,7 +634,18 @@ export class Font {
 	get os2(): Os2Table | null {
 		if (this._os2 === undefined) {
 			const reader = this.getTableReader(Tags.OS2);
-			this._os2 = reader ? parseOs2(reader) : null;
+			const os2 = reader ? parseOs2(reader) : null;
+			if (
+				os2?.version === 0 &&
+				reader?.length === LEGACY_OS2_LENGTH &&
+				this.hasTable(Tags.hhea)
+			) {
+				const { ascender, descender, lineGap } = this.hhea;
+				os2.sTypoAscender = ascender;
+				os2.sTypoDescender = descender;
+				os2.sTypoLineGap = lineGap;
+			}
+			this._os2 = os2;
 		}
 		return this._os2;
 	}
@@ -781,7 +826,9 @@ export class Font {
 	/** Line height (ascender - descender + lineGap for TrueType, ascender - descender for CFF) */
 	get height(): number {
 		const baseHeight = this.ascender - this.descender;
-		return baseHeight;
+		return this.isCFF && !this.outlineGlyf
+			? baseHeight
+			: baseHeight + this.lineGap;
 	}
 
 	/**
@@ -811,15 +858,15 @@ export class Font {
 
 	/** Is this a variable font? */
 	get isVariable(): boolean {
-		return this.hasTable(Tags.fvar);
+		return (this.fvar?.axes.length ?? 0) > 0;
 	}
 
-	/** Has OpenType layout tables? */
+	/** True if the font contains `GSUB` or `GPOS`. */
 	get hasOpenTypeLayout(): boolean {
 		return this.hasTable(Tags.GSUB) || this.hasTable(Tags.GPOS);
 	}
 
-	/** Has AAT layout tables? */
+	/** True if the font contains `morx` or `kerx`. */
 	get hasAATLayout(): boolean {
 		return this.hasTable(Tags.morx) || this.hasTable(Tags.kerx);
 	}
@@ -836,9 +883,17 @@ export class Font {
 
 	/** Does this font have TrueType hinting? */
 	get hasHinting(): boolean {
-		return (
-			this.isTrueType && (this.hasTable(Tags.fpgm) || this.hasTable(Tags.prep))
-		);
+		if (!this.isTrueType) return false;
+		if (this.hasTable(Tags.fpgm) || this.hasTable(Tags.prep)) return true;
+		// Both global programs are optional. A glyph can carry its own program.
+		if (!this.hasTable(Tags.maxp)) return false;
+		const maxp = this.maxp;
+		if (!("maxSizeOfInstructions" in maxp) || !maxp.maxSizeOfInstructions)
+			return false;
+		// Some fonts retain a positive maximum after stripping every program.
+		this._hasGlyphInstructions ??=
+			!!this.glyf && !!this.loca && hasGlyphInstructions(this.glyf, this.loca);
+		return this._hasGlyphInstructions;
 	}
 
 	// Glyph operations
@@ -899,7 +954,13 @@ export class Font {
 
 	// Glyph outline operations
 
-	/** Get raw glyph data (simple or composite) - TrueType only */
+	// Some files carry both kinds of outlines. Prefer the sfnt version
+	// without hiding either table from callers requesting the raw data.
+	private get outlineGlyf(): GlyfTable | null {
+		return this.isTrueType || !this.isCFF ? this.glyf : null;
+	}
+
+	/** Get raw TrueType glyph data for a simple, composite, or empty glyph. */
 	getGlyph(glyphId: GlyphId): Glyph | null {
 		if (!this.glyf || !this.loca) return null;
 		return parseGlyph(this.glyf, this.loca, glyphId);
@@ -907,13 +968,14 @@ export class Font {
 
 	/** Get flattened contours for a glyph (resolves composites) */
 	getGlyphContours(glyphId: GlyphId): Contour[] | null {
-		// Try TrueType first
-		if (this.glyf && this.loca) {
-			return getGlyphContours(this.glyf, this.loca, glyphId);
+		const glyf = this.outlineGlyf;
+		if (glyf && this.loca) {
+			return getGlyphContours(glyf, this.loca, glyphId);
 		}
 		// Try CFF
-		if (this.cff) {
-			return executeCffCharString(this.cff, glyphId, 0);
+		const cff = this.cff;
+		if (cff) {
+			return executeCffCharString(cff, glyphId);
 		}
 		// Try CFF2
 		if (this.cff2) {
@@ -922,76 +984,35 @@ export class Font {
 		return null;
 	}
 
-	/** Get bounding box for a glyph */
+	/** Get the glyph bounds. For TrueType, use the bounds stored in the glyph record. */
 	getGlyphBounds(
 		glyphId: GlyphId,
 	): { xMin: number; yMin: number; xMax: number; yMax: number } | null {
-		// Try TrueType first
-		if (this.glyf && this.loca) {
-			return getGlyphBounds(this.glyf, this.loca, glyphId);
+		const glyf = this.outlineGlyf;
+		if (glyf && this.loca) {
+			return getGlyphBounds(glyf, this.loca, glyphId);
 		}
 		// For CFF, compute bounds from contours
-		const contours = this.getGlyphContours(glyphId);
-		if (!contours || contours.length === 0) return null;
-
-		let xMin = Infinity;
-		let yMin = Infinity;
-		let xMax = -Infinity;
-		let yMax = -Infinity;
-
-		for (let i = 0; i < contours.length; i++) {
-			const contour = contours[i]!;
-			for (let j = 0; j < contour.length; j++) {
-				const point = contour[j]!;
-				xMin = Math.min(xMin, point.x);
-				yMin = Math.min(yMin, point.y);
-				xMax = Math.max(xMax, point.x);
-				yMax = Math.max(yMax, point.y);
-			}
-		}
-
-		if (xMin === Infinity) return null;
-		return { xMin, yMin, xMax, yMax };
+		return contourBounds(this.getGlyphContours(glyphId));
 	}
 
 	/**
 	 * Get contours and bounds for a glyph in a single operation.
-	 * More efficient than calling getGlyphContours + getGlyphBounds separately
-	 * as it only parses the glyph once.
+	 * For TrueType composites, the method computes the bounds from the flattened contours.
+	 * An empty composite has null bounds.
 	 */
 	getGlyphContoursAndBounds(glyphId: GlyphId): {
 		contours: Contour[];
 		bounds: { xMin: number; yMin: number; xMax: number; yMax: number } | null;
 	} | null {
 		// TrueType - use optimized combined function
-		if (this.glyf && this.loca) {
-			return getGlyphContoursAndBounds(this.glyf, this.loca, glyphId);
+		const glyf = this.outlineGlyf;
+		if (glyf && this.loca) {
+			return getGlyphContoursAndBounds(glyf, this.loca, glyphId);
 		}
 		// CFF - get contours and compute bounds
 		const contours = this.getGlyphContours(glyphId);
-		if (!contours) return null;
-		if (contours.length === 0) {
-			return { contours, bounds: null };
-		}
-
-		let xMin = Infinity;
-		let yMin = Infinity;
-		let xMax = -Infinity;
-		let yMax = -Infinity;
-
-		for (let i = 0; i < contours.length; i++) {
-			const contour = contours[i]!;
-			for (let j = 0; j < contour.length; j++) {
-				const point = contour[j]!;
-				xMin = Math.min(xMin, point.x);
-				yMin = Math.min(yMin, point.y);
-				xMax = Math.max(xMax, point.x);
-				yMax = Math.max(yMax, point.y);
-			}
-		}
-
-		const bounds = xMin === Infinity ? null : { xMin, yMin, xMax, yMax };
-		return { contours, bounds };
+		return contours ? { contours, bounds: contourBounds(contours) } : null;
 	}
 
 	/** Get contours for a glyph with variation applied */
@@ -999,10 +1020,10 @@ export class Font {
 		glyphId: GlyphId,
 		axisCoords: number[],
 	): Contour[] | null {
-		// Try TrueType first
-		if (this.glyf && this.loca) {
+		const glyf = this.outlineGlyf;
+		if (glyf && this.loca) {
 			return getGlyphContoursWithVariation(
-				this.glyf,
+				glyf,
 				this.loca,
 				this.gvar,
 				glyphId,

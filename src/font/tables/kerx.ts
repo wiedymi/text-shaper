@@ -1,5 +1,6 @@
 import type { GlyphId, int16, uint16, uint32 } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
+import { parseLookupTable } from "./morx.ts";
 
 /**
  * Extended Kerning table (kerx)
@@ -37,7 +38,7 @@ export interface KerxCoverage {
 export interface KerxSubtableBase {
 	length: uint32;
 	coverage: KerxCoverage;
-	tupleCount: uint16;
+	tupleCount: uint32;
 }
 
 export type KerxSubtable =
@@ -84,7 +85,7 @@ export interface KerxStateHeader {
  */
 export interface KerxSimpleArraySubtable extends KerxSubtableBase {
 	format: KerxSubtableType.SimpleArray;
-	rowWidth: uint16;
+	rowWidth: uint32;
 	leftClassTable: KerxClassTable;
 	rightClassTable: KerxClassTable;
 	kerningArray: Int16Array;
@@ -94,6 +95,8 @@ export interface KerxClassTable {
 	firstGlyph: GlyphId;
 	nGlyphs: uint16;
 	classes: Uint8Array;
+	/** High bytes for class indices above 255. */
+	highBytes?: Uint8Array;
 }
 
 /**
@@ -117,6 +120,9 @@ export interface KerxFormat6Subtable extends KerxSubtableBase {
 	columnIndexTableOffset: uint32;
 	kerningArrayOffset: uint32;
 	kerningVectorOffset: uint32;
+	rows?: Map<GlyphId, number>;
+	columns?: Map<GlyphId, number>;
+	values?: Int16Array | Int32Array;
 }
 
 /**
@@ -130,18 +136,25 @@ export function parseKerx(reader: Reader): KerxTable {
 	const subtables: KerxSubtable[] = [];
 
 	for (let i = 0; i < nTables; i++) {
-		const subtable = parseKerxSubtable(reader);
+		const start = reader.offset;
+		const length = reader.uint32();
+		if (length < 12) throw new Error("Invalid kerx subtable length");
+		const subtable = parseKerxSubtable(reader.slice(start, length), version);
+		reader.seek(start + length);
 		if (subtable) subtables.push(subtable);
 	}
 
 	return { version, nTables, subtables };
 }
 
-function parseKerxSubtable(reader: Reader): KerxSubtable | null {
+function parseKerxSubtable(
+	reader: Reader,
+	version: number,
+): KerxSubtable | null {
 	const length = reader.uint32();
 	const coverageAndFormat = reader.uint32();
-	const tupleCount = reader.uint16();
-	reader.skip(2); // padding
+	const storedCount = reader.uint32();
+	const tupleCount = version >= 4 ? storedCount : 0;
 
 	const format = coverageAndFormat & 0xff;
 	const coverage: KerxCoverage = {
@@ -151,29 +164,24 @@ function parseKerxSubtable(reader: Reader): KerxSubtable | null {
 	};
 
 	const base: KerxSubtableBase = { length, coverage, tupleCount };
-	const subtableEnd = reader.offset + length - 12; // Already read 12 bytes
-
-	let subtable: KerxSubtable | null = null;
-
 	switch (format) {
 		case KerxSubtableType.OrderedList:
-			subtable = parseKerxFormat0(reader, base);
-			break;
+			return parseKerxFormat0(reader, base);
 		case KerxSubtableType.StateTable:
-			subtable = parseKerxFormat1(reader, base);
-			break;
+			return parseKerxFormat1(reader, base);
 		case KerxSubtableType.SimpleArray:
-			subtable = parseKerxFormat2(reader, base);
-			break;
+			return parseKerxFormat2(reader, base);
 		case KerxSubtableType.Format6:
-			subtable = parseKerxFormat6(reader, base);
-			break;
+			return parseKerxFormat6(reader, base);
+		default:
+			return null;
 	}
+}
 
-	// Skip to end of subtable
-	reader.seek(subtableEnd);
-
-	return subtable;
+// With variation tuples, the first vector element is the default adjustment.
+function defaultValue(reader: Reader, offset: number, count: number): number {
+	if (offset + count * 2 > reader.length) return 0;
+	return reader.slice(offset, 2).int16();
 }
 
 function parseKerxFormat0(
@@ -188,9 +196,10 @@ function parseKerxFormat0(
 		pairs.push({
 			left: reader.uint16(),
 			right: reader.uint16(),
-			value: reader.int16(),
+			value: base.tupleCount
+				? defaultValue(reader, reader.uint16(), base.tupleCount)
+				: reader.int16(),
 		});
-		reader.skip(2); // padding
 	}
 
 	return {
@@ -220,38 +229,50 @@ function parseKerxFormat1(
 	};
 }
 
+// The components can be stored in any order. In particular, an AAT format
+// 0 lookup has no count, so its end must come from the adjacent offsets.
+function component(
+	reader: Reader,
+	start: number,
+	...offsets: number[]
+): Reader {
+	let end = reader.length;
+	for (const offset of offsets)
+		if (offset > start && offset < end) end = offset;
+	return reader.slice(start, end - start);
+}
+
 function parseKerxFormat2(
 	reader: Reader,
 	base: KerxSubtableBase,
 ): KerxSimpleArraySubtable {
-	const rowWidth = reader.uint16();
-	reader.skip(2); // padding
-
-	const leftClassTableOffset = reader.offset32();
-	const rightClassTableOffset = reader.offset32();
-	const kerningArrayOffset = reader.offset32();
-
-	// Parse class tables
+	const rowWidth = reader.uint32();
+	if (!rowWidth || rowWidth % 2) throw new Error("Invalid kerx row width");
+	const left = reader.offset32();
+	const right = reader.offset32();
+	const array = reader.offset32();
 	const leftClassTable = parseKerxClassTable(
-		reader.sliceFrom(leftClassTableOffset),
+		component(reader, left, right, array),
+		rowWidth,
 	);
 	const rightClassTable = parseKerxClassTable(
-		reader.sliceFrom(rightClassTableOffset),
+		component(reader, right, left, array),
+		2,
 	);
-
-	// Parse kerning array
-	const arrayReader = reader.sliceFrom(kerningArrayOffset);
-	const numRows =
-		leftClassTable.nGlyphs > 0
-			? Math.max(...[...leftClassTable.classes]) + 1
-			: 0;
-	const numCols = rowWidth / 2;
-	const kerningArray = new Int16Array(numRows * numCols);
-
-	for (let i = 0; i < kerningArray.length; i++) {
-		kerningArray[i] = arrayReader.int16();
+	const data = component(reader, array, left, right);
+	let rows = 0;
+	for (let i = 0; i < leftClassTable.nGlyphs; i++)
+		rows = Math.max(rows, classIndex(leftClassTable, i) + 1);
+	const count = Math.min((rows * rowWidth) / 2, Math.floor(data.length / 2));
+	const kerningArray = data.int16Array(count);
+	if (base.tupleCount) {
+		for (let i = 0; i < count; i++)
+			kerningArray[i] = defaultValue(
+				reader,
+				kerningArray[i]! & 0xffff,
+				base.tupleCount,
+			);
 	}
-
 	return {
 		...base,
 		format: KerxSubtableType.SimpleArray,
@@ -262,16 +283,35 @@ function parseKerxFormat2(
 	};
 }
 
-function parseKerxClassTable(reader: Reader): KerxClassTable {
-	const firstGlyph = reader.uint16();
-	const nGlyphs = reader.uint16();
-	const classes = new Uint8Array(nGlyphs);
-
-	for (let i = 0; i < nGlyphs; i++) {
-		classes[i] = reader.uint8();
+function parseKerxClassTable(reader: Reader, stride: number): KerxClassTable {
+	const { mapping } = parseLookupTable(reader, 2, true);
+	let firstGlyph = 0xffff;
+	let last = -1;
+	for (const glyph of mapping.keys()) {
+		firstGlyph = Math.min(firstGlyph, glyph);
+		last = Math.max(last, glyph);
 	}
+	const nGlyphs = Math.max(0, last - firstGlyph + 1);
+	const table: KerxClassTable = {
+		firstGlyph,
+		nGlyphs,
+		classes: new Uint8Array(nGlyphs),
+	};
+	for (const [glyph, offset] of mapping) {
+		const index = offset / stride;
+		if (offset > 0xffff || !Number.isInteger(index)) continue;
+		const i = glyph - firstGlyph;
+		table.classes[i] = index;
+		if (index > 0xff) {
+			table.highBytes ??= new Uint8Array(nGlyphs);
+			table.highBytes[i] = index >>> 8;
+		}
+	}
+	return table;
+}
 
-	return { firstGlyph, nGlyphs, classes };
+function classIndex(table: KerxClassTable, i: number): number {
+	return table.classes[i]! + ((table.highBytes?.[i] ?? 0) << 8);
 }
 
 function parseKerxFormat6(
@@ -284,7 +324,39 @@ function parseKerxFormat6(
 	const rowIndexTableOffset = reader.offset32();
 	const columnIndexTableOffset = reader.offset32();
 	const kerningArrayOffset = reader.offset32();
-	const kerningVectorOffset = reader.offset32();
+	const kerningVectorOffset = base.tupleCount ? reader.offset32() : 0;
+	const width = flags & 1 ? 4 : 2;
+	const offsets = [
+		rowIndexTableOffset,
+		columnIndexTableOffset,
+		kerningArrayOffset,
+		kerningVectorOffset,
+	];
+	const rows = parseLookupTable(
+		component(reader, rowIndexTableOffset, ...offsets),
+		width,
+		true,
+	).mapping;
+	const columns = parseLookupTable(
+		component(reader, columnIndexTableOffset, ...offsets),
+		width,
+		true,
+	).mapping;
+	const data = component(reader, kerningArrayOffset, ...offsets);
+	const count = rowCount * columnCount;
+	if (!data.hasRemaining(count * width))
+		throw new Error("Incomplete kerx index array");
+	const values = width === 4 ? new Int32Array(count) : new Int16Array(count);
+	for (let i = 0; i < count; i++) {
+		if (base.tupleCount) {
+			const offset = width === 4 ? data.uint32() : data.uint16();
+			values[i] = defaultValue(
+				reader,
+				kerningVectorOffset + offset,
+				base.tupleCount,
+			);
+		} else values[i] = width === 4 ? data.int32() : data.int16();
+	}
 
 	return {
 		...base,
@@ -296,6 +368,9 @@ function parseKerxFormat6(
 		columnIndexTableOffset,
 		kerningArrayOffset,
 		kerningVectorOffset,
+		rows,
+		columns,
+		values,
 	};
 }
 
@@ -307,67 +382,53 @@ export function getKerxValue(
 	left: GlyphId,
 	right: GlyphId,
 ): number {
-	for (let i = 0; i < kerx.subtables.length; i++) {
-		const subtable = kerx.subtables[i]!;
-		if (subtable.coverage.vertical) continue; // Skip vertical kerning
-
+	if ((left & 0xffff) !== left || (right & 0xffff) !== right) return 0;
+	let total = 0;
+	for (const subtable of kerx.subtables) {
+		if (subtable.coverage.vertical || subtable.coverage.crossStream) continue;
 		switch (subtable.format) {
 			case KerxSubtableType.OrderedList: {
-				// Binary search for the pair
-				const pairs = subtable.pairs;
+				const { pairs } = subtable;
+				const target = left * 65536 + right;
 				let lo = 0;
 				let hi = pairs.length - 1;
-
 				while (lo <= hi) {
-					const mid = (lo + hi) >> 1;
-					const pair = pairs[mid];
-					if (!pair) break;
-
-					const key = (pair.left << 16) | pair.right;
-					const target = (left << 16) | right;
-
+					const mid = (lo + hi) >>> 1;
+					const pair = pairs[mid]!;
+					const key = pair.left * 65536 + pair.right;
 					if (key === target) {
-						return pair.value;
-					} else if (key < target) {
-						lo = mid + 1;
-					} else {
-						hi = mid - 1;
+						total += pair.value;
+						break;
 					}
+					if (key < target) lo = mid + 1;
+					else hi = mid - 1;
 				}
 				break;
 			}
 			case KerxSubtableType.SimpleArray: {
-				const leftTable = subtable.leftClassTable;
-				const rightTable = subtable.rightClassTable;
-
+				const { leftClassTable: l, rightClassTable: r } = subtable;
+				const i = left - l.firstGlyph;
+				const j = right - r.firstGlyph;
+				if (i < 0 || i >= l.nGlyphs || j < 0 || j >= r.nGlyphs) continue;
+				const cols = subtable.rowWidth / 2;
+				const col = classIndex(r, j);
+				if (col < cols)
+					total += subtable.kerningArray[classIndex(l, i) * cols + col] ?? 0;
+				break;
+			}
+			case KerxSubtableType.Format6: {
+				const row = subtable.rows?.get(left);
+				const col = subtable.columns?.get(right);
 				if (
-					left < leftTable.firstGlyph ||
-					left >= leftTable.firstGlyph + leftTable.nGlyphs
-				) {
-					continue;
-				}
-				if (
-					right < rightTable.firstGlyph ||
-					right >= rightTable.firstGlyph + rightTable.nGlyphs
-				) {
-					continue;
-				}
-
-				const leftClass = leftTable.classes[left - leftTable.firstGlyph];
-				const rightClass = rightTable.classes[right - rightTable.firstGlyph];
-				if (leftClass === undefined || rightClass === undefined) continue;
-
-				const numCols = subtable.rowWidth / 2;
-				const index = leftClass * numCols + rightClass;
-
-				if (index < subtable.kerningArray.length) {
-					const value = subtable.kerningArray[index];
-					if (value !== undefined && value !== 0) return value;
-				}
+					row !== undefined &&
+					col !== undefined &&
+					col < subtable.columnCount &&
+					row % subtable.columnCount === 0
+				)
+					total += subtable.values?.[row + col] ?? 0;
 				break;
 			}
 		}
 	}
-
-	return 0;
+	return total;
 }

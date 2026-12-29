@@ -464,6 +464,7 @@ function parseMathVariants(reader: Reader): MathVariants {
 }
 
 export function parseMath(reader: Reader): MathTable {
+	const start = reader.offset;
 	const majorVersion = reader.uint16();
 	const minorVersion = reader.uint16();
 	const mathConstantsOffset = reader.uint16();
@@ -472,17 +473,21 @@ export function parseMath(reader: Reader): MathTable {
 
 	let constants: MathConstants | null = null;
 	if (mathConstantsOffset !== 0) {
-		constants = parseMathConstants(reader.sliceFrom(mathConstantsOffset));
+		constants = parseMathConstants(
+			reader.sliceFrom(start + mathConstantsOffset),
+		);
 	}
 
 	let glyphInfo: MathGlyphInfo | null = null;
 	if (mathGlyphInfoOffset !== 0) {
-		glyphInfo = parseMathGlyphInfo(reader.sliceFrom(mathGlyphInfoOffset));
+		glyphInfo = parseMathGlyphInfo(
+			reader.sliceFrom(start + mathGlyphInfoOffset),
+		);
 	}
 
 	let variants: MathVariants | null = null;
 	if (mathVariantsOffset !== 0) {
-		variants = parseMathVariants(reader.sliceFrom(mathVariantsOffset));
+		variants = parseMathVariants(reader.sliceFrom(start + mathVariantsOffset));
 	}
 
 	return {

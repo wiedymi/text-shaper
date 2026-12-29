@@ -10,8 +10,13 @@ enum PixelMode {
   Gray = 1,    // 8-bit grayscale, 1 byte per pixel
   LCD = 2,     // 24-bit LCD subpixel RGB, 3 bytes per pixel
   LCD_V = 3,   // 24-bit LCD subpixel vertical RGB
+  RGBA = 4,    // 32-bit RGBA, 4 bytes per pixel
 }
 ```
+
+`rasterizeGlyph`, `rasterizeText`, and `rasterizePath` use `LCD` and `LCD_V`
+for the three-channel layout. Each copies the same coverage into all three channels.
+Use `rasterizeLcd` to sample horizontal or vertical subpixels separately.
 
 ### FillRule
 
@@ -38,8 +43,11 @@ enum LcdMode {
 ```typescript
 type FontSizeMode = "em" | "height";
 // "em"     -> fontSize is treated as em size (CSS-like)
-// "height" -> fontSize is treated as ascender-descender-lineGap height (FreeType REAL_DIM-style)
+// "height" -> fontSize is treated as font.height
 ```
+
+`font.height` is `ascender - descender + lineGap` for TrueType outlines
+and `ascender - descender` for CFF and CFF2 outlines.
 
 ### Bitmap
 
@@ -114,13 +122,21 @@ interface RasterizeOptions {
   offsetY?: number;        // Y offset in pixels (baseline)
   flipY?: boolean;         // Flip Y axis (default: true)
   pixelMode?: PixelMode;   // Pixel format (default: Gray)
-  fillRule?: FillRule;     // Fill rule (default: NonZero)
+  fillRule?: FillRule;     // From path flags, with NonZero as the fallback
   rasterizer?: "freetype" | "libass"; // Gray non-zero fill engine
   out?: Uint8Array;        // Optional zeroed output buffer to reuse
 }
 ```
 
+Path fills use the winding at each point to measure pixel coverage.
+Nonzero fill includes every area with nonzero winding. Even-odd fill includes
+areas with odd winding. This applies to repeated and intersecting contours,
+including opposite-winding areas in the same pixel. Filtered LCD rendering
+uses the same rules for each subpixel before it applies the filter.
+
 `out` is for allocation-sensitive rendering loops. When provided, the rasterizer reuses it only if its length exactly matches the computed `pitch * height`; otherwise it allocates a fresh bitmap. The buffer must already be zeroed because uncovered pixels are left untouched.
+
+`rasterizePath` and `rasterizePathWithGradient` require finite `width`, `height`, and `scale` values. The offsets default to zero and must also be finite. Both functions throw `RangeError` for invalid values.
 
 ### BitmapTransformOptions
 
@@ -182,7 +198,12 @@ interface ValidationResult {
 
 ### rasterizeGlyph
 
-Rasterize a single glyph.
+Rasterize a single glyph. A blank glyph such as a space can return a 1 × 1 bitmap
+with zero bearings. A failed outline lookup can return `null`.
+With TrueType hinting, rasterization keeps a fractional scale unless the font
+requires integer pixels per em. This applies whether its preparation program
+enables or disables grid fitting.
+The rasterizer measures nonzero coverage after it applies any hint instructions.
 
 ```typescript
 function rasterizeGlyph(
@@ -200,7 +221,15 @@ function rasterizeGlyph(
 
 ### rasterizeGlyphWithVariation
 
-Rasterize a single glyph with normalized variation coordinates applied.
+Rasterize a single glyph with normalized coordinates in `fvar` axis order.
+A blank glyph returns a 1 × 1 bitmap with zero bearings, as at the default
+coordinates. An outline lookup failure returns `null`.
+Unhinted TrueType glyphs use the same 26.6 pixel grid as `rasterizeGlyph`
+when neither the glyph nor its components has an active variation tuple.
+Composites with scaled component offsets also use that grid to place their
+components.
+With TrueType hinting enabled, changing an axis updates the control values
+from `cvar` and runs the preparation program again, even at the same size.
 
 ```typescript
 function rasterizeGlyphWithVariation(
@@ -240,7 +269,13 @@ function rasterizeGlyphWithTransform(
 
 ### rasterizeText
 
-Rasterize a text string.
+Rasterize a text string. This function maps code points directly to glyphs
+and places them with their nominal advances. Use `shape` and the [Rendering
+API](./rendering.md) for ligatures, kerning, and script-specific placement.
+The rasterizer measures nonzero coverage for each glyph before it blends that
+glyph into the text bitmap. The bitmap frame includes the full nominal advance
+and any ink beyond it. A negative em size reverses both axes around the starting
+position.
 
 ```typescript
 function rasterizeText(
@@ -341,7 +376,8 @@ function buildAsciiAtlas(
 
 ### buildStringAtlas
 
-Build atlas for glyphs in a specific string.
+Build an atlas from the font's direct character-to-glyph mapping. Pass the
+glyph IDs from shaping to `buildAtlas` to include ligatures and other substitutions.
 
 ```typescript
 function buildStringAtlas(
@@ -419,6 +455,8 @@ function rasterizeLcd(
 
 Convert LCD bitmap to RGBA with custom colors.
 
+Each RGB channel uses its subpixel coverage to blend the foreground and background channel values. The output is opaque.
+
 ```typescript
 function lcdToRGBA(
   lcd: Bitmap,
@@ -467,7 +505,8 @@ Calculate pixel bounds of a scaled path.
 function getPathBounds(
   path: GlyphPath,
   scale: number,
-  flipY?: boolean
+  flipY?: boolean,
+  roundToGrid?: boolean
 ): { minX: number; minY: number; maxX: number; maxY: number } | null
 ```
 
@@ -510,7 +549,8 @@ function createHintingEngine(
 
 ### loadFontProgram
 
-Load and execute font program (fpgm).
+Load the font program (`fpgm`). The next call to `setSize` executes it.
+Use `executeFontProgram` to run it immediately.
 
 ```typescript
 function loadFontProgram(engine: HintingEngine, fpgm: Uint8Array): void
@@ -518,10 +558,20 @@ function loadFontProgram(engine: HintingEngine, fpgm: Uint8Array): void
 
 ### loadCVTProgram
 
-Load and execute CVT program (prep).
+Load the control value program (`prep`). The next call to `setSize` runs
+the program after scaling the control values.
 
 ```typescript
 function loadCVTProgram(engine: HintingEngine, prep: Uint8Array): void
+```
+
+### setSize
+
+Prepare the engine before calling `hintGlyph`. Pass the pixel size in pixels
+per em and the point size in points. A successful call returns `null`.
+
+```typescript
+function setSize(engine: HintingEngine, ppem: number, pointSize: number): string | null
 ```
 
 ### hintGlyph
@@ -575,7 +625,17 @@ Convert a path outline into a stroked outline that can be filled.
 function strokePath(path: GlyphPath, options: StrokerOptions): GlyphPath
 ```
 
-Generates two borders (inside and outside) by offsetting the original path by half the stroke width in both directions. Based on FreeType's stroking algorithm.
+The stroker flattens Bézier curves before offsetting the path by half the stroke
+width in both directions. Round joins and caps can add new curves.
+
+Short inner joins, turns that double back, crossings, and nearby non-adjacent
+segments can produce overlapping borders in both open and closed strokes. A short
+inner bevel can leave shared ink even when the inner intersection would extend
+past the shorter segment. Round and square caps can also overlap each other or a
+distant part of the same open stroke. A projecting miter can also meet a
+non-adjacent segment. When the stroker marks an overlap, nonzero bitmap fills
+count the shared area once.
+Copy `flags` with `commands` so the rasterizer can detect these strokes.
 
 ## SDF Rendering
 
@@ -622,7 +682,8 @@ function emboldenBitmap(
 ): Bitmap
 ```
 
-Spreads coverage in horizontal and vertical directions to make text appear bolder. Works with all pixel modes (Mono, Gray, LCD).
+Spreads coverage in horizontal and vertical directions to make text appear bolder. Supports Mono, Gray, LCD, LCD_V, and RGBA.
+RGBA dilation takes the maximum of each color channel over pixels with nonzero alpha.
 
 ### emboldenBitmapWithBearing
 
@@ -641,6 +702,7 @@ function emboldenBitmapWithBearing(
 ### transformBitmap2D
 
 Transform a bitmap with a 2D affine matrix (bearing-aware, bilinear resampling).
+RGBA resampling weights colors by their alpha and returns straight RGBA pixels.
 
 ```typescript
 function transformBitmap2D(
@@ -658,6 +720,9 @@ function transformBitmap2D(
 ### transformBitmap3D
 
 Transform a bitmap with a 3x3 perspective matrix (bearing-aware, bilinear resampling).
+RGBA resampling uses the same alpha weighting as `transformBitmap2D`.
+All nine coefficients share homogeneous units. A common nonzero multiplier
+preserves the projection when it preserves the coefficient ratios.
 
 ```typescript
 function transformBitmap3D(
@@ -730,11 +795,15 @@ Supported conversions:
 - Gray ↔ Mono (threshold at 128)
 - Gray → LCD / LCD_V
 - Mono → LCD / LCD_V
-- LCD → Gray (average RGB channels)
+- LCD / LCD_V → Gray (average RGB channels)
+
+A matching target mode returns the input bitmap. An unsupported pair returns
+a zero-filled bitmap in the target mode. Use `bitmapToRGBA` for an RGBA pixel
+array, or `bitmapToGray` to extract alpha from an RGBA bitmap.
 
 ### blendBitmap
 
-Alpha blend source bitmap onto destination bitmap.
+Add source coverage to destination coverage with an opacity multiplier.
 
 ```typescript
 function blendBitmap(
@@ -746,7 +815,9 @@ function blendBitmap(
 ): void
 ```
 
-Blends `src` onto `dst` at position `(x, y)` with specified opacity (0-1). Only works with grayscale bitmaps. Modifies `dst` in place.
+For two Gray bitmaps, this updates each overlapping destination pixel to
+`Math.min(255, Math.floor(dst + src * opacity))`. The operation clamps opacity
+to [0, 1]. Use `compositeBitmaps` for Porter-Duff over on grayscale coverage.
 
 ### copyBitmap
 
@@ -782,7 +853,7 @@ function blurBitmap(
 ): Bitmap
 ```
 
-Modifies the bitmap in-place and returns it. Default type is `"gaussian"`. Works with all pixel modes (Mono is converted to Gray first).
+The default type is `"gaussian"`. Mono inputs return a new Gray bitmap and preserve the source. Other inputs are modified and returned. Both filters weight RGBA color by alpha so fully transparent pixels contribute no color.
 
 ### gaussianBlur
 
@@ -792,7 +863,7 @@ Gaussian blur using separable 2-pass algorithm.
 function gaussianBlur(bitmap: Bitmap, radius: number): Bitmap
 ```
 
-High-quality blur that uses a Gaussian kernel. The separable implementation performs horizontal pass followed by vertical pass for efficiency. Modifies bitmap in-place.
+Applies a Gaussian kernel horizontally and then vertically. Mono inputs return a new Gray bitmap and preserve the source. Other inputs are modified and returned.
 
 ### boxBlur
 
@@ -802,7 +873,7 @@ Box blur using running sum for O(1) per pixel.
 function boxBlur(bitmap: Bitmap, radius: number): Bitmap
 ```
 
-Fast blur using uniform kernel weights. Uses running sum technique for constant-time per-pixel performance regardless of radius. Modifies bitmap in-place.
+Uses a running sum to apply a uniform kernel in constant time per pixel. Mono inputs return a new Gray bitmap and preserve the source. Other inputs are modified and returned.
 
 ### createGaussianKernel
 
@@ -812,7 +883,10 @@ Generate 1D Gaussian kernel weights.
 function createGaussianKernel(radius: number): Float32Array
 ```
 
-Creates a normalized Gaussian kernel using the function `exp(-x²/(2σ²))` where σ = radius. Kernel extends to 2*radius on each side, capturing >99% of the Gaussian distribution. Weights are normalized to sum to 1.0.
+For a positive radius, the kernel samples integer offsets from
+`-Math.ceil(2 * radius)` through `Math.ceil(2 * radius)`. The radius is the
+standard deviation. The sampled weights are normalized to sum to 1. A radius
+of zero or less returns one weight of 1.
 
 ## Gradient Fill
 
@@ -858,6 +932,8 @@ function rasterizePathWithGradient(
 
 Rasterizes the path to get a coverage mask, then fills it with the specified gradient. Returns an RGBA bitmap where the alpha channel is modulated by the coverage and gradient opacity.
 
+`flipY` defaults to `false` for this function. Set `flipY: true` to draw a Y-up outline in a Y-down bitmap.
+
 ### createGradientBitmap
 
 Create a bitmap filled with gradient.
@@ -884,7 +960,7 @@ function interpolateGradient(
 ): [number, number, number, number]
 ```
 
-Computes the RGBA color at pixel coordinates `(x, y)` within the gradient. For linear gradients, projects the point onto the gradient line. For radial gradients, computes distance from center. Clamps to [0,1] range and interpolates between color stops.
+Computes the RGBA color at pixel coordinates `(x, y)` within the gradient. For linear gradients, projects the point onto the gradient line. For radial gradients, computes distance from center. Clamps to [0,1] range and interpolates between color stops. Editing the returned color leaves the gradient stops unchanged.
 
 ## Synthetic Effects
 
@@ -967,11 +1043,17 @@ Apply blur with independent X and Y radii using cascade algorithm.
 function cascadeBlur(
   bitmap: Bitmap,
   radiusX: number,
-  radiusY: number
+  radiusY?: number
 ): Bitmap
 ```
 
-Uses scale-down/blur/scale-up pyramid approach for O(1) per-pixel performance regardless of blur radius. Ideal for radii > 3 pixels.
+When omitted, `radiusY` uses `radiusX`. If both radii are zero or less, the
+function returns the input bitmap.
+
+The cascade algorithm uses a scale-down, blur, and scale-up pyramid on Gray
+bitmaps and converts Mono input to Gray first. The result can be larger than
+the input. LCD, LCD_V, and RGBA input use separable Gaussian blur on a copy
+with the original dimensions.
 
 ### fastGaussianBlur
 
@@ -995,7 +1077,10 @@ function adaptiveBlur(
 ): Bitmap
 ```
 
-Uses simple separable Gaussian for small radii (≤ 3) and cascade algorithm for large radii (> 3). If `radiusY` is omitted, uses `radiusX` for both dimensions.
+When both radii are at most 3, this calls `gaussianBlur` with the two radii.
+That path modifies the input in place, except that Mono input returns a new
+Gray bitmap. For greater radii, this calls `cascadeBlur`. When omitted,
+`radiusY` uses `radiusX`.
 
 ## Asymmetric Stroke
 
@@ -1007,6 +1092,7 @@ Generate stroked outlines with independent X and Y border widths.
 interface AsymmetricStrokeOptions {
   xBorder: number;     // Horizontal stroke width in font units
   yBorder: number;     // Vertical stroke width in font units
+  eps?: number;       // Curve flattening precision (default: 1)
   lineJoin?: LineJoin; // Join style: "miter" | "round" | "bevel"
   miterLimit?: number; // Miter limit for miter joins (default: 4)
 }
@@ -1036,7 +1122,7 @@ function strokeAsymmetricCombined(
 ): GlyphPath
 ```
 
-Returns a single path representing the stroke region (outer contour with inner as a hole). When filled, produces a hollow stroke effect.
+Returns a single path representing the stroke region (outer contour with inner as a hole). When filled, produces a hollow stroke effect. With nonzero fill, the rasterizers count shared coverage from overlapping borders once.
 
 ### strokeUniform
 
@@ -1045,13 +1131,22 @@ Convenience function for uniform stroke width.
 ```typescript
 function strokeUniform(
   path: GlyphPath,
-  width: number,
-  lineJoin?: LineJoin,
-  miterLimit?: number
-): GlyphPath
+  border: number,
+  options?: Omit<AsymmetricStrokeOptions, "xBorder" | "yBorder">
+): { outer: GlyphPath; inner: GlyphPath }
 ```
 
-Strokes with equal X and Y border widths.
+The function uses the same border width on both axes and returns the
+outer and inner paths.
+
+```typescript
+import { strokeUniform } from "text-shaper";
+
+const { outer, inner } = strokeUniform(path, 2, {
+  lineJoin: "miter",
+  miterLimit: 3
+});
+```
 
 ## Bitmap Compositing
 
@@ -1065,8 +1160,8 @@ Add source bitmap values to destination (additive blend).
 function addBitmaps(
   dst: Bitmap,
   src: Bitmap,
-  srcX: number,
-  srcY: number
+  srcX?: number,
+  srcY?: number
 ): void
 ```
 
@@ -1080,8 +1175,8 @@ Multiply source and destination bitmap values.
 function mulBitmaps(
   dst: Bitmap,
   src: Bitmap,
-  srcX: number,
-  srcY: number
+  srcX?: number,
+  srcY?: number
 ): void
 ```
 
@@ -1095,8 +1190,8 @@ Subtract source from destination (subtractive blend).
 function subBitmaps(
   dst: Bitmap,
   src: Bitmap,
-  srcX: number,
-  srcY: number
+  srcX?: number,
+  srcY?: number
 ): void
 ```
 
@@ -1123,8 +1218,8 @@ Porter-Duff "over" compositing.
 function compositeBitmaps(
   dst: Bitmap,
   src: Bitmap,
-  srcX: number,
-  srcY: number
+  srcX?: number,
+  srcY?: number
 ): void
 ```
 
@@ -1138,8 +1233,8 @@ Maximum of source and destination values.
 function maxBitmaps(
   dst: Bitmap,
   src: Bitmap,
-  srcX: number,
-  srcY: number
+  srcX?: number,
+  srcY?: number
 ): void
 ```
 
@@ -1167,13 +1262,20 @@ Add padding around a bitmap.
 function padBitmap(
   bitmap: Bitmap,
   padLeft: number,
-  padRight: number,
   padTop: number,
+  padRight: number,
   padBottom: number
 ): Bitmap
 ```
 
 Returns new bitmap with specified padding on each side.
+
+```typescript
+import { padBitmap } from "text-shaper";
+
+// Add 1 px on the left, 2 px at the top, 3 px on the right and 4 px at the bottom.
+const padded = padBitmap(bitmap, 1, 2, 3, 4);
+```
 
 ### expandToFit
 
@@ -1210,7 +1312,18 @@ function fixOutline(
 ): void
 ```
 
-Result: `outline = outline - glyph` for coverage above `threshold`. Useful for outline-only rendering.
+For grayscale bitmaps, this sets the matching outline pixels to zero where glyph coverage is at or above `threshold`. The default threshold is 128.
+
+```typescript
+import { createBitmap, fixOutline } from "text-shaper";
+
+const outline = createBitmap(3, 1);
+outline.buffer.fill(200);
+const glyph = createBitmap(3, 1);
+glyph.buffer.set([127, 128, 129]);
+fixOutline(outline, glyph);
+// outline.buffer contains [200, 0, 0].
+```
 
 ### fixOutlineBitmap
 

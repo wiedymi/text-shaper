@@ -54,10 +54,10 @@ import {
 import type {
 	Bitmap,
 	PixelMode,
-	RasterizeOptions,
 	RasterizedGlyph,
+	RasterizeOptions,
 } from "../raster/types.ts";
-import { FillRule, PixelMode as PM } from "../raster/types.ts";
+import { createBitmap, PixelMode as PM } from "../raster/types.ts";
 import type { Matrix2D, Matrix3x3 } from "../render/outline-transform.ts";
 import {
 	clonePath,
@@ -72,6 +72,7 @@ import {
 import type { GlyphPath } from "../render/path.ts";
 import { getGlyphPath, pathToSVG as pathToSVGFn } from "../render/path.ts";
 import type { GlyphId } from "../types.ts";
+import type { AutoRasterOptions } from "./types.ts";
 
 // === Pipe Function ===
 
@@ -80,14 +81,18 @@ import type { GlyphId } from "../types.ts";
  *
  * @example
  * ```typescript
- * const result = pipe(
- *   getGlyphPath(font, glyphId),
- *   scale(2, 2),
- *   rotate(Math.PI / 4),
- *   rasterize({ width: 100, height: 100 }),
- *   blur(5),
- *   toRGBA
- * );
+ * import { getGlyphPath, pipe, $rotate, $rasterizeAuto, $blur, $toRGBA } from "text-shaper";
+ *
+ * const outline = getGlyphPath(font, glyphId);
+ * if (outline) {
+ *   const result = pipe(
+ *     outline,
+ *     $rotate(Math.PI / 4),
+ *     $rasterizeAuto({ scale: 48 / font.unitsPerEm, padding: 10 }),
+ *     $blur(5),
+ *     $toRGBA,
+ *   );
+ * }
  * ```
  */
 export function pipe<A>(a: A): A;
@@ -133,6 +138,17 @@ export function pipe<A, B, C, D, E, F, G, H>(
 	fg: (f: F) => G,
 	gh: (g: G) => H,
 ): H;
+export function pipe<A, B, C, D, E, F, G, H, I>(
+	a: A,
+	ab: (a: A) => B,
+	bc: (b: B) => C,
+	cd: (c: C) => D,
+	de: (d: D) => E,
+	ef: (e: E) => F,
+	fg: (f: F) => G,
+	gh: (g: G) => H,
+	hi: (h: H) => I,
+): I;
 export function pipe(
 	initial: unknown,
 	...fns: Array<(x: unknown) => unknown>
@@ -303,30 +319,29 @@ export function rasterize(
 ): (path: GlyphPath) => Bitmap {
 	return (path) =>
 		rasterizePathFn(path, {
+			...options,
 			width: options.width ?? 100,
 			height: options.height ?? 100,
 			scale: options.scale ?? 1,
-			offsetX: options.offsetX ?? 0,
-			offsetY: options.offsetY ?? 0,
-			pixelMode: options.pixelMode ?? PM.Gray,
-			fillRule: options.fillRule ?? FillRule.NonZero,
-			flipY: options.flipY ?? true,
 		});
 }
 
 /**
  * Rasterize with auto-computed size from bounds
  */
-export function rasterizeAuto(options?: {
-	padding?: number;
-	scale?: number;
-	pixelMode?: PixelMode;
-}): (path: GlyphPath) => Bitmap {
-	const { padding = 1, scale: s = 1, pixelMode = PM.Gray } = options ?? {};
+export function rasterizeAuto(
+	options?: AutoRasterOptions,
+): (path: GlyphPath) => Bitmap {
+	const {
+		padding = 1,
+		scale: s = 1,
+		pixelMode = PM.Gray,
+		fillRule,
+		flipY = true,
+	} = options ?? {};
 	return (path) => {
-		const bounds = getPathBounds(path, s, true);
+		const bounds = getPathBounds(path, s, flipY);
 		if (!bounds) {
-			const { createBitmap } = require("../raster/types.ts");
 			return createBitmap(1, 1, pixelMode);
 		}
 
@@ -342,8 +357,8 @@ export function rasterizeAuto(options?: {
 			offsetX,
 			offsetY,
 			pixelMode,
-			fillRule: FillRule.NonZero,
-			flipY: true,
+			fillRule,
+			flipY,
 		});
 	};
 }
@@ -357,13 +372,10 @@ export function rasterizeWithGradient(
 ): (path: GlyphPath) => Bitmap {
 	return (path) =>
 		rasterizePathWithGradient(path, gradient, {
+			...options,
 			width: options.width ?? 100,
 			height: options.height ?? 100,
 			scale: options.scale ?? 1,
-			offsetX: options.offsetX ?? 0,
-			offsetY: options.offsetY ?? 0,
-			pixelMode: options.pixelMode ?? PM.Gray,
-			fillRule: options.fillRule ?? FillRule.NonZero,
 			flipY: options.flipY ?? true,
 		});
 }

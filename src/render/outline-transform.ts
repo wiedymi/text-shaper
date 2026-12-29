@@ -9,7 +9,13 @@
  * - Bounding box computation
  */
 
-import type { GlyphPath, PathCommand } from "./path.ts";
+import { getCubicExtrema, getQuadraticExtrema } from "../raster/bbox.ts";
+import {
+	type GlyphPath,
+	type PathCommand,
+	STROKE_LOCAL_OVERLAP,
+	STROKE_OVERLAP,
+} from "./path.ts";
 
 /**
  * 2D affine transformation matrix [a, b, c, d, tx, ty]
@@ -84,6 +90,20 @@ export function scale2D(sx: number, sy: number): Matrix2D {
  * Create rotation matrix (angle in radians)
  */
 export function rotate2D(angle: number): Matrix2D {
+	// A residual sine or cosine can add a pixel when bounds round outwards.
+	const turns = angle / (Math.PI / 2);
+	if (Number.isSafeInteger(turns)) {
+		switch (((turns % 4) + 4) % 4) {
+			case 0:
+				return identity2D();
+			case 1:
+				return [0, 1, -1, 0, 0, 0];
+			case 2:
+				return [-1, 0, 0, -1, 0, 0];
+			case 3:
+				return [0, -1, 1, 0, 0, 0];
+		}
+	}
 	const cos = Math.cos(angle);
 	const sin = Math.sin(angle);
 	return [cos, sin, -sin, cos, 0, 0];
@@ -141,6 +161,81 @@ export function transformPoint2D(
 	};
 }
 
+function divisorScale(m: Matrix3x3): number {
+	const [u, v, w] = m[2];
+	return Math.abs(w) || Math.max(Math.abs(u), Math.abs(v)) || 1;
+}
+
+// Leave room for products before division, and keep the near plane away from
+// the subnormal range. A power of two preserves the relative coefficients.
+function normalizeProjection(m: Matrix3x3): Matrix3x3 {
+	const scale = divisorScale(m);
+	if (scale >= 2 ** -500 && scale <= 2 ** 500) return m;
+	if (!Number.isFinite(scale)) return m;
+	const factor = 2 ** Math.min(1023, Math.floor(Math.log2(scale)));
+	const rows = m.map((row) => row.map((value) => value / factor)) as Matrix3x3;
+	return rows.every((row, i) =>
+		row.every(
+			(value, j) => Number.isFinite(value) && (value !== 0 || m[i]![j] === 0),
+		),
+	)
+		? rows
+		: m;
+}
+
+/** @internal Compose matrices in projective units if the raw product loses data. */
+export function multiplyProjections(a: Matrix3x3, b: Matrix3x3): Matrix3x3 {
+	const raw = multiply3x3(a, b);
+	const left = normalizeProjection(a);
+	const right = normalizeProjection(b);
+	if (left === a && right === b) return raw;
+	const scaled = multiply3x3(left, right);
+	return raw.every((row, i) =>
+		row.every((value, j) =>
+			value === 0
+				? scaled[i]![j] === 0
+				: Number.isFinite(value) && Math.abs(value) >= 2 ** -1022,
+		),
+	)
+		? raw
+		: scaled;
+}
+
+function minimumW(m: Matrix3x3): number {
+	return Math.max(Number.MIN_VALUE, 0.01 * divisorScale(m));
+}
+
+function projectLargePoint(x: number, y: number, m: Matrix3x3, minW: number) {
+	// Scale (x, y, 1) together. Leave room for the three terms of each sum.
+	const shift = Math.ceil(Math.log2(Math.max(1, Math.abs(x), Math.abs(y))));
+	const unit = 2 ** (-shift - 2);
+	const scaledX = x * unit;
+	const scaledY = y * unit;
+	const [[a, b, c], [d, e, f], [u, v, w]] = m;
+	const divisor = Math.max(minW * unit, u * scaledX + v * scaledY + w * unit);
+	return {
+		x: (a * scaledX + b * scaledY + c * unit) / divisor,
+		y: (d * scaledX + e * scaledY + f * unit) / divisor,
+	};
+}
+
+function projectPoint(x: number, y: number, m: Matrix3x3, minW: number) {
+	const numeratorX = m[0][0] * x + m[0][1] * y + m[0][2];
+	const numeratorY = m[1][0] * x + m[1][1] * y + m[1][2];
+	const divisor = m[2][0] * x + m[2][1] * y + m[2][2];
+	if (!Number.isFinite(numeratorX + numeratorY + divisor))
+		return projectLargePoint(x, y, m, minW);
+	const denominator = Math.max(minW, divisor);
+	return { x: numeratorX / denominator, y: numeratorY / denominator };
+}
+
+/** @internal Prepare the homogeneous units once when projecting many points. */
+export function createPointProjection(matrix: Matrix3x3) {
+	const m = normalizeProjection(matrix);
+	const minW = minimumW(m);
+	return (x: number, y: number) => projectPoint(x, y, m, minW);
+}
+
 /**
  * Transform a point using 3x3 matrix (with perspective division)
  */
@@ -149,23 +244,8 @@ export function transformPoint3x3(
 	y: number,
 	m: Matrix3x3,
 ): { x: number; y: number } {
-	const w = m[2][0] * x + m[2][1] * y + m[2][2];
-	// Clamp w to prevent extreme coordinates when approaching or crossing zero
-	// w <= 0 means point is at or behind the "camera" plane
-	// w very small means coordinates would explode
-	const minW = 0.01;
-	if (w < minW) {
-		// Clamp to minimum positive w to prevent inversion and explosion
-		const clampedW = minW;
-		return {
-			x: (m[0][0] * x + m[0][1] * y + m[0][2]) / clampedW,
-			y: (m[1][0] * x + m[1][1] * y + m[1][2]) / clampedW,
-		};
-	}
-	return {
-		x: (m[0][0] * x + m[0][1] * y + m[0][2]) / w,
-		y: (m[1][0] * x + m[1][1] * y + m[1][2]) / w,
-	};
+	const projection = normalizeProjection(m);
+	return projectPoint(x, y, projection, minimumW(projection));
 }
 
 /**
@@ -244,8 +324,8 @@ export function scaleOutlinePow2(
 	scaleOrdX: number,
 	scaleOrdY: number,
 ): GlyphPath {
-	const scaleX = scaleOrdX >= 0 ? 1 << scaleOrdX : 1 / (1 << -scaleOrdX);
-	const scaleY = scaleOrdY >= 0 ? 1 << scaleOrdY : 1 / (1 << -scaleOrdY);
+	const scaleX = 2 ** scaleOrdX;
+	const scaleY = 2 ** scaleOrdY;
 
 	const commands = path.commands.map((cmd): PathCommand => {
 		switch (cmd.type) {
@@ -392,6 +472,17 @@ export function transformOutline2D(path: GlyphPath, m: Matrix2D): GlyphPath {
  * Uses homogeneous coordinates for perspective projection
  */
 export function transformOutline3D(path: GlyphPath, m: Matrix3x3): GlyphPath {
+	return projectPositionedOutline(path, m);
+}
+
+/** @internal The affine placement of a path must not change the near plane. */
+export function projectPositionedOutline(
+	path: GlyphPath,
+	matrix: Matrix3x3,
+	placement?: Matrix3x3,
+): GlyphPath {
+	const projection = normalizeProjection(matrix);
+	const m = placement ? multiply3x3(projection, placement) : projection;
 	// Hot path for animated/rotated glyphs (perspective re-applied per frame):
 	// tight index loop, matrix rows in locals, no intermediate point objects.
 	// Per-point math is identical to transformPoint3x3 (incl. the w clamp).
@@ -407,7 +498,7 @@ export function transformOutline3D(path: GlyphPath, m: Matrix3x3): GlyphPath {
 	const m20 = m[2][0];
 	const m21 = m[2][1];
 	const m22 = m[2][2];
-	const minW = 0.01;
+	const minW = minimumW(projection);
 	for (let i = 0; i < n; i++) {
 		const cmd = src[i]!;
 		switch (cmd.type) {
@@ -415,12 +506,19 @@ export function transformOutline3D(path: GlyphPath, m: Matrix3x3): GlyphPath {
 			case "L": {
 				const x = cmd.x;
 				const y = cmd.y;
-				let w = m20 * x + m21 * y + m22;
-				if (w < minW) w = minW;
+				const nx = m00 * x + m01 * y + m02;
+				const ny = m10 * x + m11 * y + m12;
+				const rawW = m20 * x + m21 * y + m22;
+				const w = Math.max(minW, rawW);
+				if (!Number.isFinite(nx + ny + rawW)) {
+					const p = projectLargePoint(x, y, m, minW);
+					commands[i] = { type: cmd.type, x: p.x, y: p.y };
+					break;
+				}
 				commands[i] = {
 					type: cmd.type,
-					x: (m00 * x + m01 * y + m02) / w,
-					y: (m10 * x + m11 * y + m12) / w,
+					x: nx / w,
+					y: ny / w,
 				};
 				break;
 			}
@@ -432,16 +530,26 @@ export function transformOutline3D(path: GlyphPath, m: Matrix3x3): GlyphPath {
 				const y1 = cmd.y1;
 				const x = cmd.x;
 				const y = cmd.y;
-				let w1 = m20 * x1 + m21 * y1 + m22;
-				if (w1 < minW) w1 = minW;
-				let w = m20 * x + m21 * y + m22;
-				if (w < minW) w = minW;
+				const nx1 = m00 * x1 + m01 * y1 + m02;
+				const ny1 = m10 * x1 + m11 * y1 + m12;
+				const rawW1 = m20 * x1 + m21 * y1 + m22;
+				const w1 = Math.max(minW, rawW1);
+				const nx = m00 * x + m01 * y + m02;
+				const ny = m10 * x + m11 * y + m12;
+				const rawW = m20 * x + m21 * y + m22;
+				const w = Math.max(minW, rawW);
+				if (!Number.isFinite(nx + ny + rawW + nx1 + ny1 + rawW1)) {
+					const p = projectPoint(x, y, m, minW);
+					const p1 = projectPoint(x1, y1, m, minW);
+					commands[i] = { type: "Q", x1: p1.x, y1: p1.y, x: p.x, y: p.y };
+					break;
+				}
 				commands[i] = {
 					type: "Q",
-					x1: (m00 * x1 + m01 * y1 + m02) / w1,
-					y1: (m10 * x1 + m11 * y1 + m12) / w1,
-					x: (m00 * x + m01 * y + m02) / w,
-					y: (m10 * x + m11 * y + m12) / w,
+					x1: nx1 / w1,
+					y1: ny1 / w1,
+					x: nx / w,
+					y: ny / w,
 				};
 				break;
 			}
@@ -452,20 +560,45 @@ export function transformOutline3D(path: GlyphPath, m: Matrix3x3): GlyphPath {
 				const y2 = cmd.y2;
 				const x = cmd.x;
 				const y = cmd.y;
-				let w1 = m20 * x1 + m21 * y1 + m22;
-				if (w1 < minW) w1 = minW;
-				let w2 = m20 * x2 + m21 * y2 + m22;
-				if (w2 < minW) w2 = minW;
-				let w = m20 * x + m21 * y + m22;
-				if (w < minW) w = minW;
+				const nx1 = m00 * x1 + m01 * y1 + m02;
+				const ny1 = m10 * x1 + m11 * y1 + m12;
+				const rawW1 = m20 * x1 + m21 * y1 + m22;
+				const w1 = Math.max(minW, rawW1);
+				const nx2 = m00 * x2 + m01 * y2 + m02;
+				const ny2 = m10 * x2 + m11 * y2 + m12;
+				const rawW2 = m20 * x2 + m21 * y2 + m22;
+				const w2 = Math.max(minW, rawW2);
+				const nx = m00 * x + m01 * y + m02;
+				const ny = m10 * x + m11 * y + m12;
+				const rawW = m20 * x + m21 * y + m22;
+				const w = Math.max(minW, rawW);
+				if (
+					!Number.isFinite(
+						nx + ny + rawW + nx1 + ny1 + rawW1 + nx2 + ny2 + rawW2,
+					)
+				) {
+					const p = projectPoint(x, y, m, minW);
+					const p1 = projectPoint(x1, y1, m, minW);
+					const p2 = projectPoint(x2, y2, m, minW);
+					commands[i] = {
+						type: "C",
+						x1: p1.x,
+						y1: p1.y,
+						x2: p2.x,
+						y2: p2.y,
+						x: p.x,
+						y: p.y,
+					};
+					break;
+				}
 				commands[i] = {
 					type: "C",
-					x1: (m00 * x1 + m01 * y1 + m02) / w1,
-					y1: (m10 * x1 + m11 * y1 + m12) / w1,
-					x2: (m00 * x2 + m01 * y2 + m02) / w2,
-					y2: (m10 * x2 + m11 * y2 + m12) / w2,
-					x: (m00 * x + m01 * y + m02) / w,
-					y: (m10 * x + m11 * y + m12) / w,
+					x1: nx1 / w1,
+					y1: ny1 / w1,
+					x2: nx2 / w2,
+					y2: ny2 / w2,
+					x: nx / w,
+					y: ny / w,
 				};
 				break;
 			}
@@ -478,15 +611,18 @@ export function transformOutline3D(path: GlyphPath, m: Matrix3x3): GlyphPath {
 		}
 	}
 
-	// Compute new bounds
+	// Clamping w and projecting individual Bézier controls can move ink
+	// outside the projection of the original bounding rectangle.
 	let bounds: BoundingBox | null = null;
-	if (path.bounds) {
+	if (path.bounds && n && (projection[2][0] !== 0 || projection[2][1] !== 0)) {
+		bounds = pathControlBox(commands, !hasPathSegments(path));
+	} else if (path.bounds) {
 		const b = path.bounds;
 		const corners = [
-			transformPoint3x3(b.xMin, b.yMin, m),
-			transformPoint3x3(b.xMax, b.yMin, m),
-			transformPoint3x3(b.xMin, b.yMax, m),
-			transformPoint3x3(b.xMax, b.yMax, m),
+			projectPoint(b.xMin, b.yMin, m, minW),
+			projectPoint(b.xMax, b.yMin, m, minW),
+			projectPoint(b.xMin, b.yMax, m, minW),
+			projectPoint(b.xMax, b.yMax, m, minW),
 		];
 		bounds = {
 			xMin: Math.min(
@@ -524,13 +660,39 @@ export function transformOutline3D(path: GlyphPath, m: Matrix3x3): GlyphPath {
  * This is faster than computing tight bounds but may be larger
  */
 export function computeControlBox(path: GlyphPath): ControlBox {
+	return pathControlBox(path.commands, true);
+}
+
+/** @internal A segment after a close still starts at the preceding move. */
+export function moveStartsSegment(
+	commands: PathCommand[],
+	index: number,
+): boolean {
+	let next = index + 1;
+	while (commands[next]?.type === "Z") next++;
+	return next < commands.length && commands[next]!.type !== "M";
+}
+
+/** @internal Control box of a command range. */
+export function pathControlBox(
+	commands: PathCommand[],
+	includeEmptyMoves: boolean,
+	start = 0,
+): ControlBox {
 	let xMin = Infinity;
 	let yMin = Infinity;
 	let xMax = -Infinity;
 	let yMax = -Infinity;
 
-	for (let i = 0; i < path.commands.length; i++) {
-		const cmd = path.commands[i]!;
+	for (let i = start; i < commands.length; i++) {
+		const cmd = commands[i]!;
+		if (
+			cmd.type === "M" &&
+			!includeEmptyMoves &&
+			!moveStartsSegment(commands, i)
+		) {
+			continue;
+		}
 		switch (cmd.type) {
 			case "M":
 			case "L":
@@ -559,58 +721,6 @@ export function computeControlBox(path: GlyphPath): ControlBox {
 	}
 
 	return { xMin, yMin, xMax, yMax };
-}
-
-/**
- * Find extrema of a quadratic Bézier curve
- * Returns t values in [0, 1] where extrema occur
- */
-function quadraticExtrema(p0: number, p1: number, p2: number): number[] {
-	// Derivative: 2(1-t)(p1-p0) + 2t(p2-p1) = 0
-	// => t = (p0-p1) / (p0 - 2p1 + p2)
-	const denom = p0 - 2 * p1 + p2;
-	if (Math.abs(denom) < 1e-10) return [];
-	const t = (p0 - p1) / denom;
-	if (t > 0 && t < 1) return [t];
-	return [];
-}
-
-/**
- * Find extrema of a cubic Bézier curve
- * Returns t values in [0, 1] where extrema occur
- */
-function cubicExtrema(
-	p0: number,
-	p1: number,
-	p2: number,
-	p3: number,
-): number[] {
-	// Derivative coefficients
-	const a = -p0 + 3 * p1 - 3 * p2 + p3;
-	const b = 2 * (p0 - 2 * p1 + p2);
-	const c = -p0 + p1;
-
-	const result: number[] = [];
-
-	if (Math.abs(a) < 1e-10) {
-		// Linear: b*t + c = 0
-		if (Math.abs(b) > 1e-10) {
-			const t = -c / b;
-			if (t > 0 && t < 1) result.push(t);
-		}
-	} else {
-		// Quadratic: a*t² + b*t + c = 0
-		const disc = b * b - 4 * a * c;
-		if (disc >= 0) {
-			const sqrtDisc = Math.sqrt(disc);
-			const t1 = (-b + sqrtDisc) / (2 * a);
-			const t2 = (-b - sqrtDisc) / (2 * a);
-			if (t1 > 0 && t1 < 1) result.push(t1);
-			if (t2 > 0 && t2 < 1) result.push(t2);
-		}
-	}
-
-	return result;
 }
 
 /**
@@ -644,6 +754,18 @@ function evalCubic(
  * Compute tight bounding box (exact bounds considering curve extrema)
  */
 export function computeTightBounds(path: GlyphPath): BoundingBox {
+	return tightPathBounds(path.commands, true);
+}
+
+/** @internal Tight bounds for the drawn segments, excluding isolated moves. */
+export function computeDrawableTightBounds(path: GlyphPath): BoundingBox {
+	return tightPathBounds(path.commands, false);
+}
+
+function tightPathBounds(
+	commands: PathCommand[],
+	includeEmptyMoves: boolean,
+): BoundingBox {
 	let xMin = Infinity;
 	let yMin = Infinity;
 	let xMax = -Infinity;
@@ -651,13 +773,22 @@ export function computeTightBounds(path: GlyphPath): BoundingBox {
 
 	let curX = 0;
 	let curY = 0;
+	let startX = 0;
+	let startY = 0;
 
-	for (let i = 0; i < path.commands.length; i++) {
-		const cmd = path.commands[i]!;
+	for (let i = 0; i < commands.length; i++) {
+		const cmd = commands[i]!;
 		switch (cmd.type) {
+			case "Z":
+				curX = startX;
+				curY = startY;
+				break;
 			case "M":
+				startX = cmd.x;
+				startY = cmd.y;
 				curX = cmd.x;
 				curY = cmd.y;
+				if (!includeEmptyMoves && !moveStartsSegment(commands, i)) break;
 				xMin = Math.min(xMin, curX);
 				yMin = Math.min(yMin, curY);
 				xMax = Math.max(xMax, curX);
@@ -678,14 +809,14 @@ export function computeTightBounds(path: GlyphPath): BoundingBox {
 				xMax = Math.max(xMax, cmd.x);
 				yMax = Math.max(yMax, cmd.y);
 				// Extrema
-				const xExtrema = quadraticExtrema(curX, cmd.x1, cmd.x);
+				const xExtrema = getQuadraticExtrema(curX, cmd.x1, cmd.x);
 				for (let j = 0; j < xExtrema.length; j++) {
 					const t = xExtrema[j]!;
 					const x = evalQuadratic(curX, cmd.x1, cmd.x, t);
 					xMin = Math.min(xMin, x);
 					xMax = Math.max(xMax, x);
 				}
-				const yExtrema = quadraticExtrema(curY, cmd.y1, cmd.y);
+				const yExtrema = getQuadraticExtrema(curY, cmd.y1, cmd.y);
 				for (let j = 0; j < yExtrema.length; j++) {
 					const t = yExtrema[j]!;
 					const y = evalQuadratic(curY, cmd.y1, cmd.y, t);
@@ -703,14 +834,14 @@ export function computeTightBounds(path: GlyphPath): BoundingBox {
 				xMax = Math.max(xMax, cmd.x);
 				yMax = Math.max(yMax, cmd.y);
 				// Extrema
-				const xExtrema = cubicExtrema(curX, cmd.x1, cmd.x2, cmd.x);
+				const xExtrema = getCubicExtrema(curX, cmd.x1, cmd.x2, cmd.x);
 				for (let j = 0; j < xExtrema.length; j++) {
 					const t = xExtrema[j]!;
 					const x = evalCubic(curX, cmd.x1, cmd.x2, cmd.x, t);
 					xMin = Math.min(xMin, x);
 					xMax = Math.max(xMax, x);
 				}
-				const yExtrema = cubicExtrema(curY, cmd.y1, cmd.y2, cmd.y);
+				const yExtrema = getCubicExtrema(curY, cmd.y1, cmd.y2, cmd.y);
 				for (let j = 0; j < yExtrema.length; j++) {
 					const t = yExtrema[j]!;
 					const y = evalCubic(curY, cmd.y1, cmd.y2, cmd.y, t);
@@ -809,10 +940,10 @@ export function italicizeOutline(path: GlyphPath, angle: number): GlyphPath {
 }
 
 /**
- * Create 3x3 perspective matrix
+ * Create a 3×3 translation using a vanishing point and an offset multiplier.
  * @param vanishingPointX X coordinate of vanishing point
  * @param vanishingPointY Y coordinate of vanishing point
- * @param strength Perspective strength (0 = none, larger = more perspective)
+ * @param strength Multiplier for the offset
  */
 export function perspectiveMatrix(
 	vanishingPointX: number,
@@ -826,11 +957,24 @@ export function perspectiveMatrix(
 	];
 }
 
+/** A move or close alone adds no drawable segment. */
+export function hasPathSegments(path: GlyphPath): boolean {
+	return path.commands.some((cmd) => cmd.type !== "M" && cmd.type !== "Z");
+}
+
+/** Derive unsupplied bounds only for paths with drawable segments. */
+export function resolvePathBounds(path: GlyphPath): BoundingBox | null {
+	if (path.bounds) return path.bounds;
+	return hasPathSegments(path) ? pathControlBox(path.commands, false) : null;
+}
+
 /**
  * Combine multiple paths into one
  */
 export function combinePaths(paths: GlyphPath[]): GlyphPath {
 	const commands: PathCommand[] = [];
+	let flags: number | undefined;
+	let strokeOverlap = 0;
 	let xMin = Infinity;
 	let yMin = Infinity;
 	let xMax = -Infinity;
@@ -838,17 +982,24 @@ export function combinePaths(paths: GlyphPath[]): GlyphPath {
 
 	for (let i = 0; i < paths.length; i++) {
 		const path = paths[i]!;
-		commands.push(...path.commands);
-		if (path.bounds) {
-			xMin = Math.min(xMin, path.bounds.xMin);
-			yMin = Math.min(yMin, path.bounds.yMin);
-			xMax = Math.max(xMax, path.bounds.xMax);
-			yMax = Math.max(yMax, path.bounds.yMax);
+		// Paths without segments do not change the combined fill rule.
+		if (hasPathSegments(path)) {
+			const next = path.flags ?? 0;
+			flags = (flags ?? next) & next;
+			strokeOverlap |= next & (STROKE_OVERLAP | STROKE_LOCAL_OVERLAP);
+		}
+		for (const cmd of path.commands) commands.push({ ...cmd });
+		const box = resolvePathBounds(path);
+		if (box) {
+			xMin = Math.min(xMin, box.xMin);
+			yMin = Math.min(yMin, box.yMin);
+			xMax = Math.max(xMax, box.xMax);
+			yMax = Math.max(yMax, box.yMax);
 		}
 	}
 
 	const bounds = Number.isFinite(xMin) ? { xMin, yMin, xMax, yMax } : null;
-	return { commands, bounds };
+	return { commands, bounds, flags: (flags ?? 0) | strokeOverlap || undefined };
 }
 
 /**

@@ -7,11 +7,17 @@
  * 2. FIR filtering to reduce color fringing
  */
 
-import type { GlyphPath } from "../render/path.ts";
+import { scaleOutline } from "../render/outline-transform.ts";
+import { type GlyphPath, STROKE_OVERLAP } from "../render/path.ts";
+import { getRowOffset } from "./bitmap-utils.ts";
+import { ONE_PIXEL } from "./fixed-point.ts";
 import { GrayRaster } from "./gray-raster.ts";
-import { decomposePath } from "./outline-decompose.ts";
+import {
+	decomposeScaledPath,
+	getFillRuleFromFlags,
+} from "./outline-decompose.ts";
 import type { Bitmap } from "./types.ts";
-import { createBitmap, PixelMode } from "./types.ts";
+import { createBitmap, FillRule, PixelMode } from "./types.ts";
 
 /**
  * LCD filter weights for reducing color fringing
@@ -63,6 +69,14 @@ export function rasterizeLcd(
 	mode: LcdMode = LcdMode.RGB,
 	filterWeights: number[] = LCD_FILTER_DEFAULT,
 ): Bitmap {
+	if (!Number.isFinite(scale * (3 * ONE_PIXEL)) && Number.isFinite(scale)) {
+		// Use a power of two large enough for the three LCD samples and the subpixel grid.
+		const factor = 4 * ONE_PIXEL;
+		path = scaleOutline(path, factor);
+		scale /= factor;
+	}
+	width = Math.ceil(width);
+	height = Math.ceil(height);
 	const isVertical = mode === LcdMode.RGB_V || mode === LcdMode.BGR_V;
 
 	if (isVertical) {
@@ -82,14 +96,7 @@ export function rasterizeLcd(
 	const subpixelWidth = width * 3;
 	const grayscale = createBitmap(subpixelWidth, height, PixelMode.Gray);
 
-	const raster = new GrayRaster();
-	raster.setClip(0, 0, subpixelWidth, height);
-	raster.reset();
-
-	// Scale x by 3 for subpixel resolution
-	// The outline is shifted by 1/3 pixel for each RGB channel
-	decomposePath(raster, path, scale * 3, offsetX * 3, offsetY, true);
-	raster.sweep(grayscale);
+	rasterizeSubpixels(grayscale, path, scale * 3, -scale, offsetX * 3, offsetY);
 
 	// Apply LCD filter and pack into RGB
 	const lcd = createBitmap(width, height, PixelMode.LCD);
@@ -117,13 +124,7 @@ function rasterizeLcdVertical(
 	const subpixelHeight = height * 3;
 	const grayscale = createBitmap(width, subpixelHeight, PixelMode.Gray);
 
-	const raster = new GrayRaster();
-	raster.setClip(0, 0, width, subpixelHeight);
-	raster.reset();
-
-	// Scale y by 3 for subpixel resolution
-	decomposePath(raster, path, scale, offsetX, offsetY * 3, true);
-	raster.sweep(grayscale);
+	rasterizeSubpixels(grayscale, path, scale, -scale * 3, offsetX, offsetY * 3);
 
 	// Apply LCD filter and pack into RGB
 	const lcd = createBitmap(width, height, PixelMode.LCD_V);
@@ -132,6 +133,39 @@ function rasterizeLcdVertical(
 	applyLcdFilterVertical(grayscale, lcd, filterWeights, isBgr);
 
 	return lcd;
+}
+
+function rasterizeSubpixels(
+	bitmap: Bitmap,
+	path: GlyphPath,
+	scaleX: number,
+	scaleY: number,
+	offsetX: number,
+	offsetY: number,
+): void {
+	const raster = new GrayRaster();
+	const fillRule = getFillRuleFromFlags(path);
+	if (
+		fillRule === FillRule.NonZero &&
+		((path.flags ?? 0) & STROKE_OVERLAP) !== 0 &&
+		raster.renderOverlaidStroke(bitmap, path, scaleX, scaleY, offsetX, offsetY)
+	)
+		return;
+	raster.renderWithBands(
+		bitmap,
+		() => decomposeScaledPath(raster, path, scaleX, scaleY, offsetX, offsetY),
+		undefined,
+		fillRule,
+	);
+	raster.correctPathCoverage(
+		bitmap,
+		path,
+		scaleX,
+		scaleY,
+		offsetX,
+		offsetY,
+		fillRule,
+	);
 }
 
 /**
@@ -290,7 +324,7 @@ function applyLcdFilterVertical(
 
 /**
  * Convert LCD bitmap to RGBA for display
- * Uses gamma-corrected blending against a background color
+ * Blends the RGB channel values directly using the subpixel coverage.
  *
  * @param lcd LCD bitmap to convert
  * @param bgColor Background color as RGB (0-255 each)
@@ -307,7 +341,7 @@ export function lcdToRGBA(
 	const [fgR, fgG, fgB] = fgColor;
 
 	for (let y = 0; y < lcd.rows; y++) {
-		const srcRow = y * lcd.pitch;
+		const srcRow = getRowOffset(lcd, y);
 		const dstRow = y * lcd.width * 4;
 
 		for (let x = 0; x < lcd.width; x++) {

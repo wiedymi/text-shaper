@@ -150,7 +150,7 @@ describe("Graphics State Instructions", () => {
 
 				SPVTL(ctx, false);
 
-				expect(ctx.GS.projVector.x).toBe(0x4000);
+				expect(ctx.GS.projVector.x).toBe(-0x4000);
 				expect(ctx.GS.projVector.y).toBe(0);
 			});
 
@@ -165,7 +165,7 @@ describe("Graphics State Instructions", () => {
 				SPVTL(ctx, true);
 
 				expect(Math.abs(ctx.GS.projVector.x)).toBe(0);
-				expect(ctx.GS.projVector.y).toBe(0x4000);
+				expect(ctx.GS.projVector.y).toBe(-0x4000);
 			});
 
 			test("handles zero length vector", () => {
@@ -191,8 +191,8 @@ describe("Graphics State Instructions", () => {
 
 				SPVTL(ctx, false);
 
-				expect(ctx.GS.projVector.x).toBeGreaterThan(0);
-				expect(ctx.GS.projVector.y).toBeGreaterThan(0);
+				expect(ctx.GS.projVector.x).toBeLessThan(0);
+				expect(ctx.GS.projVector.y).toBeLessThan(0);
 			});
 
 			test("handles out of bounds points", () => {
@@ -220,7 +220,7 @@ describe("Graphics State Instructions", () => {
 				SFVTL(ctx, false);
 
 				expect(ctx.GS.freeVector.x).toBe(0);
-				expect(ctx.GS.freeVector.y).toBe(0x4000);
+				expect(ctx.GS.freeVector.y).toBe(-0x4000);
 			});
 
 			test("sets freedom vector perpendicular to line", () => {
@@ -233,7 +233,7 @@ describe("Graphics State Instructions", () => {
 
 				SFVTL(ctx, true);
 
-				expect(ctx.GS.freeVector.x).toBe(-0x4000);
+				expect(ctx.GS.freeVector.x).toBe(0x4000);
 				expect(Math.abs(ctx.GS.freeVector.y)).toBe(0);
 			});
 		});
@@ -241,7 +241,6 @@ describe("Graphics State Instructions", () => {
 		describe("SDPVTL", () => {
 			test("sets dual projection vector to line", () => {
 				const ctx = createTestContext();
-				const originalProj = { ...ctx.GS.projVector };
 				ctx.pts.cur[0] = { x: 0, y: 0 };
 				ctx.pts.cur[2] = { x: 400, y: 0 };
 				ctx.pts.org[0] = { x: 0, y: 0 };
@@ -252,8 +251,8 @@ describe("Graphics State Instructions", () => {
 
 			SDPVTL(ctx, false);
 
-			expect(ctx.GS.dualVector.x).toBe(0x4000);
-			expect(ctx.GS.projVector).toEqual(originalProj);
+			expect(ctx.GS.dualVector.x).toBe(-0x4000);
+			expect(ctx.GS.projVector).toEqual({ x: -0x4000, y: 0 });
 		});
 
 			test("sets dual vector perpendicular to line", () => {
@@ -269,7 +268,7 @@ describe("Graphics State Instructions", () => {
 			SDPVTL(ctx, true);
 
 			expect(Math.abs(ctx.GS.dualVector.x)).toBe(0);
-			expect(ctx.GS.dualVector.y).toBe(0x4000);
+			expect(ctx.GS.dualVector.y).toBe(-0x4000);
 		});
 	});
 
@@ -650,7 +649,7 @@ describe("Graphics State Instructions", () => {
 			S45ROUND(ctx);
 
 			expect(ctx.GS.roundState).toBe(RoundMode.Super45);
-			expect(ctx.GS.period).toBe(64);
+			expect(ctx.GS.period).toBe(45);
 		});
 	});
 

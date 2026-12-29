@@ -432,7 +432,7 @@ describe("state-machine", () => {
 						},
 						{
 							newState: 1,
-							flags: 0x0020 | 1, // insert before, count=1
+							flags: 0x0800 | (1 << 5), // insert before, count=1
 							currentInsertIndex: 0,
 							markedInsertIndex: 0xffff,
 						},
@@ -526,7 +526,7 @@ describe("state-machine", () => {
 						},
 						{
 							newState: 1,
-							flags: 1, // insert after, count=1
+							flags: 1 << 5, // insert after, count=1
 							currentInsertIndex: 0,
 							markedInsertIndex: 0xffff,
 						},
@@ -666,7 +666,7 @@ describe("state-machine", () => {
 	});
 
 	describe("rearrangement verbs", () => {
-		test("verb 2: xD => Dx swaps last two glyphs", () => {
+		test("verb 2: xD => Dx moves the last glyph to the front", () => {
 			const classTable: ClassTable = {
 				format: 2,
 				classArray: [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4],
@@ -709,7 +709,8 @@ describe("state-machine", () => {
 				{ glyphId: 30, cluster: 2, mask: 0, codepoint: 67 },
 			];
 			processRearrangement(subtable, infos);
-			expect(infos[1]?.glyphId).toBe(30);
+			expect(infos[0]?.glyphId).toBe(30);
+			expect(infos[1]?.glyphId).toBe(10);
 			expect(infos[2]?.glyphId).toBe(20);
 		});
 
@@ -771,7 +772,7 @@ describe("state-machine", () => {
 				{ newState: 0, flags: 0 },
 				{ newState: 0, flags: 0 },
 				{ newState: 0, flags: 0 },
-				{ newState: 1, flags: 0x8000 | 0x4000 },
+				{ newState: 1, flags: 0x8000 },
 			]);
 			for (let i = 1; i < glyphCount - 1; i++) {
 				stateArray.push([
@@ -779,7 +780,7 @@ describe("state-machine", () => {
 					{ newState: i, flags: 0 },
 					{ newState: i, flags: 0 },
 					{ newState: i, flags: 0 },
-					{ newState: i + 1, flags: 0x4000 },
+					{ newState: i + 1, flags: 0 },
 				]);
 			}
 			stateArray.push([
@@ -787,7 +788,7 @@ describe("state-machine", () => {
 				{ newState: 0, flags: 0 },
 				{ newState: 0, flags: 0 },
 				{ newState: 0, flags: 0 },
-				{ newState: 0, flags: 0x2000 | 0x4000 | verb },
+				{ newState: 0, flags: 0x2000 | verb },
 			]);
 			return {
 				type: MorxSubtableType.Rearrangement,
@@ -863,8 +864,8 @@ describe("state-machine", () => {
 			];
 			processRearrangement(subtable, infos);
 			expect(infos[0]?.glyphId).toBe(30);
-			expect(infos[1]?.glyphId).toBe(20);
-			expect(infos[2]?.glyphId).toBe(40);
+			expect(infos[1]?.glyphId).toBe(40);
+			expect(infos[2]?.glyphId).toBe(20);
 			expect(infos[3]?.glyphId).toBe(10);
 		});
 
@@ -878,8 +879,8 @@ describe("state-machine", () => {
 			];
 			processRearrangement(subtable, infos);
 			expect(infos[0]?.glyphId).toBe(40);
-			expect(infos[1]?.glyphId).toBe(20);
-			expect(infos[2]?.glyphId).toBe(30);
+			expect(infos[1]?.glyphId).toBe(30);
+			expect(infos[2]?.glyphId).toBe(20);
 			expect(infos[3]?.glyphId).toBe(10);
 		});
 
@@ -1298,7 +1299,7 @@ describe("state-machine", () => {
 					[
 						{
 							newState: 1,
-							flags: (2 << 5),
+							flags: 2,
 							currentInsertIndex: 0xffff,
 							markedInsertIndex: 0,
 						},
@@ -1395,7 +1396,7 @@ describe("state-machine", () => {
 					[
 						{
 							newState: 1,
-							flags: 0x0800 | (1 << 5),
+							flags: 0x0400 | 1,
 							currentInsertIndex: 0xffff,
 							markedInsertIndex: 0,
 						},

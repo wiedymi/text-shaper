@@ -1,6 +1,9 @@
 import type { int16, uint8, uint16, uint32 } from "../../types.ts";
 import type { Reader } from "../binary/reader.ts";
 
+/** @internal Size of Apple's OS/2 version 0 table without line metrics. */
+export const LEGACY_OS2_LENGTH = 68;
+
 /**
  * OS/2 table - Font metrics and classification
  * Contains Windows-specific metrics and font embedding information
@@ -145,11 +148,20 @@ export function parseOs2(reader: Reader): Os2Table {
 	const fsSelection = reader.uint16();
 	const usFirstCharIndex = reader.uint16();
 	const usLastCharIndex = reader.uint16();
-	const sTypoAscender = reader.int16();
-	const sTypoDescender = reader.int16();
-	const sTypoLineGap = reader.int16();
-	const usWinAscent = reader.uint16();
-	const usWinDescent = reader.uint16();
+	let sTypoAscender = 0;
+	let sTypoDescender = 0;
+	let sTypoLineGap = 0;
+	let usWinAscent = 0;
+	let usWinDescent = 0;
+
+	// Apple's version 0 ends at usLastCharIndex. Any metric tail must be complete.
+	if (version !== 0 || reader.remaining !== 0) {
+		sTypoAscender = reader.int16();
+		sTypoDescender = reader.int16();
+		sTypoLineGap = reader.int16();
+		usWinAscent = reader.uint16();
+		usWinDescent = reader.uint16();
+	}
 
 	const result: Os2Table = {
 		version,
@@ -228,6 +240,11 @@ export function getEmbeddingPermission(
 	os2: Os2Table,
 ): "installable" | "restricted" | "preview" | "editable" {
 	const fsType = os2.fsType;
+	// Versions 0–2 allow several levels and use the least restrictive one.
+	if (os2.version < 3) {
+		if (fsType & FsType.Editable) return "editable";
+		if (fsType & FsType.PreviewAndPrint) return "preview";
+	}
 	if ((fsType & FsType.RestrictedLicense) !== 0) return "restricted";
 	if ((fsType & FsType.PreviewAndPrint) !== 0) return "preview";
 	if ((fsType & FsType.Editable) !== 0) return "editable";

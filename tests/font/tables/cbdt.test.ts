@@ -918,7 +918,10 @@ describe("cbdt/cblc tables", () => {
 						...Array.from({ length: 20 }, (_, i) => i),
 					];
 					break;
-				case 2: // BigMetrics
+				case 2: // Small metrics and one BGRA pixel
+					data = [1, 1, 255, 1, 2, 32, 64, 96, 128];
+					break;
+				case 6: // Big metrics, byte-aligned
 					data = [
 						20, // height
 						20, // width
@@ -928,8 +931,7 @@ describe("cbdt/cblc tables", () => {
 						0, // vertBearingX
 						20, // vertBearingY
 						20, // vertAdvance
-						// Followed by image data
-						...Array.from({ length: 20 }, (_, i) => i),
+						...new Array(20 * 20 * 4).fill(255),
 					];
 					break;
 				case 17: // SmallMetricsPng
@@ -939,6 +941,7 @@ describe("cbdt/cblc tables", () => {
 						0, // bearingX
 						20, // bearingY
 						20, // advance
+						0, 0, 0, 20, // dataLen
 						// PNG header signature
 						0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 						...Array.from({ length: 12 }, (_, i) => i),
@@ -954,6 +957,7 @@ describe("cbdt/cblc tables", () => {
 						0, // vertBearingX
 						20, // vertBearingY
 						20, // vertAdvance
+						0, 0, 0, 20, // dataLen
 						// PNG header signature
 						0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 						...Array.from({ length: 12 }, (_, i) => i),
@@ -962,6 +966,7 @@ describe("cbdt/cblc tables", () => {
 				case 19: // CompressedPng (metrics in CBLC)
 					// PNG header signature
 					data = [
+						0, 0, 0, 28, // dataLen
 						0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
 						...Array.from({ length: 20 }, (_, i) => i),
 					];
@@ -993,7 +998,7 @@ describe("cbdt/cblc tables", () => {
 			// BitmapSize record
 			cblcView.setUint32(cblcOffset, indexSubTableArrayOffset, false);
 			cblcOffset += 4;
-			cblcView.setUint32(cblcOffset, 100, false); // indexTablesSize
+			cblcView.setUint32(cblcOffset, 24, false); // indexTablesSize
 			cblcOffset += 4;
 			cblcView.setUint32(cblcOffset, 1, false); // numberOfIndexSubTables
 			cblcOffset += 4;
@@ -1040,7 +1045,7 @@ describe("cbdt/cblc tables", () => {
 			const cblc = parseCblc(new Reader(cblcBuffer.slice(0, cblcOffset)));
 
 			// Create CBDT
-			const cbdtBuffer = new ArrayBuffer(1024);
+			const cbdtBuffer = new ArrayBuffer(4 + glyphData.length);
 			const cbdtView = new DataView(cbdtBuffer);
 			let cbdtOffset = 0;
 
@@ -1074,17 +1079,32 @@ describe("cbdt/cblc tables", () => {
 			expect(glyph?.data.length).toBeGreaterThan(0);
 		});
 
-		test("parses format 2 (BigMetrics)", () => {
+		test("format 2 keeps every pixel byte after five small metric bytes", () => {
 			const { cblc, cbdt } = createCombinedTableData(2, 101);
 			const glyph = getBitmapGlyph(cblc, cbdt, 101, 32);
 
-			expect(glyph).not.toBeNull();
 			expect(glyph?.imageFormat).toBe(2);
+			expect(glyph?.metrics).toEqual({
+				height: 1,
+				width: 1,
+				bearingX: -1,
+				bearingY: 1,
+				advance: 2,
+			});
+			expect(glyph?.data).toEqual(Uint8Array.of(32, 64, 96, 128));
+		});
+
+		test("parses format 6 (big metrics, byte-aligned)", () => {
+			const { cblc, cbdt } = createCombinedTableData(6, 101);
+			const glyph = getBitmapGlyph(cblc, cbdt, 101, 32);
+
+			expect(glyph).not.toBeNull();
+			expect(glyph?.imageFormat).toBe(6);
 			expect(glyph?.metrics.height).toBe(20);
 			expect(glyph?.metrics.width).toBe(20);
 			expect(glyph?.metrics.bearingY).toBe(20);
 			expect(glyph?.metrics.advance).toBe(20);
-			expect(glyph?.data.length).toBeGreaterThan(0);
+			expect(glyph?.data).toEqual(new Uint8Array(20 * 20 * 4).fill(255));
 		});
 
 		test("parses format 17 (SmallMetricsPng)", () => {
@@ -1153,7 +1173,7 @@ describe("cbdt/cblc tables", () => {
 			const indexOffset = 8 + 48;
 			cblcView.setUint32(offset, indexOffset, false);
 			offset += 4;
-			cblcView.setUint32(offset, 100, false);
+			cblcView.setUint32(offset, 24, false);
 			offset += 4;
 			cblcView.setUint32(offset, 1, false);
 			offset += 4;
@@ -1221,7 +1241,7 @@ describe("cbdt/cblc tables", () => {
 			const indexOffset = 8 + 48;
 			cblcView.setUint32(offset, indexOffset, false);
 			offset += 4;
-			cblcView.setUint32(offset, 100, false);
+			cblcView.setUint32(offset, 24, false);
 			offset += 4;
 			cblcView.setUint32(offset, 1, false);
 			offset += 4;
@@ -1293,7 +1313,7 @@ describe("cbdt/cblc tables", () => {
 			const indexOffset = 8 + 48;
 			cblcView.setUint32(offset, indexOffset, false);
 			offset += 4;
-			cblcView.setUint32(offset, 100, false);
+			cblcView.setUint32(offset, 24, false);
 			offset += 4;
 			cblcView.setUint32(offset, 1, false);
 			offset += 4;
@@ -1322,7 +1342,7 @@ describe("cbdt/cblc tables", () => {
 
 			cblcView.setUint16(offset, 1, false);
 			offset += 2;
-			cblcView.setUint16(offset, 2, false); // format 2 (big metrics)
+			cblcView.setUint16(offset, 6, false); // format 6 (big metrics)
 			offset += 2;
 			cblcView.setUint32(offset, 4, false);
 			offset += 4;
@@ -1368,7 +1388,7 @@ describe("cbdt/cblc tables", () => {
 			// BitmapSize record
 			cblcView.setUint32(cblcOffset, indexSubTableArrayOffset, false);
 			cblcOffset += 4;
-			cblcView.setUint32(cblcOffset, 100, false);
+			cblcView.setUint32(cblcOffset, 24, false);
 			cblcOffset += 4;
 			cblcView.setUint32(cblcOffset, 1, false);
 			cblcOffset += 4;
@@ -1408,7 +1428,7 @@ describe("cbdt/cblc tables", () => {
 			// Format 1 offsets
 			cblcView.setUint32(cblcOffset, 0, false);
 			cblcOffset += 4;
-			cblcView.setUint32(cblcOffset, 30, false); // length
+			cblcView.setUint32(cblcOffset, 25, false); // length
 			cblcOffset += 4;
 
 			const cblc = parseCblc(new Reader(cblcBuffer.slice(0, cblcOffset)));
@@ -1464,7 +1484,7 @@ describe("cbdt/cblc tables", () => {
 			// BitmapSize record
 			cblcView.setUint32(cblcOffset, indexSubTableArrayOffset, false);
 			cblcOffset += 4;
-			cblcView.setUint32(cblcOffset, 100, false);
+			cblcView.setUint32(cblcOffset, 24, false);
 			cblcOffset += 4;
 			cblcView.setUint32(cblcOffset, 1, false);
 			cblcOffset += 4;
@@ -1496,7 +1516,7 @@ describe("cbdt/cblc tables", () => {
 			// IndexSubTable header
 			cblcView.setUint16(cblcOffset, 1, false); // indexFormat
 			cblcOffset += 2;
-			cblcView.setUint16(cblcOffset, 2, false); // imageFormat (big metrics)
+			cblcView.setUint16(cblcOffset, 6, false); // imageFormat (big metrics)
 			cblcOffset += 2;
 			cblcView.setUint32(cblcOffset, 4, false); // imageDataOffset
 			cblcOffset += 4;
@@ -1504,7 +1524,7 @@ describe("cbdt/cblc tables", () => {
 			// Format 1 offsets
 			cblcView.setUint32(cblcOffset, 0, false);
 			cblcOffset += 4;
-			cblcView.setUint32(cblcOffset, 35, false); // length (8 bytes metrics + data)
+			cblcView.setUint32(cblcOffset, 28, false); // length (8 bytes metrics + data)
 			cblcOffset += 4;
 
 			const cblc = parseCblc(new Reader(cblcBuffer.slice(0, cblcOffset)));
@@ -1521,8 +1541,8 @@ describe("cbdt/cblc tables", () => {
 			cbdtOffset += 2;
 
 			// Big metrics with negative bearings
-			cbdtView.setUint8(cbdtOffset++, 20); // height
-			cbdtView.setUint8(cbdtOffset++, 20); // width
+			cbdtView.setUint8(cbdtOffset++, 1); // height
+			cbdtView.setUint8(cbdtOffset++, 5); // width
 			cbdtView.setUint8(cbdtOffset++, 248); // horiBearingX (-8 as signed int8)
 			cbdtView.setUint8(cbdtOffset++, 240); // horiBearingY (-16 as signed int8)
 			cbdtView.setUint8(cbdtOffset++, 20); // horiAdvance

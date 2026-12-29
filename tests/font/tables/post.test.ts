@@ -127,9 +127,35 @@ describe("post table", () => {
 			expect(table.names?.[1]).toBe("custom2");
 		});
 
-		test("parses version 2.5 format", () => {
+		test("version 2.5 resolves signed glyph-name offsets from a positioned reader", () => {
+			const start = 7;
+			const data = new DataView(new ArrayBuffer(48), 3);
+			data.setUint32(start, 0x00025000);
+			data.setUint16(start + 32, 4);
+			new Int8Array(data.buffer, data.byteOffset + start + 34, 4).set([
+				0, 35, 35, -1,
+			]);
+			const reader = new Reader(data);
+			reader.seek(start);
+			const table = parsePost(reader);
+
+			expect([0, 1, 2, 3, 4].map((id) => getGlyphName(table, id))).toEqual([
+				".notdef",
+				"A",
+				"B",
+				"nonmarkingreturn",
+				null,
+			]);
+			expect(table.version).toBe(2.5);
+			expect(table.numberOfGlyphs).toBe(4);
+			expect(table.glyphNameIndex).toEqual([0, 36, 37, 2]);
+			expect(table.names).toBeUndefined();
+			expect(reader.remaining).toBe(0);
+		});
+
+		test("reads the common header for an unknown version 0x00028000", () => {
 			const data = new Uint8Array([
-				0x00, 0x02, 0x80, 0x00, // version 2.5
+				0x00, 0x02, 0x80, 0x00, // unrecognized version
 				0x00, 0x00, 0x00, 0x00, // italicAngle (fixed)
 				0xff, 0xf0, // underlinePosition
 				0x00, 0x32, // underlineThickness
@@ -428,7 +454,7 @@ describe("post table", () => {
 		});
 
 		describe("other versions", () => {
-			test("returns null for version 2.5", () => {
+			test("returns null for a version 2.5 table without glyph-name data", () => {
 				const table: PostTable = {
 					version: 2.5,
 					italicAngle: 0,

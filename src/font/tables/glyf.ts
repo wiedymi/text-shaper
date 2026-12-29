@@ -1,7 +1,8 @@
+import { divFix } from "../../hinting/scale.ts";
 import type { GlyphId, int16, uint8, uint16 } from "../../types.ts";
-import type { Reader } from "../binary/reader.ts";
+import { type Reader, uint16At } from "../binary/reader.ts";
 import type { GvarTable, PointDelta } from "./gvar.ts";
-import { calculateTupleScalar, getTupleDeltas } from "./gvar.ts";
+import { getTupleDeltas, tupleScalar } from "./gvar.ts";
 import type { LocaTable } from "./loca.ts";
 import { getGlyphLocation } from "./loca.ts";
 
@@ -92,18 +93,69 @@ export interface EmptyGlyph {
 
 export type Glyph = SimpleGlyph | CompositeGlyph | EmptyGlyph;
 
+/** Point index of the first phantom point in a glyph variation tuple. */
+export function glyphPointCount(glyph: Glyph): number {
+	if (glyph.type === "composite") return glyph.components.length;
+	if (glyph.type === "empty") return 0;
+	let count = 0;
+	for (const contour of glyph.contours) count += contour.length;
+	return count;
+}
+
 /** glyf table stores the raw reader for on-demand glyph parsing */
 export interface GlyfTable {
 	reader: Reader;
 }
 
 export function parseGlyf(reader: Reader): GlyfTable {
-	// We don't parse all glyphs upfront - store reader for lazy access
-	return { reader };
+	// Keep the table's origin for lazy reads through loca offsets.
+	return { reader: reader.offset ? reader.sliceFrom(reader.offset) : reader };
 }
 
 const glyphCache = new WeakMap<GlyfTable, Map<GlyphId, Glyph>>();
 const GLYPH_CACHE_SIZE = 512;
+
+/** Check instruction lengths without decoding outlines or filling the glyph cache. */
+export function hasGlyphInstructions(
+	glyf: GlyfTable,
+	loca: LocaTable,
+): boolean {
+	const { reader } = glyf;
+	const { offsets } = loca;
+	const cache = glyphCache.get(glyf);
+	for (let id = 0; id + 1 < offsets.length; id++) {
+		const parsed = cache?.get(id);
+		if (parsed) {
+			if (parsed.type !== "empty" && parsed.instructions.length) return true;
+			continue;
+		}
+		const start = offsets[id]!;
+		const end = offsets[id + 1]!;
+		let pos = start + 10;
+		if (pos + 2 > end || end > reader.length) continue;
+		const contours = reader[uint16At](start);
+		if (contours < 0x8000) {
+			pos += contours * 2; // endPtsOfContours
+		} else {
+			// Any component can signal a program following the final record.
+			let flags: number = CompositeFlag.MoreComponents;
+			let program = false;
+			while (flags & CompositeFlag.MoreComponents && pos + 4 <= end) {
+				flags = reader[uint16At](pos);
+				if (flags & CompositeFlag.WeHaveInstructions) program = true;
+				pos += flags & CompositeFlag.Arg1And2AreWords ? 8 : 6;
+				if (flags & CompositeFlag.WeHaveAScale) pos += 2;
+				else if (flags & CompositeFlag.WeHaveAnXAndYScale) pos += 4;
+				else if (flags & CompositeFlag.WeHaveATwoByTwo) pos += 8;
+			}
+			if (!program || flags & CompositeFlag.MoreComponents) continue;
+		}
+		if (pos + 2 > end) continue;
+		const length = reader[uint16At](pos);
+		if (length && pos + 2 + length <= end) return true;
+	}
+	return false;
+}
 
 function getGlyphCache(glyf: GlyfTable): Map<GlyphId, Glyph> {
 	let cache = glyphCache.get(glyf);
@@ -185,14 +237,20 @@ function parseSimpleGlyph(
 			xMax,
 			yMax,
 			contours: [],
-			instructions: new Uint8Array(0),
+			instructions:
+				reader.remaining >= 2
+					? reader.bytes(reader.uint16())
+					: new Uint8Array(0),
 		};
 	}
 
 	// Read end points of each contour
 	const endPtsOfContours: uint16[] = [];
 	for (let i = 0; i < numberOfContours; i++) {
-		endPtsOfContours.push(reader.uint16());
+		const end = reader.uint16();
+		if (i && end <= endPtsOfContours[i - 1]!)
+			throw new RangeError("Invalid glyph contour endpoint");
+		endPtsOfContours.push(end);
 	}
 
 	// Total number of points
@@ -224,6 +282,8 @@ function parseSimpleGlyph(
 		// Handle repeat flag
 		if (flag & PointFlag.Repeat) {
 			const repeatCount = reader.uint8();
+			if (flags.length + repeatCount > numPoints)
+				throw new RangeError("Too many glyph point flags");
 			for (let i = 0; i < repeatCount; i++) {
 				flags.push(flag);
 			}
@@ -308,9 +368,11 @@ function parseCompositeGlyph(
 ): CompositeGlyph {
 	const components: GlyphComponent[] = [];
 	let flags: uint16;
+	let hasInstructions = false;
 
 	do {
 		flags = reader.uint16();
+		if (flags & CompositeFlag.WeHaveInstructions) hasInstructions = true;
 		const glyphIndex = reader.uint16();
 
 		let arg1: number;
@@ -363,7 +425,7 @@ function parseCompositeGlyph(
 
 	// Read instructions if present
 	let instructions: Uint8Array<ArrayBufferLike> = new Uint8Array(0);
-	if (flags & CompositeFlag.WeHaveInstructions) {
+	if (hasInstructions) {
 		const instructionLength = reader.uint16();
 		instructions = reader.bytes(instructionLength);
 	}
@@ -380,16 +442,11 @@ function parseCompositeGlyph(
 	};
 }
 
-function shouldScaleComponentOffset(
-	flags: uint16,
-	a: number,
-	b: number,
-	c: number,
-	d: number,
-): boolean {
-	if (flags & CompositeFlag.UnscaledComponentOffset) return false;
-	if (flags & CompositeFlag.ScaledComponentOffset) return true;
-	return a !== 1 || b !== 0 || c !== 0 || d !== 1;
+/** OpenType recommends unscaled offsets when neither or both flags are set. */
+export function shouldScaleComponentOffset(flags: uint16): boolean {
+	const mask =
+		CompositeFlag.ScaledComponentOffset | CompositeFlag.UnscaledComponentOffset;
+	return (flags & mask) === CompositeFlag.ScaledComponentOffset;
 }
 
 function flattenContoursPoints(contours: Contour[]): GlyphPoint[] {
@@ -440,10 +497,12 @@ function appendComponentContours(
 	let dy = 0;
 
 	if (hasXY) {
-		dx = component.arg1;
-		dy = component.arg2;
+		// gvar adjusts XY arguments before any scaling. It does not move
+		// components that are attached by point number.
+		dx = component.arg1 + extraDx;
+		dy = component.arg2 + extraDy;
 
-		if (shouldScaleComponentOffset(component.flags, a, b, c, d)) {
+		if (shouldScaleComponentOffset(component.flags)) {
 			const scaledX = a * dx + c * dy;
 			const scaledY = b * dx + d * dy;
 			dx = scaledX;
@@ -471,9 +530,6 @@ function appendComponentContours(
 			dy = parentPoint.y - compY;
 		}
 	}
-
-	dx += extraDx;
-	dy += extraDy;
 
 	for (let i = 0; i < componentContours.length; i++) {
 		const contour = componentContours[i]!;
@@ -530,44 +586,16 @@ export function flattenCompositeGlyph(
 /** LRU cache for composite glyph contours (per glyf table) */
 const compositeCache = new WeakMap<GlyfTable, Map<GlyphId, Contour[]>>();
 const COMPOSITE_CACHE_SIZE = 256;
-const variationContourCache = new WeakMap<
-	GlyfTable,
-	Map<string, Map<GlyphId, Contour[]>>
->();
+// Use one budget per font. A weight animation can visit a new set of
+// coordinates on every frame, even when the glyph IDs never change.
+const variationContourCache = new WeakMap<GlyfTable, Map<string, Contour[]>>();
 const VARIATION_CONTOUR_CACHE_SIZE = 256;
-
-function getAxisCoordsCacheKey(axisCoords: number[]): string {
-	let key = "";
-	for (let i = 0; i < axisCoords.length; i++) {
-		if (i > 0) key += ",";
-		key += axisCoords[i];
-	}
-	return key;
-}
 
 function getCompositeCache(glyf: GlyfTable): Map<GlyphId, Contour[]> {
 	let cache = compositeCache.get(glyf);
 	if (!cache) {
 		cache = new Map();
 		compositeCache.set(glyf, cache);
-	}
-	return cache;
-}
-
-function getVariationContourCache(
-	glyf: GlyfTable,
-	axisCoords: number[],
-): Map<GlyphId, Contour[]> {
-	let byKey = variationContourCache.get(glyf);
-	if (!byKey) {
-		byKey = new Map();
-		variationContourCache.set(glyf, byKey);
-	}
-	const key = getAxisCoordsCacheKey(axisCoords);
-	let cache = byKey.get(key);
-	if (!cache) {
-		cache = new Map();
-		byKey.set(key, cache);
 	}
 	return cache;
 }
@@ -607,7 +635,8 @@ export function getGlyphContours(
 
 /**
  * Get contours and bounds for a glyph in one parse operation.
- * More efficient than calling getGlyphContours + getGlyphBounds separately.
+ * Compute composite bounds from the flattened contours.
+ * An empty composite has null bounds.
  */
 export function getGlyphContoursAndBounds(
 	glyf: GlyfTable,
@@ -665,14 +694,13 @@ export function getGlyphContoursAndBounds(
 		}
 	}
 
-	const compositeBounds =
-		xMin === Infinity ? null : { xMin, yMin, xMax, yMax };
+	const compositeBounds = xMin === Infinity ? null : { xMin, yMin, xMax, yMax };
 
 	return { contours, bounds: compositeBounds };
 }
 
 /**
- * Get bounding box for a glyph
+ * Get the bounds stored in the glyph record.
  */
 export function getGlyphBounds(
 	glyf: GlyfTable,
@@ -702,6 +730,8 @@ export function getGlyphDeltas(
 	numPoints: number,
 	axisCoords: number[],
 	contours?: Contour[],
+	round = true,
+	fixed = false,
 ): PointDelta[] {
 	const glyphData = gvar.glyphVariationData[glyphId];
 	if (!glyphData) {
@@ -721,11 +751,12 @@ export function getGlyphDeltas(
 			header.pointNumbers === null ? numPoints : header.pointNumbers.length,
 		);
 
-		const scalar = calculateTupleScalar(
+		const scalar = tupleScalar(
 			header.peakTuple,
 			axisCoords,
 			header.intermediateStartTuple,
 			header.intermediateEndTuple,
+			fixed,
 		);
 
 		if (scalar === 0) continue;
@@ -733,12 +764,13 @@ export function getGlyphDeltas(
 		if (header.pointNumbers !== null) {
 			const tupleDeltas = contours
 				? interpolateSparseTupleDeltas(
-					contours,
-					header.pointNumbers,
-					headerDeltas,
-					scalar,
-					numPoints,
-				)
+						contours,
+						header.pointNumbers,
+						headerDeltas,
+						scalar,
+						numPoints,
+						fixed,
+					)
 				: null;
 
 			if (tupleDeltas) {
@@ -774,7 +806,8 @@ export function getGlyphDeltas(
 		}
 	}
 
-	// Round final values
+	// Rasterization needs fractional displacements until it scales the points.
+	if (!round) return deltas;
 	for (let i = 0; i < deltas.length; i++) {
 		const d = deltas[i]!;
 		d.x = Math.round(d.x);
@@ -809,6 +842,7 @@ function interpolatePointRange(
 	ref2: number,
 	orgPoints: GlyphPoint[],
 	outPoints: GlyphPoint[],
+	fixed: boolean,
 ): void {
 	if (start > end) return;
 
@@ -835,9 +869,11 @@ function interpolatePointRange(
 			continue;
 		}
 
-		const scale = in1 === in2 ? 0 : (out2 - out1) / (in2 - in1);
 		const delta1 = out1 - in1;
 		const delta2 = out2 - in2;
+		// The TrueType interpreter rounds the slope once per interval.
+		const slope =
+			fixed && in1 !== in2 ? divFix(out2 - out1, in2 - in1) / 65536 : 0;
 
 		for (let i = start; i <= end; i++) {
 			const original = isX ? orgPoints[i]!.x : orgPoints[i]!.y;
@@ -847,10 +883,12 @@ function interpolatePointRange(
 				value = original + delta1;
 			} else if (original >= in2) {
 				value = original + delta2;
-			} else if (in1 === in2) {
-				value = out1;
+			} else if (fixed) {
+				value = out1 + (original - in1) * slope;
 			} else {
-				value = out1 + (original - in1) * scale;
+				// Interpolate the deltas directly so exact midpoints stay exact.
+				const t = (original - in1) / (in2 - in1);
+				value = original + (delta1 + t * (delta2 - delta1));
 			}
 
 			if (isX) {
@@ -868,6 +906,7 @@ function interpolateSparseTupleDeltas(
 	tupleDeltas: PointDelta[],
 	scalar: number,
 	numPoints: number,
+	fixed: boolean,
 ): PointDelta[] {
 	const orgPoints = flattenContoursPoints(contours);
 	const pointCount = orgPoints.length;
@@ -890,10 +929,9 @@ function interpolateSparseTupleDeltas(
 		const tupleDelta = tupleDeltas[i];
 		if (!tupleDelta || pointIndex >= numPoints) continue;
 		if (pointIndex >= pointCount) {
-			result[pointIndex] = {
-				x: tupleDelta.x * scalar,
-				y: tupleDelta.y * scalar,
-			};
+			// Phantom point numbers can repeat just like contour points.
+			result[pointIndex]!.x += tupleDelta.x * scalar;
+			result[pointIndex]!.y += tupleDelta.y * scalar;
 			continue;
 		}
 		hasDelta[pointIndex] = 1;
@@ -929,6 +967,7 @@ function interpolateSparseTupleDeltas(
 				j,
 				orgPoints,
 				outPoints,
+				fixed,
 			);
 			currentDelta = j;
 		}
@@ -949,6 +988,7 @@ function interpolateSparseTupleDeltas(
 				firstDelta,
 				orgPoints,
 				outPoints,
+				fixed,
 			);
 			if (firstDelta > contourStart) {
 				interpolatePointRange(
@@ -958,6 +998,7 @@ function interpolateSparseTupleDeltas(
 					firstDelta,
 					orgPoints,
 					outPoints,
+					fixed,
 				);
 			}
 		}
@@ -1014,11 +1055,10 @@ export function getGlyphContoursWithVariation(
 	glyphId: GlyphId,
 	axisCoords?: number[],
 ): Contour[] {
-	if (axisCoords && axisCoords.length > 0) {
-		const cache = getVariationContourCache(glyf, axisCoords);
-		const cached = cache.get(glyphId);
-		if (cached !== undefined) return cached;
-	}
+	const key = axisCoords?.length ? `${glyphId}:${axisCoords.join(",")}` : "";
+	let cache = key ? variationContourCache.get(glyf) : undefined;
+	const cached = cache?.get(key);
+	if (cached !== undefined) return cached;
 
 	const glyph = parseGlyph(glyf, loca, glyphId);
 
@@ -1061,13 +1101,15 @@ export function getGlyphContoursWithVariation(
 		contours = applyVariationDeltas(contours, deltas);
 	}
 
-	if (axisCoords && axisCoords.length > 0) {
-		const cache = getVariationContourCache(glyf, axisCoords);
-		if (cache.size >= VARIATION_CONTOUR_CACHE_SIZE) {
+	if (key) {
+		if (!cache) {
+			cache = new Map();
+			variationContourCache.set(glyf, cache);
+		} else if (cache.size >= VARIATION_CONTOUR_CACHE_SIZE) {
 			const firstKey = cache.keys().next().value;
 			if (firstKey !== undefined) cache.delete(firstKey);
 		}
-		cache.set(glyphId, contours);
+		cache.set(key, contours);
 	}
 
 	return contours;

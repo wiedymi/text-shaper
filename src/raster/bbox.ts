@@ -39,6 +39,8 @@ export function getExactBounds(path: GlyphPath): BBox | null {
 
 	let currentX = 0;
 	let currentY = 0;
+	let startX = 0;
+	let startY = 0;
 	let hasPoints = false;
 
 	const updateBounds = (x: number, y: number) => {
@@ -53,6 +55,8 @@ export function getExactBounds(path: GlyphPath): BBox | null {
 		const cmd = path.commands[i]!;
 		switch (cmd.type) {
 			case "M": {
+				startX = cmd.x;
+				startY = cmd.y;
 				currentX = cmd.x;
 				currentY = cmd.y;
 				updateBounds(currentX, currentY);
@@ -144,7 +148,8 @@ export function getExactBounds(path: GlyphPath): BBox | null {
 			}
 
 			case "Z": {
-				// Close path - no bounds update needed
+				currentX = startX;
+				currentY = startY;
 				break;
 			}
 		}
@@ -180,14 +185,20 @@ export function getQuadraticExtrema(
 	p1: number,
 	p2: number,
 ): number[] {
-	const denominator = p0 - 2 * p1 + p2;
+	let difference = p1 - p0;
+	let denominator = p2 - p1 - difference;
+	if (!Number.isFinite(denominator)) {
+		// The difference of two differences can exceed the coordinate range.
+		difference = p1 / 4 - p0 / 4;
+		denominator = p2 / 4 - p1 / 4 - difference;
+	}
 
 	// If denominator is zero, the curve is linear (no extrema)
-	if (Math.abs(denominator) < 1e-10) {
+	if (denominator === 0) {
 		return [];
 	}
 
-	const t = (p0 - p1) / denominator;
+	const t = -difference / denominator;
 
 	// Only include t values in the valid range [0, 1]
 	if (t > 0 && t < 1) {
@@ -222,16 +233,35 @@ export function getCubicExtrema(
 	p2: number,
 	p3: number,
 ): number[] {
-	const a = 3 * (p3 - 3 * p2 + 3 * p1 - p0);
-	const b = 6 * (p2 - 2 * p1 + p0);
-	const c = 3 * (p1 - p0);
+	// Work with differences to keep a translation out of the coefficients.
+	let d0 = p1 - p0;
+	let d1 = p2 - p1;
+	let d2 = p3 - p2;
+	const magnitude = Math.max(Math.abs(d0), Math.abs(d1), Math.abs(d2));
+
+	// Power-of-two scaling keeps the roots and brings the squared terms into
+	// range. Scale large coordinates before subtraction in case it overflowed.
+	if (magnitude > 2 ** 500) {
+		const scale = 2 ** -600;
+		d0 = p1 * scale - p0 * scale;
+		d1 = p2 * scale - p1 * scale;
+		d2 = p3 * scale - p2 * scale;
+	} else if (magnitude < 2 ** -500) {
+		const scale = 2 ** 600;
+		d0 *= scale;
+		d1 *= scale;
+		d2 *= scale;
+	}
+	const a = 3 * (d2 - 2 * d1 + d0);
+	const b = 6 * (d1 - d0);
+	const c = 3 * d0;
 
 	const extrema: number[] = [];
 
 	// If a is zero, we have a linear or quadratic equation
-	if (Math.abs(a) < 1e-10) {
+	if (a === 0) {
 		// If b is also zero, there are no extrema (constant derivative)
-		if (Math.abs(b) < 1e-10) {
+		if (b === 0) {
 			return [];
 		}
 		// Linear equation: bt + c = 0 => t = -c/b
@@ -251,7 +281,7 @@ export function getCubicExtrema(
 	}
 
 	// One solution (discriminant = 0)
-	if (Math.abs(discriminant) < 1e-10) {
+	if (discriminant === 0) {
 		const t = -b / (2 * a);
 		if (t > 0 && t < 1) {
 			extrema.push(t);
@@ -259,10 +289,12 @@ export function getCubicExtrema(
 		return extrema;
 	}
 
-	// Two solutions
+	// Use the larger numerator and the product of the roots (c/a).
+	// Subtracting nearly equal numbers loses the smaller root.
 	const sqrtD = Math.sqrt(discriminant);
-	const t1 = (-b + sqrtD) / (2 * a);
-	const t2 = (-b - sqrtD) / (2 * a);
+	const q = -0.5 * (b < 0 ? b - sqrtD : b + sqrtD);
+	const t1 = b < 0 ? q / a : c / q;
+	const t2 = b < 0 ? c / q : q / a;
 
 	if (t1 > 0 && t1 < 1) {
 		extrema.push(t1);

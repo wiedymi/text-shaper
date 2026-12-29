@@ -142,7 +142,10 @@ import {
 	createDefaultGraphicsState,
 	type ExecContext,
 	Opcode,
+	OpcodePops,
 } from "./types.ts";
+
+const GETVARIATION = 0x91;
 
 /**
  * Execute bytecode from the current instruction pointer
@@ -158,7 +161,61 @@ export function execute(ctx: ExecContext): void {
 		const opcode = ctx.code[ctx.IP++];
 		ctx.opcode = opcode;
 
+		if (opcode === undefined) {
+			ctx.error = "Invalid instruction pointer";
+			return;
+		}
+		let operands =
+			opcode >= 0xe0 ? 2 : opcode >= 0xc0 ? 1 : (OpcodePops[opcode] ?? 0);
+		if (
+			opcode === Opcode.SHP_0 ||
+			opcode === Opcode.SHP_1 ||
+			opcode === Opcode.IP ||
+			opcode === Opcode.ALIGNRP ||
+			opcode === Opcode.SHPIX ||
+			opcode === Opcode.FLIPPT
+		) {
+			operands += ctx.GS.loop;
+		} else if (
+			opcode === Opcode.DELTAP1 ||
+			(opcode >= Opcode.DELTAP2 && opcode <= Opcode.DELTAC3)
+		) {
+			operands += 2 * Math.max(0, ctx.stack[ctx.stackTop - 1] ?? 0);
+		}
+		if (ctx.stackTop < operands) {
+			ctx.error = "Instruction stack underflow";
+			return;
+		}
+		let growth = 0;
+		if (
+			(opcode >= 0xb0 && opcode <= 0xbf) ||
+			opcode === Opcode.NPUSHB ||
+			opcode === Opcode.NPUSHW
+		) {
+			const variable = opcode < 0xb0;
+			growth = variable ? ctx.code[ctx.IP]! : (opcode & 7) + 1;
+			const width = opcode >= 0xb8 || opcode === Opcode.NPUSHW ? 2 : 1;
+			const end = ctx.IP + Number(variable) + growth * width;
+			if (growth === undefined || end > ctx.codeSize || end > ctx.code.length) {
+				ctx.error = "Truncated push instruction";
+				return;
+			}
+		} else if (opcode === Opcode.GPV || opcode === Opcode.GFV) growth = 2;
+		else if (opcode === GETVARIATION) growth = ctx.variationCoords?.length ?? 0;
+		else if (
+			opcode === Opcode.DUP ||
+			opcode === Opcode.DEPTH ||
+			opcode === Opcode.MPPEM ||
+			opcode === Opcode.MPS
+		)
+			growth = 1;
+		if (ctx.stackTop + growth > ctx.stack.length) {
+			ctx.error = "Instruction stack overflow";
+			return;
+		}
 		executeOpcode(ctx, opcode);
+		if (!ctx.error && (ctx.IP < 0 || ctx.IP > ctx.codeSize))
+			ctx.error = "Invalid instruction pointer";
 	}
 }
 
@@ -438,10 +495,10 @@ function executeOpcode(ctx: ExecContext, opcode: number): void {
 			SCFS(ctx);
 			break;
 		case Opcode.MD_0:
-			MD(ctx, true);
+			MD(ctx, false);
 			break;
 		case Opcode.MD_1:
-			MD(ctx, false);
+			MD(ctx, true);
 			break;
 		case Opcode.MPPEM:
 			MPPEM(ctx);
@@ -664,11 +721,19 @@ function executeOpcode(ctx: ExecContext, opcode: number): void {
 			INSTCTRL(ctx);
 			break;
 
-		default:
+		default: {
+			// Fonts can define a fallback IDEF for interpreters without axes.
+			if (opcode === GETVARIATION && ctx.variationCoords) {
+				for (const coord of ctx.variationCoords) {
+					ctx.stack[ctx.stackTop++] = Math.round(coord * 0x4000);
+				}
+				return;
+			}
 			// Check for user-defined instruction
-			if (opcode < ctx.maxIDefs && ctx.IDefs[opcode]?.active) {
-				const def = ctx.IDefs[opcode];
-
+			const def = ctx.IDefs.find(
+				(entry) => entry?.active && entry.opcode === opcode,
+			);
+			if (def) {
 				if (ctx.callStackTop >= ctx.maxCallStack) {
 					ctx.error = "IDEF call: call stack overflow";
 					return;
@@ -698,6 +763,7 @@ function executeOpcode(ctx: ExecContext, opcode: number): void {
 			} else {
 				ctx.error = `Unknown opcode 0x${opcode.toString(16)}`;
 			}
+		}
 	}
 }
 
@@ -721,6 +787,7 @@ export function runProgram(ctx: ExecContext, range: CodeRange): void {
 		return;
 	}
 
+	ctx.error = null;
 	// Reset stack and call stack for each program execution
 	ctx.stackTop = 0;
 	ctx.callStackTop = 0;
@@ -738,6 +805,9 @@ export function runProgram(ctx: ExecContext, range: CodeRange): void {
  * Run the font program (fpgm table)
  */
 export function runFontProgram(ctx: ExecContext): void {
+	// A replacement FPGM must start in the same state as the first load.
+	ctx.GS = createDefaultGraphicsState();
+	ctx.storage.fill(0);
 	// FPGM operates in the twilight zone.
 	ctx.backwardCompatibility = 0;
 	ctx.twilight.nPoints = ctx.twilight.org.length;
@@ -761,8 +831,9 @@ export function runFontProgram(ctx: ExecContext): void {
  * Run the CVT program (prep table)
  */
 export function runCVTProgram(ctx: ExecContext): void {
-	// Reset graphics state to default before prep
-	ctx.GS = { ...ctx.defaultGS };
+	// A previous size may have run a different conditional prep branch.
+	ctx.GS = createDefaultGraphicsState();
+	ctx.storage.fill(0);
 	// CVT program always runs without backward compatibility hacks.
 	ctx.backwardCompatibility = 0;
 	// PREP operates in the twilight zone.
@@ -781,6 +852,7 @@ export function runCVTProgram(ctx: ExecContext): void {
 	ctx.GS.gep1 = 0;
 	ctx.GS.gep2 = 0;
 	runProgram(ctx, CodeRange.CVT);
+	if (ctx.error) return;
 	// Save modified GS as new default for glyphs, but reset non-persistent state.
 	ctx.defaultGS = { ...ctx.GS };
 	ctx.defaultGS.projVector = { x: 0x4000, y: 0 };
@@ -802,8 +874,11 @@ export function runGlyphProgram(
 	ctx: ExecContext,
 	instructions: Uint8Array,
 ): void {
-	// Reset graphics state to default
-	ctx.GS = { ...ctx.defaultGS };
+	// INSTCTRL selector 2 discards PREP changes to the graphics state.
+	ctx.GS =
+		ctx.defaultGS.instructControl & 2
+			? createDefaultGraphicsState()
+			: { ...ctx.defaultGS };
 	// Reset per-glyph state
 	ctx.GS.rp0 = 0;
 	ctx.GS.rp1 = 0;

@@ -1,5 +1,5 @@
 import type { UnicodeBuffer } from "../../buffer/unicode-buffer.ts";
-import type { GlyphInfo } from "../../types.ts";
+import { ClusterLevel, type GlyphInfo } from "../../types.ts";
 
 /**
  * Thai/Lao character categories
@@ -164,24 +164,39 @@ export function preprocessThaiLao(buffer: UnicodeBuffer) {
 	return result ?? buffer;
 }
 
-// Leading vowels are already in visual order. Only the decomposed
-// nikhahit moves before preceding tone marks.
-export function reorderThaiLao(infos: GlyphInfo[]): void {
-	for (let i = 1; i < infos.length; i++) {
-		const info = infos[i];
-		if (
-			!info ||
-			(info.codepoint !== 0xe4d && info.codepoint !== 0xecd) ||
-			infos[i + 1]?.codepoint !== info.codepoint - 0x1b
-		)
+// Thai and Lao have the same above-base mark ranges, shifted by 0x80.
+function isAboveMark(cp: number): boolean {
+	const thai = cp & ~0x80;
+	return (
+		thai === 0xe31 ||
+		(thai >= 0xe34 && thai <= 0xe37) ||
+		thai === 0xe3b ||
+		(thai >= 0xe47 && thai <= 0xe4e)
+	);
+}
+
+// Only a split SARA AM moves. Read from the end so a dotted circle
+// inserted at the start does not affect the original character indices.
+export function reorderThaiLao(
+	infos: GlyphInfo[],
+	source?: UnicodeBuffer,
+): void {
+	let original = (source?.length ?? infos.length) - 1;
+	for (let i = infos.length - 1; i > 0; i--, original--) {
+		const tail = infos[i];
+		if (!tail || (tail.codepoint !== 0xe32 && tail.codepoint !== 0xeb2))
 			continue;
-		let j = i;
-		while (
-			j > 0 &&
-			getThaiLaoCategory(infos[j - 1]!.codepoint) === ThaiLaoCategory.Tone
-		)
-			j--;
-		infos.copyWithin(j + 1, j, i);
-		infos[j] = info;
+		if (source && source.codepoints[original] !== tail.codepoint + 1) continue;
+		const sign = infos[i - 1];
+		if (!sign || sign.codepoint !== tail.codepoint + 0x1b) continue;
+		i--;
+		let start = i;
+		while (start > 0 && isAboveMark(infos[start - 1]!.codepoint)) start--;
+		if (source && source.clusterLevel !== ClusterLevel.Characters) {
+			const cluster = infos[start]!.cluster;
+			for (let j = start + 1; j <= i + 1; j++) infos[j]!.cluster = cluster;
+		}
+		infos.copyWithin(start + 1, start, i);
+		infos[start] = sign;
 	}
 }
